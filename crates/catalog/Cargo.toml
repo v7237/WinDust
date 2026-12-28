@@ -1,0 +1,16 @@
+[package]
+name = "windust-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Catalog schema, strict SHA-256 validator, and profile.toml I/O for WinDust"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "windust-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transactional engine, planner, pre-flight, prefetch, atomic journal, and doctor for WinDust"
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+windust-catalog.workspace = true
+windust-winops.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

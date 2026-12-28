@@ -1,0 +1,47 @@
+# AGENTS.md — Reglas del proyecto WinDust (`windust.exe`)
+
+## Visión
+**WinDust** (`windust.exe`) es un orquestador open-source (licencia **MIT**) escrito 100% en Rust para Windows 11 (build >= 22000) que combina:
+1. Debloat seguro y reversible mediante políticas oficiales (GPO/Registro de Windows 11 + políticas `Just the Browser` para Chrome, Edge y Brave).
+2. Instalación verificada e híbrida de reemplazos nativos en Rust y C/C++ ultraligeros: **WinGet** (`--exact --source winget`) y **GitHub Releases portables** (`.exe` portable o `.zip`) con verificación SHA-256 obligatoria en `%LOCALAPPDATA%\WinDust\apps\<id>`.
+3. Integración real 100% reversible offline (IFEO opt-in solo para targets permitidos, servicio `WSearch` vinculado a Everything, políticas, autostart/accesos directos gestionados y Punto de Restauración best-effort).
+4. Motor transaccional con pre-flight check, fase previa de prefetch + SHA-256, Write-Ahead Journal atómico (`tmp` + `rename`), auto-rollback LIFO (`--keep-partial` opcional), protección absoluta de apps preexistentes y subcomando `doctor` con detección y reparación de drift.
+
+## Arquitectura obligatoria (Cargo Workspace)
+- `crates/catalog`: Contratos (`schema.rs`), parser y validador estricto de `catalog.toml` (embebido con `include_str!` + `--catalog <ruta>`) y soporte de `profile.toml` (`export` / `apply --profile-file`).
+- `crates/winops`: Contratos (`traits.rs`) e implementaciones Win32/Registro/SCM/IFEO/Políticas/Proveedores (`WinGetProvider`, `GitHubReleaseProvider` sobre trait extensible `PackageProvider`) + `MockSystemBackend` completo para tests.
+- `crates/core`: Planificador, Pre-flight check, Prefetch + SHA-256, Write-Ahead Journal atómico (`SessionKind::Apply | Repair`), motor transaccional `apply`/`rollback` y `doctor`.
+- `crates/cli`: CLI pura en `clap` (`plan`, `apply`, `rollback`, `status`, `doctor`, `export`) + TUI interactiva en `ratatui` al ejecutar `windust` sin subcomando.
+
+## Invariantes de seguridad y contratos (NO NEGOCIABLES)
+1. **Protecciones del SO intactas:** NUNCA desactivar Windows Defender, SmartScreen, Firewall base ni Windows Update.
+2. **Shell y UserChoice intactos:** NUNCA eliminar, parchear ni reemplazar `explorer.exe`. NUNCA mutar `UserChoice` (`UCPD.sys`) ni desinstalar paquetes Appx en el MVP. (Como máximo ofrecer opcionalmente abrir `ms-settings:defaultapps` tras `apply` interactivo, nunca en `--non-interactive`).
+3. **IFEO seguro y comillas obligatorias:**
+   - Permitir IFEO únicamente sobre `ALLOWED_IFEO_TARGETS` (`taskmgr.exe`).
+   - Entrecomillar SIEMPRE las rutas con `"..."` (`quote_windows_path`) al escribir `IFEO\Debugger` y `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+   - No forzar IFEO sobre un ejecutable portable que no declare soporte explícito de launcher para `argv[1]` (`taskmgr.exe`).
+4. **Transaccionalidad y Rollback real:**
+   - Toda operación mutante DEBE soportar `--dry-run` sin modificar el SO ni crear journal.
+   - Prefetch + verificación SHA-256 de todos los assets `github_release` DEBE completarse antes de la primera mutación al SO.
+   - Escribir el estado previo exacto en el journal atómicamente (`tmp` + `sync_all` + `rename`) ANTES de ejecutar cada paso.
+   - Apps detectadas como preexistentes se marcan `preexisting: true` y JAMÁS se desinstalan en `rollback`.
+   - `JournalSession` distingue `session_kind: Apply | Repair` con `parent_apply_session_id`; `rollback --last` revierte la última sesión `Apply` y cualquier `Repair` posterior dependiente, restaurando el `prior` original previo al `Apply`.
+   - Un fallo best-effort de `CreateRestorePoint` (cooldown 24 h / Protección del Sistema desactivada / Sandbox) se registra como warning y NUNCA dispara auto-rollback.
+5. **Hardening de proveedores y descargas:**
+   - `crates/catalog` rechaza cualquier entrada `github_release` sin SHA-256 válido de 64 caracteres hex o con URL fuera de `https://github.com/<owner>/<repo>/releases/download/` (incluso con `--catalog`).
+   - Los assets `github_release` deben ser estrictamente portables (`PortableExe` o `PortableZip`, nunca instaladores setup/NSIS). Extracción ZIP protegida contra Zip Slip (`enclosed_name()`).
+   - `Downloader` limita el tamaño máximo por artefacto (`MAX_DOWNLOAD_BYTES = 250 MiB`) y permite redirects HTTPS únicamente hacia `github.com` y `*.githubusercontent.com`.
+   - `WinGetProvider` invoca siempre `--exact --source winget` y trata el código de salida `0x8A15002B` (`-1978335189`, paquete ya instalado / sin actualización aplicable) como éxito sin disparar auto-rollback.
+6. **Pre-check UAC granular y Pre-flight:**
+   - No exigir Administrador para `plan`, `status`, `doctor` (solo lectura), `export` ni `--dry-run`. Exigir Admin solo cuando el plan real contenga pasos HKLM/SCM/IFEO/RestorePoint.
+   - Pre-flight antes de `apply`: Windows 11 build `>= 22000`, disponibilidad de WinGet según plan, espacio libre en disco, detección de pending reboot de Windows Update (`--force-pending-reboot` para omitir).
+7. **Aislamiento de tests:** `cargo test` JAMÁS debe mutar el registro, servicios, WinGet ni el filesystem del host fuera de directorios temporales; toda interacción con Windows va detrás de `SystemBackend` y se prueba contra `MockSystemBackend`.
+
+## Verificación obligatoria antes de dar una tarea por terminada
+En este entorno Windows (`x86_64-pc-windows-gnu`), asegurar que MinGW64 (`%LOCALAPPDATA%\WinLibs\mingw64\bin`) esté en `PATH` si `dlltool.exe` no está en el `PATH` de la sesión:
+```powershell
+$env:PATH = "$env:LOCALAPPDATA\WinLibs\mingw64\bin;$env:PATH"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```

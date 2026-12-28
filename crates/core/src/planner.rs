@@ -1,0 +1,429 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use windust_catalog::{AppEntry, Catalog, TweakId, UserProfileFile};
+use windust_winops::{
+    InstallProbe, RegHive, RegistryPolicyEntry, ServiceStartType, SystemBackend,
+    is_allowed_ifeo_target, policies::policies_for_tweak,
+};
+
+use crate::error::CoreError;
+use crate::paths::WinDustPaths;
+
+/// Canonical policy tweak ordering to guarantee deterministic execution plans.
+const POLICY_TWEAK_ORDER: &[TweakId] = &[
+    TweakId::Win11Debloat,
+    TweakId::JustTheBrowserChrome,
+    TweakId::JustTheBrowserEdge,
+    TweakId::JustTheBrowserBrave,
+];
+
+/// Input selection used to build a deterministic `ExecutionPlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum PlanSource {
+    BuiltinProfile(String),
+    UserProfile(UserProfileFile),
+    Custom {
+        name: String,
+        apps: Vec<String>,
+        tweaks: Vec<TweakId>,
+        #[serde(default)]
+        ifeo_taskmgr_app: Option<String>,
+    },
+}
+
+/// Optional flags influencing plan generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlanOptions {
+    pub skip_restore_point: bool,
+}
+
+/// Concrete package provider chosen by the planner for an `InstallApp` step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedProvider {
+    WinGet,
+    GitHubRelease,
+}
+
+impl ResolvedProvider {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WinGet => "winget",
+            Self::GitHubRelease => "github_release",
+        }
+    }
+}
+
+/// Ordered transactional step inside an `ExecutionPlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanStep {
+    CreateRestorePoint {
+        description: String,
+    },
+    InstallApp {
+        app_id: String,
+        app_name: String,
+        provider: ResolvedProvider,
+        fallback_from_winget: bool,
+        winget_only_unavailable: bool,
+    },
+    ApplyIfeo {
+        app_id: String,
+        target_exe: String,
+        launcher_relative_path: String,
+    },
+    ConfigureServiceWSearch {
+        desired_start_type: ServiceStartType,
+        desired_running: bool,
+    },
+    ApplyPolicies {
+        tweak: TweakId,
+        entries: Vec<RegistryPolicyEntry>,
+    },
+    ConfigureAutostart {
+        app_id: String,
+        run_value_name: String,
+        relative_executable: String,
+        args: Vec<String>,
+    },
+}
+
+impl PlanStep {
+    /// Human-readable short step label for logs, progress UI, and error messages.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::CreateRestorePoint { .. } => "create_restore_point".to_owned(),
+            Self::InstallApp {
+                app_id, provider, ..
+            } => format!("install_app:{app_id}({})", provider.as_str()),
+            Self::ApplyIfeo {
+                app_id, target_exe, ..
+            } => format!("apply_ifeo:{target_exe}->{app_id}"),
+            Self::ConfigureServiceWSearch { .. } => "configure_service:WSearch".to_owned(),
+            Self::ApplyPolicies { tweak, .. } => format!("apply_policies:{}", tweak.as_str()),
+            Self::ConfigureAutostart {
+                app_id,
+                run_value_name,
+                ..
+            } => format!("configure_autostart:{app_id}({run_value_name})"),
+        }
+    }
+
+    /// Returns true if executing this step requires Administrator (UAC) privileges.
+    #[must_use]
+    pub fn requires_admin(&self) -> bool {
+        match self {
+            Self::CreateRestorePoint { .. }
+            | Self::ApplyIfeo { .. }
+            | Self::ConfigureServiceWSearch { .. } => true,
+            Self::ApplyPolicies { entries, .. } => {
+                entries.iter().any(|entry| entry.key.hive == RegHive::Hklm)
+            }
+            Self::InstallApp { .. } | Self::ConfigureAutostart { .. } => false,
+        }
+    }
+}
+
+/// Deterministic, fully resolved execution plan ready for inspection, pre-flight, and `apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub profile_name: String,
+    pub apps: Vec<String>,
+    pub tweaks: Vec<TweakId>,
+    pub steps: Vec<PlanStep>,
+    pub requires_admin: bool,
+    pub suggests_default_apps: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Builds a deterministic `ExecutionPlan` enforcing strict step order and safety guards:
+/// 1. `CreateRestorePoint` (unless `options.skip_restore_point`)
+/// 2. `InstallApp` (WinGet preferred when available; automatic fallback to `github_release`)
+/// 3. `ApplyIfeo` (opt-in only when app declares valid `IfeoCapability` with `supports_argv1_passthrough == true`)
+/// 4. `ConfigureServiceWSearch` (STRICT guard: only allowed if `everything` is installed/preexisting or in the plan)
+/// 5. `ApplyPolicies`
+/// 6. `ConfigureAutostart`
+pub fn build_plan(
+    source: &PlanSource,
+    options: &PlanOptions,
+    catalog: &Catalog,
+    backend: &dyn SystemBackend,
+    paths: &WinDustPaths,
+) -> Result<ExecutionPlan, CoreError> {
+    let ResolvedPlanInput {
+        profile_name,
+        apps: raw_apps,
+        tweaks: raw_tweaks,
+        ifeo_taskmgr_app,
+    } = resolve_source(source, catalog)?;
+
+    // Deduplicate while preserving deterministic selection order.
+    let apps = dedup_strings(raw_apps);
+    let tweaks = dedup_tweaks(raw_tweaks);
+
+    // Validate all requested apps exist in the catalog.
+    let mut resolved_apps: Vec<&AppEntry> = Vec::with_capacity(apps.len());
+    for app_id in &apps {
+        let entry = catalog.find_app(app_id).ok_or_else(|| {
+            CoreError::InvalidPlan(format!("application '{app_id}' does not exist in catalog"))
+        })?;
+        resolved_apps.push(entry);
+    }
+
+    let winget_available = backend.inspector().winget_available();
+    let mut steps = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Build body steps first so we know whether any mutating steps exist before adding RestorePoint.
+    let mut body_steps = Vec::new();
+
+    // Step 2: InstallApp
+    for app in &resolved_apps {
+        let (provider, fallback_from_winget, winget_only_unavailable) =
+            resolve_app_provider(app, winget_available)?;
+        if fallback_from_winget {
+            warnings.push(format!(
+                "WinGet unavailable: '{}' will fall back to verified github_release",
+                app.id
+            ));
+        }
+        body_steps.push(PlanStep::InstallApp {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            provider,
+            fallback_from_winget,
+            winget_only_unavailable,
+        });
+    }
+
+    // Step 3: ApplyIfeo (opt-in only if app declares compatible IfeoCapability)
+    if tweaks.contains(&TweakId::IfeoTaskmgr) {
+        let ifeo_app_id = ifeo_taskmgr_app.as_deref().ok_or_else(|| {
+            CoreError::InvalidPlan(
+                "tweak 'ifeo_taskmgr' requires 'ifeo_taskmgr_app' to specify an IFEO-capable app"
+                    .to_owned(),
+            )
+        })?;
+        let app = catalog.find_app(ifeo_app_id).ok_or_else(|| {
+            CoreError::InvalidPlan(format!(
+                "ifeo_taskmgr_app '{ifeo_app_id}' does not exist in catalog"
+            ))
+        })?;
+        let cap = app.ifeo.as_ref().ok_or_else(|| {
+            CoreError::InvalidPlan(format!(
+                "app '{}' does not declare an IFEO launcher capability",
+                app.id
+            ))
+        })?;
+        if !cap.supports_argv1_passthrough {
+            return Err(CoreError::InvalidPlan(format!(
+                "app '{}' IFEO capability does not declare supports_argv1_passthrough = true",
+                app.id
+            )));
+        }
+        if !is_allowed_ifeo_target(&cap.target_exe) {
+            return Err(CoreError::InvalidPlan(format!(
+                "IFEO target '{}' is not permitted (only taskmgr.exe is allowed)",
+                cap.target_exe
+            )));
+        }
+        let planned_or_present =
+            apps.iter().any(|id| id == &app.id) || is_app_already_present(app, backend, paths);
+        if !planned_or_present {
+            return Err(CoreError::InvalidPlan(format!(
+                "ifeo_taskmgr requires app '{}' to be installed or included in the plan",
+                app.id
+            )));
+        }
+        body_steps.push(PlanStep::ApplyIfeo {
+            app_id: app.id.clone(),
+            target_exe: cap.target_exe.clone(),
+            launcher_relative_path: cap.launcher_executable.clone(),
+        });
+    }
+
+    // Step 4: ConfigureServiceWSearch (STRICT guard: requires Everything in plan or installed/preexisting)
+    if tweaks.contains(&TweakId::WSearchDisable) {
+        let everything_in_plan = apps.iter().any(|id| id == "everything");
+        let everything_present = catalog
+            .find_app("everything")
+            .is_some_and(|app| is_app_already_present(app, backend, paths));
+
+        if !everything_in_plan && !everything_present {
+            return Err(CoreError::InvalidPlan(
+                "tweak 'wsearch_disable' is blocked unless 'everything' is already installed/preexisting or included in the plan"
+                    .to_owned(),
+            ));
+        }
+
+        body_steps.push(PlanStep::ConfigureServiceWSearch {
+            desired_start_type: ServiceStartType::Disabled,
+            desired_running: false,
+        });
+    }
+
+    // Step 5: ApplyPolicies (canonical deterministic order)
+    for &policy_tweak in POLICY_TWEAK_ORDER {
+        if tweaks.contains(&policy_tweak) {
+            let entries = policies_for_tweak(policy_tweak);
+            if !entries.is_empty() {
+                body_steps.push(PlanStep::ApplyPolicies {
+                    tweak: policy_tweak,
+                    entries,
+                });
+            }
+        }
+    }
+
+    // Step 6: ConfigureAutostart
+    for app in &resolved_apps {
+        if let Some(autostart) = &app.autostart {
+            body_steps.push(PlanStep::ConfigureAutostart {
+                app_id: app.id.clone(),
+                run_value_name: autostart.run_value_name.clone(),
+                relative_executable: autostart.relative_executable.clone(),
+                args: autostart.args.clone(),
+            });
+        }
+    }
+
+    // Step 1: CreateRestorePoint (unless skip_restore_point or plan is completely empty)
+    if !options.skip_restore_point && !body_steps.is_empty() {
+        steps.push(PlanStep::CreateRestorePoint {
+            description: format!("WinDust before applying '{profile_name}'"),
+        });
+    }
+    steps.extend(body_steps);
+
+    let requires_admin = steps.iter().any(PlanStep::requires_admin);
+    let suggests_default_apps = resolved_apps.iter().any(|app| app.suggests_default_apps);
+
+    Ok(ExecutionPlan {
+        profile_name,
+        apps,
+        tweaks,
+        steps,
+        requires_admin,
+        suggests_default_apps,
+        warnings,
+    })
+}
+
+/// Probes all supporting providers on `backend` to determine whether an app is already present.
+pub(crate) fn probe_app_across_providers(
+    app: &AppEntry,
+    backend: &dyn SystemBackend,
+    paths: &WinDustPaths,
+) -> InstallProbe {
+    // Check managed/github first if supported, then winget, returning the first non-NotInstalled result.
+    for provider in backend.providers() {
+        if !provider.supports_app(app) {
+            continue;
+        }
+        if let Ok(probe) = provider.probe(app, &paths.apps) {
+            if !matches!(probe, InstallProbe::NotInstalled) {
+                return probe;
+            }
+        }
+    }
+    InstallProbe::NotInstalled
+}
+
+fn is_app_already_present(
+    app: &AppEntry,
+    backend: &dyn SystemBackend,
+    paths: &WinDustPaths,
+) -> bool {
+    !matches!(
+        probe_app_across_providers(app, backend, paths),
+        InstallProbe::NotInstalled
+    )
+}
+
+struct ResolvedPlanInput {
+    profile_name: String,
+    apps: Vec<String>,
+    tweaks: Vec<TweakId>,
+    ifeo_taskmgr_app: Option<String>,
+}
+
+fn resolve_source(source: &PlanSource, catalog: &Catalog) -> Result<ResolvedPlanInput, CoreError> {
+    match source {
+        PlanSource::BuiltinProfile(profile_id) => {
+            let profile = catalog.find_profile(profile_id).ok_or_else(|| {
+                CoreError::InvalidPlan(format!("profile '{profile_id}' does not exist in catalog"))
+            })?;
+            Ok(ResolvedPlanInput {
+                profile_name: profile.id.clone(),
+                apps: profile.apps.clone(),
+                tweaks: profile.tweaks.clone(),
+                ifeo_taskmgr_app: profile.ifeo_taskmgr_app.clone(),
+            })
+        }
+        PlanSource::UserProfile(user_profile) => Ok(ResolvedPlanInput {
+            profile_name: user_profile.name.clone(),
+            apps: user_profile.apps.clone(),
+            tweaks: user_profile.tweaks.clone(),
+            ifeo_taskmgr_app: user_profile.ifeo_taskmgr_app.clone(),
+        }),
+        PlanSource::Custom {
+            name,
+            apps,
+            tweaks,
+            ifeo_taskmgr_app,
+        } => Ok(ResolvedPlanInput {
+            profile_name: name.clone(),
+            apps: apps.clone(),
+            tweaks: tweaks.clone(),
+            ifeo_taskmgr_app: ifeo_taskmgr_app.clone(),
+        }),
+    }
+}
+
+fn resolve_app_provider(
+    app: &AppEntry,
+    winget_available: bool,
+) -> Result<(ResolvedProvider, bool, bool), CoreError> {
+    match (&app.winget, &app.github_release) {
+        (Some(_), Some(_)) => {
+            if winget_available {
+                Ok((ResolvedProvider::WinGet, false, false))
+            } else {
+                Ok((ResolvedProvider::GitHubRelease, true, false))
+            }
+        }
+        (Some(_), None) => Ok((ResolvedProvider::WinGet, false, !winget_available)),
+        (None, Some(_)) => Ok((ResolvedProvider::GitHubRelease, false, false)),
+        (None, None) => Err(CoreError::InvalidPlan(format!(
+            "application '{}' has neither a winget nor a github_release package source",
+            app.id
+        ))),
+    }
+}
+
+fn dedup_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn dedup_tweaks(items: Vec<TweakId>) -> Vec<TweakId> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item) {
+            out.push(item);
+        }
+    }
+    out
+}

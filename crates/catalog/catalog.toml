@@ -1,0 +1,289 @@
+# WinDust Embedded Application & Profile Catalog (schema v1)
+#
+# Security & integrity invariants:
+# - Every `github_release` asset MUST be a strictly portable x64 binary (`portable_exe`
+#   or `portable_zip`, never setup/NSIS/MSI installers) hosted under
+#   `https://github.com/<owner>/<name>/releases/download/` with a real, verified 64-hex SHA-256.
+# - Run `scripts/verify-catalog.ps1` to re-verify live URLs and SHA-256 digests.
+
+schema_version = 1
+
+# ============================================================================
+# Stable Tier Applications
+# ============================================================================
+
+[[apps]]
+id = "everything"
+name = "Everything (1.4 estable)"
+description = "Instant NTFS file and folder search engine (1.4 stable, direct Flux Launcher IPC compatibility)."
+tier = "stable"
+category = "search"
+homepage = "https://www.voidtools.com/"
+license = "MIT-like Freeware"
+replaces = "Windows Search (WSearch)"
+
+[apps.winget]
+id = "voidtools.Everything"
+notes = "1.4 stable series; compatible directly with Flux Launcher Everything IPC."
+
+[[apps]]
+id = "flux-launcher"
+name = "Flux Launcher"
+description = "Keyboard-first Windows 11 application and file launcher in Rust with native Acrylic UI and Everything IPC."
+tier = "stable"
+category = "search"
+homepage = "https://github.com/m1nuzz/flux-launcher"
+license = "MIT"
+replaces = "Windows Start Search"
+
+[apps.winget]
+id = "m1nuzz.FluxLauncher"
+
+[[apps]]
+id = "sumatrapdf"
+name = "SumatraPDF"
+description = "Fast, lightweight native C/C++ reader for PDF, eBook (ePub, Mobi), XPS, DjVu, CHM, and comic archives."
+tier = "stable"
+category = "viewer"
+homepage = "https://www.sumatrapdfreader.org/"
+license = "GPL-3.0"
+replaces = "Microsoft Edge PDF"
+suggests_default_apps = true
+
+[apps.winget]
+id = "SumatraPDF.SumatraPDF"
+
+[[apps]]
+id = "mpv"
+name = "mpv"
+description = "Minimalist, hardware-accelerated open-source media player (official MSVC CI build)."
+tier = "stable"
+category = "media"
+homepage = "https://mpv.io/"
+license = "GPL-2.0 / LGPL-2.1"
+replaces = "Windows Media Player"
+suggests_default_apps = true
+
+[apps.winget]
+id = "mpv-player.mpv-CI.MSVC"
+
+[[apps]]
+id = "nanazip"
+name = "NanaZip"
+description = "Modern Windows 11 archive manager forked from 7-Zip with native context menu integration."
+tier = "stable"
+category = "archive"
+homepage = "https://github.com/M2Team/NanaZip"
+license = "MIT"
+replaces = "Windows Compressed Folders"
+suggests_default_apps = true
+
+[apps.winget]
+id = "M2Team.NanaZip"
+
+[[apps]]
+id = "nilesoft-shell"
+name = "Nilesoft Shell"
+description = "Lightweight native Windows File Explorer context menu customizer."
+tier = "stable"
+category = "shell"
+homepage = "https://nilesoft.org/"
+license = "MIT"
+replaces = "Windows 11 Context Menu"
+
+[apps.winget]
+id = "Nilesoft.Shell"
+
+[[apps]]
+id = "zed"
+name = "Zed"
+description = "High-performance, GPU-accelerated code and text editor written in Rust."
+tier = "stable"
+category = "editor"
+homepage = "https://zed.dev/"
+license = "GPL-3.0 / Apache-2.0"
+replaces = "Notepad"
+
+[apps.winget]
+id = "ZedIndustries.Zed"
+
+[[apps]]
+id = "krokiet"
+name = "Krokiet (Czkawka)"
+description = "Fast Rust duplicate finder, empty folder cleaner, and similar media detector (Slint GUI)."
+tier = "stable"
+category = "cleanup"
+homepage = "https://github.com/qarmin/czkawka"
+license = "MIT"
+replaces = "Manual duplicate & disk cleanup"
+
+[apps.github_release]
+repo = "qarmin/czkawka"
+tag = "12.0.2"
+url = "https://github.com/qarmin/czkawka/releases/download/12.0.2/windows_krokiet_on_windows_all_backends.zip"
+sha256 = "e1448221dd5df8c79653e25d094ec138150632a7b1929454648e0015ca4066ac"
+install_kind = "portable_zip"
+executable = "krokiet.exe"
+
+# Deferred candidate (not enabled): Sniffnet (`GyulyVGC/sniffnet`)
+# Reason: As of v1.6.0, upstream Windows releases only ship `.msi` installers
+# (`Sniffnet_Windows_x64.msi`) with no portable x64 `.exe`/`.zip` archive, and no
+# official package is currently published on the WinGet `winget` source.
+# Re-enable once upstream publishes a portable Windows x64 archive or WinGet manifest.
+#
+# [[apps]]
+# id = "sniffnet"
+# name = "Sniffnet"
+# description = "Cross-platform network traffic monitor written in Rust."
+# tier = "stable"
+# category = "network"
+# homepage = "https://sniffnet.app"
+# license = "Apache-2.0"
+
+# ============================================================================
+# Experimental (Rust-Edge) Tier Applications
+# ============================================================================
+
+[[apps]]
+id = "argus"
+name = "Argus"
+description = "Modern Windows task manager built with Rust and GPUI."
+tier = "experimental"
+category = "system"
+homepage = "https://argustask.com"
+license = "AGPL-3.0"
+replaces = "Task Manager (companion; IFEO omitted on standalone portable binary)"
+
+[apps.github_release]
+repo = "Ray-lea/Argus"
+tag = "v0.10.0"
+url = "https://github.com/Ray-lea/Argus/releases/download/v0.10.0/Argus_0.10.0_x64.exe"
+sha256 = "8f7a86405e7ac0cd9d9dcf28151a664c95ab430f9cb5025bc734effc5550e3e4"
+install_kind = "portable_exe"
+executable = "argus.exe"
+# Note: `Argus_0.10.0_x64.exe` is a standalone portable binary and does NOT ship
+# `argus-taskmgr-launcher.exe`. Per WinDust IFEO safety invariants, `[apps.ifeo]`
+# is intentionally omitted so `taskmgr.exe` is never redirected to an incompatible binary.
+
+[[apps]]
+id = "arke"
+name = "Arke"
+description = "Fast GPU-accelerated file manager for Windows built with Rust and GPUI (never replaces explorer.exe)."
+tier = "experimental"
+category = "shell"
+homepage = "https://github.com/Koimsurai/Arke"
+license = "AGPL-3.0"
+replaces = "File Explorer (companion)"
+
+[apps.github_release]
+repo = "Koimsurai/Arke"
+tag = "v0.15.1"
+url = "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-0.15.1.exe"
+sha256 = "abe23d5d836e31b0ac812c280d40ada60827bd49b9b0e19e9eea515c04f5513d"
+install_kind = "portable_exe"
+executable = "arke.exe"
+
+[[apps]]
+id = "rustshot"
+name = "Rustshot"
+description = "Tiny, fast open-source Rust tool for screenshots, annotation, and capture."
+tier = "experimental"
+category = "utility"
+homepage = "https://github.com/nappsllc/Rustshot"
+license = "Apache-2.0"
+replaces = "Snipping Tool"
+
+[apps.github_release]
+repo = "nappsllc/Rustshot"
+tag = "v0.6.7"
+url = "https://github.com/nappsllc/Rustshot/releases/download/v0.6.7/rustshot-0.6.7-windows-x86_64.exe"
+sha256 = "f171b2d12e32a13eb176b38bceec9a157ea3ee3d7db8ba316d8a34e62f0d4f0e"
+install_kind = "portable_exe"
+executable = "rustshot.exe"
+
+[[apps]]
+id = "oculante"
+name = "Oculante"
+description = "Fast, lightweight Rust image viewer and editor supporting modern formats."
+tier = "experimental"
+category = "viewer"
+homepage = "https://github.com/woelper/oculante"
+license = "MIT"
+replaces = "Windows Photos"
+suggests_default_apps = true
+
+[apps.github_release]
+repo = "woelper/oculante"
+tag = "0.9.6"
+url = "https://github.com/woelper/oculante/releases/download/0.9.6/oculante.exe"
+sha256 = "85bf65b56faa3f353384a9cafbca83e969d73cf7d6d0e0c10e5cd85c0070a6d9"
+install_kind = "portable_exe"
+executable = "oculante.exe"
+
+# ============================================================================
+# Built-in Profiles
+# ============================================================================
+
+[[profiles]]
+id = "safe-debloat"
+name = "Safe Debloat"
+description = "Policy-only Windows 11 and browser debloat (zero apps installed, Defender and Windows Update untouched)."
+tier = "stable"
+apps = []
+tweaks = [
+    "win11_debloat",
+    "just_the_browser_chrome",
+    "just_the_browser_edge",
+    "just_the_browser_brave",
+]
+
+[[profiles]]
+id = "stable"
+name = "Stable"
+description = "Safe Debloat plus battle-tested lightweight native replacements and Everything-backed WSearch optimization."
+tier = "stable"
+apps = [
+    "everything",
+    "flux-launcher",
+    "sumatrapdf",
+    "mpv",
+    "nanazip",
+    "nilesoft-shell",
+    "zed",
+    "krokiet",
+]
+tweaks = [
+    "win11_debloat",
+    "just_the_browser_chrome",
+    "just_the_browser_edge",
+    "just_the_browser_brave",
+    "w_search_disable",
+]
+
+[[profiles]]
+id = "rust-edge"
+name = "Rust Edge"
+description = "Stable profile plus curated experimental Rust portable utilities (Argus, Arke, Rustshot, Oculante)."
+tier = "experimental"
+apps = [
+    "everything",
+    "flux-launcher",
+    "sumatrapdf",
+    "mpv",
+    "nanazip",
+    "nilesoft-shell",
+    "zed",
+    "krokiet",
+    "argus",
+    "arke",
+    "rustshot",
+    "oculante",
+]
+tweaks = [
+    "win11_debloat",
+    "just_the_browser_chrome",
+    "just_the_browser_edge",
+    "just_the_browser_brave",
+    "w_search_disable",
+]
+# `ifeo_taskmgr_app` intentionally omitted: portable Argus does not ship `argus-taskmgr-launcher.exe`.

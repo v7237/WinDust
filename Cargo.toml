@@ -5,6 +5,7 @@ members = [
     "crates/winops",
     "crates/core",
     "crates/cli",
+    "crates/gui",
 ]
 
 [workspace.package]
@@ -17,6 +18,8 @@ license = "MIT"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+eframe = { version = "0.31", default-features = false }
+egui = { version = "0.31", default-features = false }
 hex = "0.4"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
@@ -28,6 +31,7 @@ thiserror = "2"
 toml = "0.8"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+wgpu = { version = "24", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -43,3 +47,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 windust-catalog = { path = "crates/catalog" }
 windust-winops = { path = "crates/winops" }
 windust-core = { path = "crates/core" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

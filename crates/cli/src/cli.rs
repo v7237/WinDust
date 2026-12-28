@@ -34,7 +34,7 @@ pub enum Commands {
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
 pub struct PlanArgs {
-    /// Built-in profile ID (`safe-debloat`, `stable`, `rust-edge`).
+    /// Built-in profile ID (`safe-debloat`, `stable`, `performance`, `rust-edge`).
     #[arg(long, conflicts_with = "profile_file")]
     pub profile: Option<String>,
 
@@ -53,7 +53,7 @@ pub struct PlanArgs {
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
 pub struct ApplyArgs {
-    /// Built-in profile ID (`safe-debloat`, `stable`, `rust-edge`).
+    /// Built-in profile ID (`safe-debloat`, `stable`, `performance`, `rust-edge`).
     #[arg(long, conflicts_with = "profile_file")]
     pub profile: Option<String>,
 

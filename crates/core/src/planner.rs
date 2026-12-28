@@ -3,20 +3,13 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use windust_catalog::{AppEntry, Catalog, TweakId, UserProfileFile};
 use windust_winops::{
-    InstallProbe, RegHive, RegistryPolicyEntry, ServiceStartType, SystemBackend,
-    is_allowed_ifeo_target, policies::policies_for_tweak,
+    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem, RegHive,
+    RegistryPolicyEntry, ServiceStartType, SystemBackend, all_optimizations, find_optimization,
+    is_allowed_ifeo_target, optimization_ids_for_tweak,
 };
 
 use crate::error::CoreError;
 use crate::paths::WinDustPaths;
-
-/// Canonical policy tweak ordering to guarantee deterministic execution plans.
-const POLICY_TWEAK_ORDER: &[TweakId] = &[
-    TweakId::Win11Debloat,
-    TweakId::JustTheBrowserChrome,
-    TweakId::JustTheBrowserEdge,
-    TweakId::JustTheBrowserBrave,
-];
 
 /// Input selection used to build a deterministic `ExecutionPlan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +21,8 @@ pub enum PlanSource {
         name: String,
         apps: Vec<String>,
         tweaks: Vec<TweakId>,
+        #[serde(default)]
+        optimizations: Vec<String>,
         #[serde(default)]
         ifeo_taskmgr_app: Option<String>,
     },
@@ -76,12 +71,19 @@ pub enum PlanStep {
         target_exe: String,
         launcher_relative_path: String,
     },
-    ConfigureServiceWSearch {
+    ConfigureService {
+        optimization_id: String,
+        title: String,
+        service_name: String,
         desired_start_type: ServiceStartType,
         desired_running: bool,
+        #[serde(default)]
+        requires_app: Option<String>,
     },
-    ApplyPolicies {
-        tweak: TweakId,
+    ApplyOptimization {
+        optimization_id: String,
+        title: String,
+        category: OptimizationCategory,
         entries: Vec<RegistryPolicyEntry>,
     },
     ConfigureAutostart {
@@ -104,8 +106,14 @@ impl PlanStep {
             Self::ApplyIfeo {
                 app_id, target_exe, ..
             } => format!("apply_ifeo:{target_exe}->{app_id}"),
-            Self::ConfigureServiceWSearch { .. } => "configure_service:WSearch".to_owned(),
-            Self::ApplyPolicies { tweak, .. } => format!("apply_policies:{}", tweak.as_str()),
+            Self::ConfigureService {
+                service_name,
+                optimization_id,
+                ..
+            } => format!("configure_service:{service_name}({optimization_id})"),
+            Self::ApplyOptimization {
+                optimization_id, ..
+            } => format!("apply_optimization:{optimization_id}"),
             Self::ConfigureAutostart {
                 app_id,
                 run_value_name,
@@ -120,8 +128,8 @@ impl PlanStep {
         match self {
             Self::CreateRestorePoint { .. }
             | Self::ApplyIfeo { .. }
-            | Self::ConfigureServiceWSearch { .. } => true,
-            Self::ApplyPolicies { entries, .. } => {
+            | Self::ConfigureService { .. } => true,
+            Self::ApplyOptimization { entries, .. } => {
                 entries.iter().any(|entry| entry.key.hive == RegHive::Hklm)
             }
             Self::InstallApp { .. } | Self::ConfigureAutostart { .. } => false,
@@ -135,6 +143,8 @@ pub struct ExecutionPlan {
     pub profile_name: String,
     pub apps: Vec<String>,
     pub tweaks: Vec<TweakId>,
+    #[serde(default)]
+    pub optimizations: Vec<String>,
     pub steps: Vec<PlanStep>,
     pub requires_admin: bool,
     pub suggests_default_apps: bool,
@@ -145,8 +155,8 @@ pub struct ExecutionPlan {
 /// 1. `CreateRestorePoint` (unless `options.skip_restore_point`)
 /// 2. `InstallApp` (WinGet preferred when available; automatic fallback to `github_release`)
 /// 3. `ApplyIfeo` (opt-in only when app declares valid `IfeoCapability` with `supports_argv1_passthrough == true`)
-/// 4. `ConfigureServiceWSearch` (STRICT guard: only allowed if `everything` is installed/preexisting or in the plan)
-/// 5. `ApplyPolicies`
+/// 4. `ConfigureService` (enforcing `requires_app` guard — e.g. `WSearch` blocked unless `everything` is present or planned)
+/// 5. `ApplyOptimization` (granular registry policies in deterministic canonical order)
 /// 6. `ConfigureAutostart`
 pub fn build_plan(
     source: &PlanSource,
@@ -159,12 +169,42 @@ pub fn build_plan(
         profile_name,
         apps: raw_apps,
         tweaks: raw_tweaks,
+        optimizations: raw_optimizations,
         ifeo_taskmgr_app,
     } = resolve_source(source, catalog)?;
 
     // Deduplicate while preserving deterministic selection order.
     let apps = dedup_strings(raw_apps);
     let tweaks = dedup_tweaks(raw_tweaks);
+
+    // Combine explicit granular optimization IDs with expanded legacy tweaks, deduplicated.
+    let mut combined_opt_ids = raw_optimizations;
+    for &tweak in &tweaks {
+        for opt_id in optimization_ids_for_tweak(tweak) {
+            combined_opt_ids.push(opt_id.to_owned());
+        }
+    }
+    let unique_opt_ids = dedup_strings(combined_opt_ids);
+
+    // Validate every optimization ID exists and order canonically according to `all_optimizations()`.
+    let mut selected_opt_set: HashSet<String> = HashSet::with_capacity(unique_opt_ids.len());
+    for opt_id in &unique_opt_ids {
+        if find_optimization(opt_id).is_none() {
+            return Err(CoreError::InvalidPlan(format!(
+                "optimization '{opt_id}' does not exist in policy catalog"
+            )));
+        }
+        selected_opt_set.insert(opt_id.clone());
+    }
+
+    let resolved_optimizations: Vec<&OptimizationItem> = all_optimizations()
+        .iter()
+        .filter(|item| selected_opt_set.contains(item.id))
+        .collect();
+    let optimizations: Vec<String> = resolved_optimizations
+        .iter()
+        .map(|item| item.id.to_owned())
+        .collect();
 
     // Validate all requested apps exist in the catalog.
     let mut resolved_apps: Vec<&AppEntry> = Vec::with_capacity(apps.len());
@@ -247,34 +287,48 @@ pub fn build_plan(
         });
     }
 
-    // Step 4: ConfigureServiceWSearch (STRICT guard: requires Everything in plan or installed/preexisting)
-    if tweaks.contains(&TweakId::WSearchDisable) {
-        let everything_in_plan = apps.iter().any(|id| id == "everything");
-        let everything_present = catalog
-            .find_app("everything")
-            .is_some_and(|app| is_app_already_present(app, backend, paths));
+    // Step 4: ConfigureService (enforcing `requires_app` guard — e.g. WSearch requires `everything`)
+    for opt in &resolved_optimizations {
+        if let OptimizationAction::Service {
+            service_name,
+            desired_start_type,
+            desired_running,
+            requires_app,
+        } = &opt.action
+        {
+            if let Some(req_app_id) = requires_app {
+                let in_plan = apps.iter().any(|id| id == req_app_id);
+                let already_present = catalog
+                    .find_app(req_app_id)
+                    .is_some_and(|app| is_app_already_present(app, backend, paths));
+                if !in_plan && !already_present {
+                    return Err(CoreError::InvalidPlan(format!(
+                        "optimization '{}' ({service_name}) is blocked unless '{req_app_id}' is already installed/preexisting or included in the plan",
+                        opt.id
+                    )));
+                }
+            }
 
-        if !everything_in_plan && !everything_present {
-            return Err(CoreError::InvalidPlan(
-                "tweak 'wsearch_disable' is blocked unless 'everything' is already installed/preexisting or included in the plan"
-                    .to_owned(),
-            ));
+            body_steps.push(PlanStep::ConfigureService {
+                optimization_id: opt.id.to_owned(),
+                title: opt.title.to_owned(),
+                service_name: (*service_name).to_owned(),
+                desired_start_type: *desired_start_type,
+                desired_running: *desired_running,
+                requires_app: requires_app.map(str::to_owned),
+            });
         }
-
-        body_steps.push(PlanStep::ConfigureServiceWSearch {
-            desired_start_type: ServiceStartType::Disabled,
-            desired_running: false,
-        });
     }
 
-    // Step 5: ApplyPolicies (canonical deterministic order)
-    for &policy_tweak in POLICY_TWEAK_ORDER {
-        if tweaks.contains(&policy_tweak) {
-            let entries = policies_for_tweak(policy_tweak);
+    // Step 5: ApplyOptimization (registry-based optimizations in canonical order)
+    for opt in &resolved_optimizations {
+        if let OptimizationAction::Registry(entries) = &opt.action {
             if !entries.is_empty() {
-                body_steps.push(PlanStep::ApplyPolicies {
-                    tweak: policy_tweak,
-                    entries,
+                body_steps.push(PlanStep::ApplyOptimization {
+                    optimization_id: opt.id.to_owned(),
+                    title: opt.title.to_owned(),
+                    category: opt.category,
+                    entries: entries.clone(),
                 });
             }
         }
@@ -307,6 +361,7 @@ pub fn build_plan(
         profile_name,
         apps,
         tweaks,
+        optimizations,
         steps,
         requires_admin,
         suggests_default_apps,
@@ -320,7 +375,6 @@ pub(crate) fn probe_app_across_providers(
     backend: &dyn SystemBackend,
     paths: &WinDustPaths,
 ) -> InstallProbe {
-    // Check managed/github first if supported, then winget, returning the first non-NotInstalled result.
     for provider in backend.providers() {
         if !provider.supports_app(app) {
             continue;
@@ -349,6 +403,7 @@ struct ResolvedPlanInput {
     profile_name: String,
     apps: Vec<String>,
     tweaks: Vec<TweakId>,
+    optimizations: Vec<String>,
     ifeo_taskmgr_app: Option<String>,
 }
 
@@ -362,6 +417,7 @@ fn resolve_source(source: &PlanSource, catalog: &Catalog) -> Result<ResolvedPlan
                 profile_name: profile.id.clone(),
                 apps: profile.apps.clone(),
                 tweaks: profile.tweaks.clone(),
+                optimizations: profile.optimizations.clone(),
                 ifeo_taskmgr_app: profile.ifeo_taskmgr_app.clone(),
             })
         }
@@ -369,17 +425,20 @@ fn resolve_source(source: &PlanSource, catalog: &Catalog) -> Result<ResolvedPlan
             profile_name: user_profile.name.clone(),
             apps: user_profile.apps.clone(),
             tweaks: user_profile.tweaks.clone(),
+            optimizations: user_profile.optimizations.clone(),
             ifeo_taskmgr_app: user_profile.ifeo_taskmgr_app.clone(),
         }),
         PlanSource::Custom {
             name,
             apps,
             tweaks,
+            optimizations,
             ifeo_taskmgr_app,
         } => Ok(ResolvedPlanInput {
             profile_name: name.clone(),
             apps: apps.clone(),
             tweaks: tweaks.clone(),
+            optimizations: optimizations.clone(),
             ifeo_taskmgr_app: ifeo_taskmgr_app.clone(),
         }),
     }

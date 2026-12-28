@@ -2,9 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use windust_core::{CheckSeverity, SessionKind, SessionStatus};
-use windust_winops::InstallProbe;
+use windust_winops::{InstallProbe, OptimizationSafety};
 
 use crate::commands::{
     describe_drift_item, describe_plan_step, format_probe, format_session_kind,
@@ -101,23 +101,42 @@ fn draw_catalog_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
             let is_cursor = idx == app.catalog_cursor;
             let prefix = if is_cursor { "> " } else { "  " };
             let line = match row {
-                CatalogRow::Tweak(tweak) => {
-                    let checked = if app.selected_tweaks.contains(tweak) {
+                CatalogRow::Optimization {
+                    id,
+                    category_title,
+                    title,
+                    safety,
+                    requires_admin,
+                    ..
+                } => {
+                    let checked = if app.selected_optimizations.contains(*id) {
                         "[x]"
                     } else {
                         "[ ]"
                     };
+                    let (safety_badge, safety_color) = match safety {
+                        OptimizationSafety::Safe => ("[SAFE]  ", Color::Green),
+                        OptimizationSafety::OptIn => ("[OPT-IN]", Color::Yellow),
+                    };
+                    let admin_tag = if *requires_admin { " [ADMIN]" } else { "" };
                     Line::from(vec![
                         Span::raw(prefix),
                         Span::styled(checked, Style::default().fg(Color::Cyan)),
                         Span::raw(" "),
-                        Span::styled("[POLICY] ", Style::default().fg(Color::Blue)),
-                        Span::raw(tweak.as_str()),
+                        Span::styled(safety_badge, Style::default().fg(safety_color)),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("[{category_title}] "),
+                            Style::default().fg(Color::Blue),
+                        ),
+                        Span::raw(format!("{title} ({id})")),
+                        Span::styled(admin_tag, Style::default().fg(Color::Yellow)),
                     ])
                 }
                 CatalogRow::App {
                     id,
                     name,
+                    category_title,
                     tier_badge,
                     probe,
                     ..
@@ -142,7 +161,12 @@ fn draw_catalog_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
                         Span::styled(checked, Style::default().fg(Color::Cyan)),
                         Span::raw(" "),
                         Span::styled(*tier_badge, Style::default().fg(badge_color)),
-                        Span::raw(format!(" {name} ({id}) — ")),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("[{category_title}] "),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Span::raw(format!("{name} ({id}) — ")),
                         Span::styled(
                             format!("[{}]", format_probe(probe)),
                             Style::default().fg(probe_color),
@@ -159,19 +183,28 @@ fn draw_catalog_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
         })
         .collect();
 
-    let list =
-        List::new(items).block(Block::default().borders(Borders::ALL).title(
-            " Tweaks & Applications (Up/Down to move, Space/Enter to toggle, r to re-probe) ",
-        ));
-    frame.render_widget(list, chunks[1]);
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(
+        " Optimizations & Applications (Up/Down to move, Space/Enter to toggle, r to re-probe) ",
+    ));
+    let mut list_state = ListState::default();
+    if !app.catalog_rows.is_empty() {
+        list_state.select(Some(app.catalog_cursor));
+    }
+    frame.render_stateful_widget(list, chunks[1], &mut list_state);
 
     let detail_text = match app.catalog_rows.get(app.catalog_cursor) {
         Some(CatalogRow::App {
-            name, description, ..
-        }) => format!("{name}: {description}"),
-        Some(CatalogRow::Tweak(tweak)) => {
-            format!("Policy / Integration tweak: {}", tweak.as_str())
-        }
+            name,
+            category_title,
+            description,
+            ..
+        }) => format!("[{category_title}] {name}: {description}"),
+        Some(CatalogRow::Optimization {
+            category_title,
+            title,
+            description,
+            ..
+        }) => format!("[{category_title}] {title}: {description}"),
         None => "No item selected.".to_owned(),
     };
     let detail = Paragraph::new(detail_text)

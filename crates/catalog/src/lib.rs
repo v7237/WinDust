@@ -50,6 +50,28 @@ impl Catalog {
             .collect();
         Some(apps)
     }
+
+    /// Returns all catalog applications in `category`, sorted by `(rank, name)`.
+    #[must_use]
+    pub fn apps_in_category(&self, category: AppCategory) -> Vec<&AppEntry> {
+        let mut apps: Vec<&AppEntry> = self
+            .apps
+            .iter()
+            .filter(|app| app.category == category)
+            .collect();
+        apps.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.name.cmp(&b.name)));
+        apps
+    }
+
+    /// Returns all [`AppCategory`] variants present in the catalog in curated [`AppCategory::ALL`] order.
+    #[must_use]
+    pub fn categories_present(&self) -> Vec<AppCategory> {
+        AppCategory::ALL
+            .iter()
+            .copied()
+            .filter(|cat| self.apps.iter().any(|app| app.category == *cat))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +131,13 @@ tweaks = []
             .expect("safe-debloat profile missing");
         assert!(safe.apps.is_empty());
         assert!(!safe.tweaks.is_empty());
+        assert!(!safe.optimizations.is_empty());
+        assert!(
+            !safe
+                .optimizations
+                .iter()
+                .any(|id| id == "svc_wsearch_disable")
+        );
 
         let stable = catalog
             .find_profile("stable")
@@ -116,6 +145,24 @@ tweaks = []
         assert!(stable.apps.contains(&"everything".to_string()));
         assert!(stable.apps.contains(&"krokiet".to_string()));
         assert!(stable.tweaks.contains(&TweakId::WSearchDisable));
+        assert!(
+            stable
+                .optimizations
+                .iter()
+                .any(|id| id == "svc_wsearch_disable")
+        );
+
+        let performance = catalog
+            .find_profile("performance")
+            .expect("performance profile missing");
+        assert!(performance.apps.contains(&"file-pilot".to_string()));
+        assert!(performance.apps.contains(&"system-informer".to_string()));
+        assert!(
+            performance
+                .optimizations
+                .iter()
+                .any(|id| id == "perf_enable_hags")
+        );
 
         let everything = catalog
             .find_app("everything")
@@ -144,7 +191,22 @@ tweaks = []
             "Argus portable asset must not declare IFEO without verified launcher binary"
         );
 
+        assert_eq!(catalog.apps.len(), 39);
+        assert_eq!(catalog.categories_present().len(), AppCategory::ALL.len());
+
         for app in &catalog.apps {
+            assert!(
+                !app.author.trim().is_empty(),
+                "missing author on {}",
+                app.id
+            );
+            assert!(!app.stack.trim().is_empty(), "missing stack on {}", app.id);
+            assert!(app.rank >= 1, "rank must be >= 1 on {}", app.id);
+            assert!(
+                !app.impact_note.trim().is_empty(),
+                "missing impact_note on {}",
+                app.id
+            );
             if let Some(gh) = &app.github_release {
                 assert!(validator::is_valid_sha256(&gh.sha256));
                 assert!(gh.url.starts_with(&format!(
@@ -411,9 +473,13 @@ ifeo_taskmgr_app = "taskmgr-good"
         let catalog = Catalog::load_embedded().expect("embedded catalog");
         let dir = tempdir().expect("create tempdir");
 
-        for profile_id in ["safe-debloat", "stable", "rust-edge"] {
+        for profile_id in ["safe-debloat", "stable", "performance", "rust-edge"] {
             let exported =
                 user_profile_from_builtin(&catalog, profile_id).expect("build user profile");
+            assert!(
+                !exported.optimizations.is_empty(),
+                "built-in profile {profile_id} must carry granular optimizations"
+            );
             let file_path = dir.path().join(format!("{profile_id}.profile.toml"));
             save_user_profile(&file_path, &exported, &catalog).expect("save user profile");
 
@@ -428,6 +494,7 @@ ifeo_taskmgr_app = "taskmgr-good"
             base_profile: Some("stable".to_string()),
             apps: vec!["does-not-exist".to_string()],
             tweaks: vec![TweakId::Win11Debloat],
+            optimizations: vec![],
             ifeo_taskmgr_app: None,
         };
         let bad_path = dir.path().join("bad.profile.toml");
@@ -553,5 +620,80 @@ tweaks = ["ifeo_taskmgr"]
 ifeo_taskmgr_app = "tool"
 "#;
         assert!(Catalog::load_from_str(incapable_ifeo_app).is_err());
+    }
+
+    #[test]
+    fn category_helpers_aliases_and_ranking_work() {
+        let catalog = Catalog::load_embedded().expect("embedded catalog");
+
+        for &cat in AppCategory::ALL {
+            assert!(!cat.title().is_empty());
+            assert!(!cat.replaces_label().is_empty());
+            assert!(!cat.as_str().is_empty());
+
+            let ranked = catalog.apps_in_category(cat);
+            assert!(
+                !ranked.is_empty(),
+                "category {:?} must have at least one app",
+                cat
+            );
+            assert!(
+                ranked.windows(2).all(|w| w[0].rank <= w[1].rank),
+                "category {:?} apps must be sorted by rank",
+                cat
+            );
+        }
+
+        // Verify legacy v0.1 category names still deserialize via serde aliases.
+        let legacy_toml = r#"
+schema_version = 1
+
+[[apps]]
+id = "legacy-viewer"
+name = "Legacy Viewer"
+description = "Uses legacy category alias"
+tier = "stable"
+category = "viewer"
+homepage = "https://example.com"
+license = "MIT"
+[apps.winget]
+id = "Example.Viewer"
+"#;
+        let parsed = Catalog::load_from_str(legacy_toml).expect("legacy category alias must parse");
+        assert_eq!(parsed.apps[0].category, AppCategory::PhotoViewer);
+        assert_eq!(parsed.apps[0].rank, 1);
+
+        // Reject rank = 0 and invalid optimization IDs.
+        let bad_rank = r#"
+schema_version = 1
+
+[[apps]]
+id = "zero-rank"
+name = "Zero Rank"
+description = "Invalid rank"
+tier = "stable"
+category = "editor"
+homepage = "https://example.com"
+license = "MIT"
+rank = 0
+[apps.winget]
+id = "Example.Zero"
+"#;
+        assert!(Catalog::load_from_str(bad_rank).is_err());
+
+        let bad_opt = r#"
+schema_version = 1
+apps = []
+
+[[profiles]]
+id = "bad-opt"
+name = "Bad Opt"
+description = "Invalid optimization id"
+tier = "stable"
+apps = []
+tweaks = []
+optimizations = ["../escape"]
+"#;
+        assert!(Catalog::load_from_str(bad_opt).is_err());
     }
 }

@@ -228,10 +228,55 @@ pub struct DownloadedFile {
 }
 
 /// Result of inspecting standard Windows pending-reboot registry indicators.
+///
+/// Separates blocking servicing/update indicators (`CBS\RebootPending`,
+/// `WindowsUpdate\Auto Update\RebootRequired`) in `blocking_reasons` from advisory
+/// `PendingFileRenameOperations` entries in `warning_reasons`, while preserving
+/// `pending` and combined `reasons` for backward compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRebootStatus {
     pub pending: bool,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub blocking_reasons: Vec<String>,
+    #[serde(default)]
+    pub warning_reasons: Vec<String>,
+}
+
+impl PendingRebootStatus {
+    /// Returns a clean status with no pending-reboot indicators.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            pending: false,
+            reasons: Vec::new(),
+            blocking_reasons: Vec::new(),
+            warning_reasons: Vec::new(),
+        }
+    }
+
+    /// Builds a `PendingRebootStatus` from blocking (CBS / Windows Update) and
+    /// warning-only (`PendingFileRenameOperations`) reasons.
+    #[must_use]
+    pub fn from_split(blocking_reasons: Vec<String>, warning_reasons: Vec<String>) -> Self {
+        let mut reasons = Vec::with_capacity(blocking_reasons.len() + warning_reasons.len());
+        reasons.extend(blocking_reasons.iter().cloned());
+        reasons.extend(warning_reasons.iter().cloned());
+        let pending = !reasons.is_empty();
+        Self {
+            pending,
+            reasons,
+            blocking_reasons,
+            warning_reasons,
+        }
+    }
+
+    /// Returns `true` when at least one blocking servicing/Windows Update reboot
+    /// indicator (`CBS\RebootPending` or `WindowsUpdate\Auto Update\RebootRequired`) is present.
+    #[must_use]
+    pub fn has_blocking_reboot(&self) -> bool {
+        !self.blocking_reasons.is_empty()
+    }
 }
 
 /// Outcome of a best-effort Windows System Restore Point creation.
@@ -267,6 +312,13 @@ pub trait ServiceOps: Send + Sync {
 pub trait AutostartOps: Send + Sync {
     fn read_run_entry(&self, value_name: &str) -> Result<Option<String>, WinOpsError>;
     fn write_run_entry(&self, value_name: &str, command_line: &str) -> Result<(), WinOpsError>;
+    /// Writes an exact raw `HKCU\...\Run` command line without re-quoting, used by rollback
+    /// to restore pre-existing unquoted entries with arguments byte-for-byte.
+    fn write_raw_run_entry(
+        &self,
+        value_name: &str,
+        raw_command_line: &str,
+    ) -> Result<(), WinOpsError>;
     fn delete_run_entry(&self, value_name: &str) -> Result<(), WinOpsError>;
 }
 
@@ -311,6 +363,7 @@ pub trait SystemInspector: Send + Sync {
     fn free_disk_bytes(&self, path: &Path) -> Result<u64, WinOpsError>;
     fn has_pending_reboot(&self) -> Result<PendingRebootStatus, WinOpsError>;
     fn winget_available(&self) -> bool;
+    fn path_exists(&self, path: &Path) -> bool;
     fn create_restore_point(&self, description: &str) -> RestorePointOutcome;
     fn open_default_apps_settings(&self) -> Result<(), WinOpsError>;
 }

@@ -297,6 +297,17 @@ impl AutostartOps for RealAutostartOps {
             .write_value(&Self::run_key(value_name), &RegValue::String(quoted))
     }
 
+    fn write_raw_run_entry(
+        &self,
+        value_name: &str,
+        raw_command_line: &str,
+    ) -> Result<(), WinOpsError> {
+        self.registry.write_value(
+            &Self::run_key(value_name),
+            &RegValue::String(raw_command_line.to_owned()),
+        )
+    }
+
     fn delete_run_entry(&self, value_name: &str) -> Result<(), WinOpsError> {
         self.registry.delete_value(&Self::run_key(value_name))
     }
@@ -378,6 +389,7 @@ mod win32_impl {
     use std::ffi::OsStr;
     use std::io::ErrorKind;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
     use std::ptr;
@@ -398,8 +410,8 @@ mod win32_impl {
         SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CHANGE_CONFIG,
         SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_NO_CHANGE,
         SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_SYSTEM_START,
-        StartServiceW,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        SERVICE_SYSTEM_START, StartServiceW,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -417,6 +429,20 @@ mod win32_impl {
 
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
     const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x0000_0220;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct SidGuard(PSID);
+
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `AllocateAndInitializeSid`.
+                unsafe {
+                    FreeSid(self.0);
+                }
+            }
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -681,9 +707,16 @@ mod win32_impl {
                 }
             }
 
+            let min_config_size = std::mem::size_of::<QUERY_SERVICE_CONFIGW>();
+            if (needed as usize) < min_config_size {
+                return Err(WinOpsError::Service(format!(
+                    "QueryServiceConfigW('{service_name}') reported buffer size {needed} smaller than QUERY_SERVICE_CONFIGW ({min_config_size})"
+                )));
+            }
+
             let mut buf = vec![0_u8; needed as usize];
             let mut returned: u32 = 0;
-            // SAFETY: `buf` has at least `needed` bytes; `QUERY_SERVICE_CONFIGW` is filled by Win32.
+            // SAFETY: `buf` has at least `needed >= size_of::<QUERY_SERVICE_CONFIGW>()` bytes; `QUERY_SERVICE_CONFIGW` is filled by Win32.
             let ok = unsafe {
                 QueryServiceConfigW(
                     svc.0,
@@ -698,6 +731,11 @@ mod win32_impl {
                     &format!("QueryServiceConfigW('{service_name}') failed"),
                     code,
                 ));
+            }
+            if (returned as usize) < min_config_size {
+                return Err(WinOpsError::Service(format!(
+                    "QueryServiceConfigW('{service_name}') returned {returned} bytes, smaller than QUERY_SERVICE_CONFIGW ({min_config_size})"
+                )));
             }
 
             // SAFETY: `QueryServiceConfigW` succeeded and initialized the struct at the start of `buf`.
@@ -757,18 +795,20 @@ mod win32_impl {
                 return Ok(());
             }
 
-            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-            // SAFETY: Sends `SERVICE_CONTROL_STOP` to the valid service handle.
-            let ok = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
-            if ok == 0 {
-                let code = unsafe { GetLastError() };
-                if code == ERROR_SERVICE_NOT_ACTIVE {
-                    return Ok(());
+            if current.dwCurrentState != SERVICE_STOP_PENDING {
+                let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                // SAFETY: Sends `SERVICE_CONTROL_STOP` to the valid service handle.
+                let ok = unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) };
+                if ok == 0 {
+                    let code = unsafe { GetLastError() };
+                    if code == ERROR_SERVICE_NOT_ACTIVE {
+                        return Ok(());
+                    }
+                    return Err(map_win32_service_err(
+                        &format!("ControlService(STOP, '{service_name}') failed"),
+                        code,
+                    ));
                 }
-                return Err(map_win32_service_err(
-                    &format!("ControlService(STOP, '{service_name}') failed"),
-                    code,
-                ));
             }
 
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -794,17 +834,19 @@ mod win32_impl {
                 return Ok(());
             }
 
-            // SAFETY: Starts the valid service handle with zero arguments.
-            let ok = unsafe { StartServiceW(svc.0, 0, ptr::null()) };
-            if ok == 0 {
-                let code = unsafe { GetLastError() };
-                if code == ERROR_SERVICE_ALREADY_RUNNING {
-                    return Ok(());
+            if current.dwCurrentState != SERVICE_START_PENDING {
+                // SAFETY: Starts the valid service handle with zero arguments.
+                let ok = unsafe { StartServiceW(svc.0, 0, ptr::null()) };
+                if ok == 0 {
+                    let code = unsafe { GetLastError() };
+                    if code == ERROR_SERVICE_ALREADY_RUNNING {
+                        return Ok(());
+                    }
+                    return Err(map_win32_service_err(
+                        &format!("StartServiceW('{service_name}') failed"),
+                        code,
+                    ));
                 }
-                return Err(map_win32_service_err(
-                    &format!("StartServiceW('{service_name}') failed"),
-                    code,
-                ));
             }
 
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -867,7 +909,7 @@ mod win32_impl {
         }
 
         fn is_elevated(&self) -> Result<bool, WinOpsError> {
-            let mut admin_sid: PSID = ptr::null_mut();
+            let mut raw_sid: PSID = ptr::null_mut();
             // SAFETY: Allocates the well-known BUILTIN\Administrators SID.
             let alloc_ok = unsafe {
                 AllocateAndInitializeSid(
@@ -881,7 +923,7 @@ mod win32_impl {
                     0,
                     0,
                     0,
-                    &mut admin_sid,
+                    &mut raw_sid,
                 )
             };
             if alloc_ok == 0 {
@@ -890,14 +932,13 @@ mod win32_impl {
                     "AllocateAndInitializeSid failed (Win32 error {code})"
                 )));
             }
+            let admin_sid = SidGuard(raw_sid);
 
             let mut is_member: BOOL = FALSE;
-            // SAFETY: Checks effective token membership against the allocated SID and frees the SID.
-            let check_ok = unsafe {
-                let res = CheckTokenMembership(ptr::null_mut(), admin_sid, &mut is_member);
-                FreeSid(admin_sid);
-                res
-            };
+            // SAFETY: Checks effective token membership against the allocated SID; `SidGuard`
+            // frees the SID on drop AFTER `GetLastError()` has been captured on error.
+            let check_ok =
+                unsafe { CheckTokenMembership(ptr::null_mut(), admin_sid.0, &mut is_member) };
             if check_ok == 0 {
                 let code = unsafe { GetLastError() };
                 return Err(WinOpsError::Other(format!(
@@ -943,34 +984,39 @@ mod win32_impl {
         }
 
         fn has_pending_reboot(&self) -> Result<PendingRebootStatus, WinOpsError> {
-            let mut reasons = Vec::new();
+            let mut blocking_reasons = Vec::new();
+            let mut warning_reasons = Vec::new();
 
             if key_exists(
                 RegHive::Hklm,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
             ) {
-                reasons.push("Component Based Servicing (CBS) RebootPending".to_owned());
+                blocking_reasons.push("Component Based Servicing (CBS) RebootPending".to_owned());
             }
 
             if key_exists(
                 RegHive::Hklm,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
             ) {
-                reasons.push("Windows Update RebootRequired".to_owned());
+                blocking_reasons.push("Windows Update RebootRequired".to_owned());
             }
 
             if has_non_empty_pending_file_renames() {
-                reasons.push("Session Manager PendingFileRenameOperations".to_owned());
+                warning_reasons.push("Session Manager PendingFileRenameOperations".to_owned());
             }
 
-            Ok(PendingRebootStatus {
-                pending: !reasons.is_empty(),
-                reasons,
-            })
+            Ok(PendingRebootStatus::from_split(
+                blocking_reasons,
+                warning_reasons,
+            ))
         }
 
         fn winget_available(&self) -> bool {
             WinGetProvider::new().is_available()
+        }
+
+        fn path_exists(&self, path: &Path) -> bool {
+            path.exists()
         }
 
         fn create_restore_point(&self, description: &str) -> RestorePointOutcome {
@@ -980,6 +1026,7 @@ mod win32_impl {
             );
 
             match Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -1120,14 +1167,15 @@ mod non_windows_stub {
         }
 
         fn has_pending_reboot(&self) -> Result<PendingRebootStatus, WinOpsError> {
-            Ok(PendingRebootStatus {
-                pending: false,
-                reasons: Vec::new(),
-            })
+            Ok(PendingRebootStatus::none())
         }
 
         fn winget_available(&self) -> bool {
             false
+        }
+
+        fn path_exists(&self, path: &Path) -> bool {
+            path.exists()
         }
 
         fn create_restore_point(&self, _description: &str) -> RestorePointOutcome {

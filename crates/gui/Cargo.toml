@@ -1,0 +1,30 @@
+[package]
+name = "windust-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimalist dark native GUI frontend for WinDust (eframe/egui)"
+
+[[bin]]
+name = "windust-gui"
+path = "src/main.rs"
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu", "dep:wgpu"]
+
+[dependencies]
+eframe = { workspace = true, features = ["default_fonts", "accesskit"] }
+egui = { workspace = true, features = ["default_fonts"] }
+wgpu = { workspace = true, optional = true }
+windust-catalog.workspace = true
+windust-core.workspace = true
+windust-winops.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
+
+[dev-dependencies]
+tempfile.workspace = true

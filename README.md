@@ -2,21 +2,23 @@
 
 **WinDust** is an open-source (**MIT**), 100% **Rust** transactional optimizer and native-app integrator for **Windows 11 (build >= 22000)**.
 
-It combines reversible official Windows/browser policies, verified native Rust & C/C++ replacement apps, and an atomic write-ahead journal with automatic LIFO rollback and drift repair—accessible through both a scriptable **CLI** (`clap`) and an interactive 4-tab **TUI** (`ratatui`).
+It combines reversible official Windows/browser policies, verified native Rust & C/C++ replacement apps, and an atomic write-ahead journal with automatic LIFO rollback and drift repair—accessible through a scriptable **CLI** (`clap`), an interactive 4-tab **TUI** (`ratatui`), and a minimalist dark native **GUI** (`windust-gui.exe`, `eframe`/`egui`).
 
 ---
 
 ## Key Features
 
-- **Safe, Reversible Policy Debloat:** Uses official Windows 11 Group Policy / Registry keys (`win11_debloat`) and **Just the Browser** policies for Chrome, Edge, and Brave.
+- **49 Granular, 100% Reversible Optimizations (7 Categories):** Individually toggleable policies & safe SCM services across *Privacy & Telemetry*, *AI, Copilot & Recall*, *Shell & Explorer UX*, *Performance & Gaming*, *Safe Services* (including `WSearch` strictly gated on `everything`, `DiagTrack`, `WerSvc`, `MapsBroker`, `SysMain`, `Fax`, `RemoteRegistry`), *Browser Hardening (`Just the Browser` for Chrome, Edge, Brave, and Firefox)*, and *Network & Updates UX*.
+- **39 Ranked Native Replacement Apps (18 Windows Bottleneck Categories):** Curated `#1`/`#2`/`#3` replacements with live-verified authors, GitHub star counts, tech stacks, and impact notes covering File Managers (`Arke`, `File Pilot`, `Yazi`), Photo Viewers (`IrfanView`, `Oculante`, `qView`), Task Managers (`System Informer`, `Argus`), Search & Launchers (`Everything (1.4 estable)`, `Flux Launcher`, `Flow Launcher`), Context Menu, PDF, Media, Archive, Screenshot, Clipboard, Calculator, Editors, Storage Cleaners, Network/Firewall, Uninstallers, Terminals, Window Tiling, and Hardware Utilities.
 - **Verified Hybrid Package Management:**
   - **WinGet** (`--exact --source winget`, treating exit code `0x8A15002B` as already installed without triggering rollback).
   - **GitHub Releases (Strictly Portable Only):** Only `PortableExe` or `PortableZip` assets (never setup/NSIS installers), installed under `%LOCALAPPDATA%\WinDust\apps\<id>`.
-  - **Mandatory Cryptographic & Network Hardening:** Every `github_release` entry requires a real 64-hex **SHA-256** digest, HTTPS-only redirects restricted to `github.com` and `*.githubusercontent.com`, a 250 MiB streaming download cap, and Zip Slip protection (`enclosed_name()`).
-- **Curated Built-In Profiles:**
-  - `safe-debloat`: Official Windows 11 + browser policies only (0 apps).
-  - `stable`: `safe-debloat` + battle-tested native replacements including **Everything (1.4 estable)** (directly compatible with Flux Launcher IPC) coupled with reversible `WSearch` management.
-  - `rust-edge`: `stable` + experimental Rust-native desktop replacements.
+  - **Mandatory Cryptographic & Network Hardening:** Every `github_release` entry requires a real 64-hex **SHA-256** digest, HTTPS-only redirects restricted to `github.com` and `*.githubusercontent.com`, a 250 MiB streaming download cap, Zip Slip protection (`enclosed_name()`), and a `10,000`-file ZIP extraction cap.
+- **4 Curated Built-In Profiles:**
+  - `safe-debloat`: 36 default-safe Windows 11 + browser policies only (0 apps).
+  - `stable` (*Balanced*): 37 safe optimizations (incl. `WSearch` paired with **Everything (1.4 estable)**) + 12 battle-tested native replacements.
+  - `performance`: 43 optimizations (safe + gaming/SSD/latency opt-in tweaks) + 16 power workstation replacements.
+  - `rust-edge`: 37 safe optimizations + 18 Rust-native & modern replacements.
 - **Transactional Engine & Write-Ahead Journal:**
   - **Granular Pre-Flight Checks:** Windows 11 build (`>= 22000`), disk space, WinGet availability, pending Windows Update reboot (`--force-pending-reboot`), and granular UAC (Administrator elevation is **never** required for `plan`, `status`, read-only `doctor`, `export`, or `--dry-run`).
   - **Prefetch Before Mutation:** All `github_release` artifacts are downloaded and SHA-256 verified *before* any OS change occurs.
@@ -43,6 +45,20 @@ Running `windust` with no subcommand launches the 4-tab `ratatui` interface (Pro
 
 ```powershell
 windust
+```
+
+### Native Dark GUI (`windust-gui.exe`)
+
+WinDust ships an executive-grade, event-driven, **0%-idle-CPU** 5-view native dark GUI (`crates/gui`: *Optimizations*, *App Replacements*, *Plan & Apply*, *Doctor*, *Rollback*) with native Windows Segoe UI / Consolas typography, collapsible category accordions with exact Registry/Service inspection, ranked app replacement cards, and direct `windust-core::Engine` execution on a background worker thread:
+
+```powershell
+# Default OpenGL backend (`glow`, lightweight binary for desktop Windows 11 GPUs)
+cargo build --release -p windust-gui
+.\target\release\windust-gui.exe
+
+# Optional DX12/Vulkan backend (`wgpu`, recommended for Windows Sandbox / VMs via DX12 WARP)
+cargo build --release -p windust-gui --no-default-features --features wgpu
+.\target\release\windust-gui.exe
 ```
 
 ### CLI Subcommands
@@ -83,28 +99,31 @@ windust export --profile stable --output .\my-profile.toml
 
 ## Architecture
 
-WinDust is organized as a 4-crate Cargo workspace with strict separation between pure logic and OS calls:
+WinDust is organized as a 5-crate Cargo workspace with strict separation between pure logic and OS calls:
 
 ```text
-+---------------------------------------------------------------+
-|  crates/cli  (windust.exe: clap CLI + 4-tab ratatui TUI)      |
-+-------------------------------+-------------------------------+
-                                |
-                                v
-+---------------------------------------------------------------+
-|  crates/core (Planner, Preflight, Prefetch+SHA256, Atomic     |
-|               Write-Ahead Journal, Engine, Doctor)            |
-+---------------+-------------------------------+---------------+
-                |                               |
-                v                               v
-+-------------------------------+  +----------------------------+
-|  crates/catalog               |  |  crates/winops             |
-|  - Embedded catalog.toml      |  |  - SystemBackend traits    |
-|  - Strict SHA-256 validator   |  |  - RealSystemBackend (Win32|
-|  - profile.toml import/export |  |    Registry/SCM/IFEO/WinGet|
-+-------------------------------+  |    GitHub portable)        |
-                                   |  - MockSystemBackend       |
-                                   +----------------------------+
++--------------------------------+  +--------------------------------+
+|  crates/cli (windust.exe)      |  |  crates/gui (windust-gui.exe)  |
+|  clap CLI + 4-tab ratatui TUI  |  |  eframe/egui dark native GUI   |
++---------------+----------------+  +----------------+---------------+
+                |                                    |
+                +-----------------+------------------+
+                                  |
+                                  v
++--------------------------------------------------------------------+
+|  crates/core (Planner, Preflight, Prefetch+SHA256, Atomic          |
+|               Write-Ahead Journal, Engine, Doctor)                 |
++---------------+------------------------------------+---------------+
+                |                                    |
+                v                                    v
++-------------------------------+  +---------------------------------+
+|  crates/catalog               |  |  crates/winops                  |
+|  - Embedded catalog.toml      |  |  - SystemBackend traits         |
+|  - Strict SHA-256 validator   |  |  - RealSystemBackend (Win32     |
+|  - profile.toml import/export |  |    Registry/SCM/IFEO/WinGet     |
++-------------------------------+  |    GitHub portable)             |
+                                   |  - MockSystemBackend            |
+                                   +---------------------------------+
 ```
 
 Runtime data is stored in `%LOCALAPPDATA%\WinDust\` (`apps/`, `cache/`, `journal/`), overridable via the `WINDUST_HOME` environment variable.

@@ -4,6 +4,10 @@ use thiserror::Error;
 /// Current supported schema version for `catalog.toml` and `profile.toml`.
 pub const SCHEMA_VERSION: u32 = 1;
 
+fn default_rank() -> u8 {
+    1
+}
+
 /// Root catalog structure loaded from embedded or external `catalog.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -36,20 +40,135 @@ pub enum Tier {
     Experimental,
 }
 
-/// Functional category for grouping apps in CLI output and the ratatui TUI.
+/// Functional Windows bottleneck category for grouping apps in CLI, TUI, and GUI views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppCategory {
-    Shell,
-    Search,
-    System,
-    Network,
-    Cleanup,
-    Utility,
-    Editor,
-    Viewer,
-    Media,
+    FileManager,
+    #[serde(alias = "viewer")]
+    PhotoViewer,
+    #[serde(alias = "system")]
+    TaskManager,
+    #[serde(alias = "search")]
+    SearchLauncher,
+    #[serde(alias = "shell")]
+    ContextMenu,
+    PdfViewer,
+    #[serde(alias = "media")]
+    MediaPlayer,
     Archive,
+    Screenshot,
+    Clipboard,
+    Calculator,
+    Editor,
+    #[serde(alias = "cleanup")]
+    StorageCleaner,
+    #[serde(alias = "network")]
+    NetworkFirewall,
+    PackageManager,
+    TerminalShell,
+    WindowManager,
+    #[serde(alias = "utility")]
+    HardwareUtility,
+}
+
+impl AppCategory {
+    /// All application categories in curated presentation order.
+    pub const ALL: &'static [Self] = &[
+        Self::FileManager,
+        Self::PhotoViewer,
+        Self::TaskManager,
+        Self::SearchLauncher,
+        Self::ContextMenu,
+        Self::PdfViewer,
+        Self::MediaPlayer,
+        Self::Archive,
+        Self::Screenshot,
+        Self::Clipboard,
+        Self::Calculator,
+        Self::Editor,
+        Self::StorageCleaner,
+        Self::NetworkFirewall,
+        Self::PackageManager,
+        Self::TerminalShell,
+        Self::WindowManager,
+        Self::HardwareUtility,
+    ];
+
+    /// Canonical kebab-case string identifier for serialization and filtering.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileManager => "file-manager",
+            Self::PhotoViewer => "photo-viewer",
+            Self::TaskManager => "task-manager",
+            Self::SearchLauncher => "search-launcher",
+            Self::ContextMenu => "context-menu",
+            Self::PdfViewer => "pdf-viewer",
+            Self::MediaPlayer => "media-player",
+            Self::Archive => "archive",
+            Self::Screenshot => "screenshot",
+            Self::Clipboard => "clipboard",
+            Self::Calculator => "calculator",
+            Self::Editor => "editor",
+            Self::StorageCleaner => "storage-cleaner",
+            Self::NetworkFirewall => "network-firewall",
+            Self::PackageManager => "package-manager",
+            Self::TerminalShell => "terminal-shell",
+            Self::WindowManager => "window-manager",
+            Self::HardwareUtility => "hardware-utility",
+        }
+    }
+
+    /// Human-readable display title for section headers and filter chips.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::FileManager => "File Manager",
+            Self::PhotoViewer => "Photo Viewer",
+            Self::TaskManager => "Task Manager",
+            Self::SearchLauncher => "Search & Launcher",
+            Self::ContextMenu => "Context Menu & Shell",
+            Self::PdfViewer => "PDF & Document Viewer",
+            Self::MediaPlayer => "Media Player",
+            Self::Archive => "Archive Manager",
+            Self::Screenshot => "Screenshot & Capture",
+            Self::Clipboard => "Clipboard Manager",
+            Self::Calculator => "Calculator",
+            Self::Editor => "Text & Code Editor",
+            Self::StorageCleaner => "Storage & Duplicate Cleaner",
+            Self::NetworkFirewall => "Network & Firewall",
+            Self::PackageManager => "Uninstaller & Package Manager",
+            Self::TerminalShell => "Terminal Emulator",
+            Self::WindowManager => "Window Tiling",
+            Self::HardwareUtility => "Utilities & Hardware",
+        }
+    }
+
+    /// Short description of the Windows built-in component this category replaces or augments.
+    #[must_use]
+    pub const fn replaces_label(self) -> &'static str {
+        match self {
+            Self::FileManager => "Replaces File Explorer (companion)",
+            Self::PhotoViewer => "Replaces Windows Photos",
+            Self::TaskManager => "Replaces Task Manager",
+            Self::SearchLauncher => "Replaces Windows Search & Start",
+            Self::ContextMenu => "Replaces Windows 11 Context Menu",
+            Self::PdfViewer => "Replaces Microsoft Edge PDF",
+            Self::MediaPlayer => "Replaces Windows Media Player",
+            Self::Archive => "Replaces Windows Compressed Folders",
+            Self::Screenshot => "Replaces Snipping Tool",
+            Self::Clipboard => "Replaces Windows Clipboard History",
+            Self::Calculator => "Replaces Windows Calculator",
+            Self::Editor => "Replaces Windows Notepad",
+            Self::StorageCleaner => "Replaces Storage Sense & Disk Cleanup",
+            Self::NetworkFirewall => "Replaces Windows Firewall UI",
+            Self::PackageManager => "Replaces Apps & Features / Store",
+            Self::TerminalShell => "Replaces Windows Console / Terminal",
+            Self::WindowManager => "Enhances Windows Snap Layouts",
+            Self::HardwareUtility => "Replaces Explorer Copy & OEM Suites",
+        }
+    }
 }
 
 /// Curated application entry in `catalog.toml`.
@@ -62,6 +181,19 @@ pub struct AppEntry {
     pub category: AppCategory,
     pub homepage: String,
     pub license: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    #[serde(default)]
+    pub github_stars: Option<u32>,
+    #[serde(default)]
+    pub stack: String,
+    /// Relative rank within [`Self::category`] (`1` = top pick).
+    #[serde(default = "default_rank")]
+    pub rank: u8,
+    #[serde(default)]
+    pub impact_note: String,
     #[serde(default)]
     pub replaces: Option<String>,
     #[serde(default)]
@@ -175,6 +307,9 @@ pub struct ProfileDef {
     pub apps: Vec<String>,
     #[serde(default)]
     pub tweaks: Vec<TweakId>,
+    /// Granular reversible optimization IDs selected by this profile.
+    #[serde(default)]
+    pub optimizations: Vec<String>,
     /// Explicit opt-in app ID for `TweakId::IfeoTaskmgr`. Only valid if the
     /// referenced app declares a compatible `IfeoCapability`.
     #[serde(default)]
@@ -192,6 +327,9 @@ pub struct UserProfileFile {
     pub apps: Vec<String>,
     #[serde(default)]
     pub tweaks: Vec<TweakId>,
+    /// Granular reversible optimization IDs exported/imported alongside legacy `tweaks`.
+    #[serde(default)]
+    pub optimizations: Vec<String>,
     #[serde(default)]
     pub ifeo_taskmgr_app: Option<String>,
 }

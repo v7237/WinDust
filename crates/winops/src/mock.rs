@@ -123,6 +123,10 @@ struct MockState {
     managed_apps: BTreeMap<String, InstalledArtifact>,
     /// Apps installed by WinDust whose managed binary was externally deleted (for `doctor` drift tests).
     missing_managed_binaries: BTreeSet<String>,
+    /// Explicitly seeded virtual paths treated as existing by `SystemInspector::path_exists`.
+    existing_paths: BTreeSet<String>,
+    /// Explicitly removed virtual paths forced to report `false` by `SystemInspector::path_exists`.
+    removed_paths: BTreeSet<String>,
     windows_build: u32,
     is_elevated: bool,
     free_disk_bytes: u64,
@@ -137,6 +141,12 @@ struct MockState {
     faults: Vec<ArmedFault>,
 }
 
+fn normalize_virtual_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
 impl Default for MockState {
     fn default() -> Self {
         let mut services = BTreeMap::new();
@@ -145,6 +155,48 @@ impl Default for MockState {
             ServiceState {
                 start_type: ServiceStartType::Automatic,
                 running: true,
+            },
+        );
+        services.insert(
+            "diagtrack".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Automatic,
+                running: true,
+            },
+        );
+        services.insert(
+            "wersvc".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Manual,
+                running: false,
+            },
+        );
+        services.insert(
+            "mapsbroker".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Automatic,
+                running: false,
+            },
+        );
+        services.insert(
+            "sysmain".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Automatic,
+                running: true,
+            },
+        );
+        services.insert(
+            "fax".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Manual,
+                running: false,
+            },
+        );
+        services.insert(
+            "remoteregistry".to_owned(),
+            ServiceState {
+                start_type: ServiceStartType::Manual,
+                running: false,
             },
         );
 
@@ -157,13 +209,12 @@ impl Default for MockState {
             winget_already_present_apps: BTreeSet::new(),
             managed_apps: BTreeMap::new(),
             missing_managed_binaries: BTreeSet::new(),
+            existing_paths: BTreeSet::new(),
+            removed_paths: BTreeSet::new(),
             windows_build: 22631,
             is_elevated: true,
             free_disk_bytes: 50 * 1024 * 1024 * 1024,
-            pending_reboot: PendingRebootStatus {
-                pending: false,
-                reasons: Vec::new(),
-            },
+            pending_reboot: PendingRebootStatus::none(),
             winget_available: true,
             restore_point_outcome: None,
             restore_point_calls: Vec::new(),
@@ -353,6 +404,18 @@ impl AutostartOps for MockAutostart {
         Ok(())
     }
 
+    fn write_raw_run_entry(
+        &self,
+        value_name: &str,
+        raw_command_line: &str,
+    ) -> Result<(), WinOpsError> {
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard
+            .autostart
+            .insert(value_name.to_ascii_lowercase(), raw_command_line.to_owned());
+        Ok(())
+    }
+
     fn delete_run_entry(&self, value_name: &str) -> Result<(), WinOpsError> {
         let mut guard = self.state.lock().expect("mock state poisoned");
         guard.autostart.remove(&value_name.to_ascii_lowercase());
@@ -450,6 +513,38 @@ impl SystemInspector for MockInspector {
             .lock()
             .expect("mock state poisoned")
             .winget_available
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        let norm = normalize_virtual_path(path);
+        let guard = self.state.lock().expect("mock state poisoned");
+        if guard.removed_paths.contains(&norm) {
+            return false;
+        }
+        if guard.existing_paths.contains(&norm) {
+            return true;
+        }
+        for (app_id, artifact) in &guard.managed_apps {
+            if guard.missing_managed_binaries.contains(app_id) {
+                continue;
+            }
+            if artifact
+                .executable_path
+                .as_ref()
+                .is_some_and(|p| normalize_virtual_path(p) == norm)
+            {
+                return true;
+            }
+            if artifact
+                .install_dir
+                .as_ref()
+                .is_some_and(|p| normalize_virtual_path(p) == norm)
+            {
+                return true;
+            }
+        }
+        drop(guard);
+        path.exists()
     }
 
     fn create_restore_point(&self, description: &str) -> RestorePointOutcome {
@@ -665,6 +760,7 @@ impl PackageProvider for MockGitHubProvider {
             let _ = fs::write(&executable_path, b"mock-portable-binary");
         }
 
+        let norm_exe = normalize_virtual_path(&executable_path);
         let artifact = InstalledArtifact {
             provider: GITHUB_PROVIDER_NAME.to_owned(),
             winget_id: None,
@@ -673,6 +769,7 @@ impl PackageProvider for MockGitHubProvider {
             already_present_at_install_time: false,
         };
 
+        guard.removed_paths.remove(&norm_exe);
         guard.missing_managed_binaries.remove(&app.id);
         guard.managed_apps.insert(app.id.clone(), artifact.clone());
         Ok(artifact)
@@ -769,10 +866,56 @@ impl MockSystemBackend {
     }
 
     pub fn set_pending_reboot(&self, pending: bool, reasons: Vec<String>) {
+        let blocking = if pending {
+            if reasons.is_empty() {
+                vec!["Pending Windows Update reboot".to_owned()]
+            } else {
+                reasons
+            }
+        } else {
+            Vec::new()
+        };
         self.state
             .lock()
             .expect("mock state poisoned")
-            .pending_reboot = PendingRebootStatus { pending, reasons };
+            .pending_reboot = PendingRebootStatus::from_split(blocking, Vec::new());
+    }
+
+    /// Configures blocking (CBS / Windows Update) and warning-only (`PendingFileRenameOperations`)
+    /// pending-reboot indicators independently.
+    pub fn set_pending_reboot_split(
+        &self,
+        blocking_reasons: Vec<String>,
+        warning_reasons: Vec<String>,
+    ) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .pending_reboot = PendingRebootStatus::from_split(blocking_reasons, warning_reasons);
+    }
+
+    /// Configures `PendingFileRenameOperations` warning-only reasons while preserving any
+    /// existing blocking CBS / Windows Update reboot reasons.
+    pub fn set_pending_file_rename_operations(&self, warning_reasons: Vec<String>) {
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        let blocking = guard.pending_reboot.blocking_reasons.clone();
+        guard.pending_reboot = PendingRebootStatus::from_split(blocking, warning_reasons);
+    }
+
+    /// Marks a virtual path as existing for `SystemInspector::path_exists`.
+    pub fn seed_existing_path(&self, path: &Path) {
+        let norm = normalize_virtual_path(path);
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.removed_paths.remove(&norm);
+        guard.existing_paths.insert(norm);
+    }
+
+    /// Marks a path as missing for `SystemInspector::path_exists` (overriding any disk file).
+    pub fn remove_existing_path(&self, path: &Path) {
+        let norm = normalize_virtual_path(path);
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.existing_paths.remove(&norm);
+        guard.removed_paths.insert(norm);
     }
 
     pub fn set_winget_available(&self, available: bool) {
@@ -1007,9 +1150,15 @@ mod tests {
             name: id.to_owned(),
             description: "Test app".to_owned(),
             tier: Tier::Stable,
-            category: AppCategory::Search,
+            category: AppCategory::SearchLauncher,
             homepage: "https://example.com".to_owned(),
             license: "MIT".to_owned(),
+            author: "voidtools".to_owned(),
+            github_repo: None,
+            github_stars: None,
+            stack: "C / Win32".to_owned(),
+            rank: 1,
+            impact_note: "Instant NTFS search".to_owned(),
             replaces: None,
             winget: Some(WinGetSource {
                 id: "voidtools.Everything".to_owned(),
@@ -1155,9 +1304,15 @@ mod tests {
             name: "Tool".to_owned(),
             description: "Tool".to_owned(),
             tier: Tier::Experimental,
-            category: AppCategory::Utility,
+            category: AppCategory::HardwareUtility,
             homepage: "https://github.com/org/repo".to_owned(),
             license: "MIT".to_owned(),
+            author: "org".to_owned(),
+            github_repo: Some("org/repo".to_owned()),
+            github_stars: Some(1234),
+            stack: "Rust".to_owned(),
+            rank: 1,
+            impact_note: "Fast portable tool".to_owned(),
             replaces: None,
             winget: None,
             github_release: Some(GitHubReleaseSource {
@@ -1183,5 +1338,117 @@ mod tests {
             gh.probe(&gh_app, dir.path()).unwrap(),
             InstallProbe::NotInstalled
         );
+    }
+
+    #[test]
+    fn pending_reboot_split_separates_blocking_and_warning_reasons() {
+        let mock = MockSystemBackend::new();
+        let clean = mock.inspector().has_pending_reboot().unwrap();
+        assert!(!clean.pending);
+        assert!(!clean.has_blocking_reboot());
+        assert!(clean.reasons.is_empty());
+
+        // PendingFileRenameOperations alone -> warning only, NOT blocking.
+        mock.set_pending_file_rename_operations(vec![
+            "Session Manager PendingFileRenameOperations".to_owned(),
+        ]);
+        let warn_only = mock.inspector().has_pending_reboot().unwrap();
+        assert!(warn_only.pending);
+        assert!(!warn_only.has_blocking_reboot());
+        assert!(warn_only.blocking_reasons.is_empty());
+        assert_eq!(warn_only.warning_reasons.len(), 1);
+        assert_eq!(warn_only.reasons.len(), 1);
+
+        // CBS / Windows Update + PendingFileRenameOperations -> blocking AND warning.
+        mock.set_pending_reboot_split(
+            vec!["Windows Update RebootRequired".to_owned()],
+            vec!["Session Manager PendingFileRenameOperations".to_owned()],
+        );
+        let both = mock.inspector().has_pending_reboot().unwrap();
+        assert!(both.pending);
+        assert!(both.has_blocking_reboot());
+        assert_eq!(both.blocking_reasons, vec!["Windows Update RebootRequired"]);
+        assert_eq!(
+            both.warning_reasons,
+            vec!["Session Manager PendingFileRenameOperations"]
+        );
+        assert_eq!(both.reasons.len(), 2);
+
+        // Backward-compatible set_pending_reboot sets blocking_reasons.
+        mock.set_pending_reboot(true, vec!["CBS RebootPending".to_owned()]);
+        let legacy = mock.inspector().has_pending_reboot().unwrap();
+        assert!(legacy.pending);
+        assert!(legacy.has_blocking_reboot());
+        assert_eq!(legacy.blocking_reasons, vec!["CBS RebootPending"]);
+        assert!(legacy.warning_reasons.is_empty());
+    }
+
+    #[test]
+    fn write_raw_run_entry_preserves_unquoted_command_with_args() {
+        let mock = MockSystemBackend::new();
+        let raw = r"C:\Program Files\LegacyApp\legacy.exe --tray --silent";
+
+        mock.autostart()
+            .write_raw_run_entry("LegacyApp", raw)
+            .unwrap();
+        assert_eq!(
+            mock.autostart().read_run_entry("LegacyApp").unwrap(),
+            Some(raw.to_owned())
+        );
+
+        // Meanwhile write_run_entry still strictly quotes unquoted paths.
+        mock.autostart()
+            .write_run_entry("NewApp", r"C:\Program Files\NewApp\new.exe")
+            .unwrap();
+        assert_eq!(
+            mock.autostart().read_run_entry("NewApp").unwrap(),
+            Some(r#""C:\Program Files\NewApp\new.exe""#.to_owned())
+        );
+    }
+
+    #[test]
+    fn mock_path_exists_supports_seeded_removed_and_disk_paths() {
+        let mock = MockSystemBackend::new();
+        let virtual_launcher =
+            Path::new(r"C:\Users\Test\AppData\Local\WinDust\apps\argus\argus-taskmgr-launcher.exe");
+        assert!(!mock.inspector().path_exists(virtual_launcher));
+
+        mock.seed_existing_path(virtual_launcher);
+        assert!(mock.inspector().path_exists(virtual_launcher));
+        // Case-insensitive match.
+        assert!(mock.inspector().path_exists(Path::new(
+            r"c:\users\test\appdata\local\windust\apps\argus\ARGUS-TASKMGR-LAUNCHER.EXE"
+        )));
+
+        mock.remove_existing_path(virtual_launcher);
+        assert!(!mock.inspector().path_exists(virtual_launcher));
+
+        // Real tempdir file fallback can also be overridden by remove_existing_path.
+        let dir = tempdir().unwrap();
+        let real_file = dir.path().join("launcher.exe");
+        fs::write(&real_file, b"stub").unwrap();
+        assert!(mock.inspector().path_exists(&real_file));
+
+        mock.remove_existing_path(&real_file);
+        assert!(!mock.inspector().path_exists(&real_file));
+    }
+
+    #[test]
+    fn mock_preseeds_all_safe_services() {
+        let mock = MockSystemBackend::new();
+        for svc in [
+            "WSearch",
+            "DiagTrack",
+            "WerSvc",
+            "MapsBroker",
+            "SysMain",
+            "Fax",
+            "RemoteRegistry",
+        ] {
+            assert!(
+                mock.services().query_service(svc).is_ok(),
+                "expected mock service '{svc}' to be pre-seeded"
+            );
+        }
     }
 }

@@ -445,9 +445,10 @@ pub fn run_export(args: &ExportArgs, out: &mut dyn Write) -> Result<(), CliError
     write_line(
         out,
         &format!(
-            "Exported profile '{}' ({} apps, {} tweaks) to {}",
+            "Exported profile '{}' ({} apps, {} optimizations, {} tweaks) to {}",
             user_profile.name,
             user_profile.apps.len(),
+            user_profile.optimizations.len(),
             user_profile.tweaks.len(),
             args.output.display()
         ),
@@ -499,9 +500,9 @@ fn render_plan_text(
     write_line(
         out,
         &format!(
-            "Apps: {} | Tweaks: {} | Steps: {} | Requires Admin: {} | Suggests Default Apps: {}",
+            "Apps: {} | Optimizations: {} | Steps: {} | Requires Admin: {} | Suggests Default Apps: {}",
             plan.apps.len(),
-            plan.tweaks.len(),
+            plan.optimizations.len(),
             plan.steps.len(),
             if plan.requires_admin { "yes" } else { "no" },
             if plan.suggests_default_apps {
@@ -829,14 +830,26 @@ pub fn describe_plan_step(step: &PlanStep) -> String {
             target_exe,
             launcher_relative_path,
         } => format!("IFEO {target_exe} -> {app_id}/{launcher_relative_path}"),
-        PlanStep::ConfigureServiceWSearch {
+        PlanStep::ConfigureService {
+            optimization_id,
+            title,
+            service_name,
             desired_start_type,
             desired_running,
-        } => format!("Service WSearch -> start={desired_start_type:?}, running={desired_running}"),
-        PlanStep::ApplyPolicies { tweak, entries } => {
+            ..
+        } => format!(
+            "[Services] {title} ({optimization_id}: {service_name} -> start={desired_start_type:?}, running={desired_running})"
+        ),
+        PlanStep::ApplyOptimization {
+            optimization_id,
+            title,
+            category,
+            entries,
+        } => {
+            let key_word = if entries.len() == 1 { "key" } else { "keys" };
             format!(
-                "Policies '{}' ({} registry keys)",
-                tweak.as_str(),
+                "[{}] {title} ({optimization_id}, {} registry {key_word})",
+                category.title(),
                 entries.len()
             )
         }
@@ -1037,6 +1050,7 @@ mod tests {
             base_profile: None,
             apps: vec!["sumatrapdf".to_owned()],
             tweaks: vec![],
+            optimizations: vec![],
             ifeo_taskmgr_app: None,
         };
         save_user_profile(&profile_path, &user_profile, &catalog).unwrap();
@@ -1242,6 +1256,7 @@ mod tests {
             base_profile: None,
             apps: vec!["krokiet".to_owned()],
             tweaks: vec![],
+            optimizations: vec![],
             ifeo_taskmgr_app: None,
         };
         save_user_profile(&profile_path, &user_profile, &catalog).unwrap();
@@ -1327,5 +1342,64 @@ mod tests {
         assert_eq!(parsed["repaired_count"], 1);
         assert!(parsed["session_id"].is_string());
         assert!(parsed["parent_apply_session_id"].is_string());
+    }
+
+    #[test]
+    fn plan_displays_granular_optimizations_and_export_preserves_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Export the `performance` built-in profile and verify optimizations are preserved
+        let exported = tmp.path().join("performance.toml");
+        let mut export_out = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: exported.clone(),
+                profile: Some("performance".to_owned()),
+                catalog: None,
+            }),
+            &backend,
+            test_paths(&tmp),
+            &mut export_out,
+            &mut input,
+        )
+        .expect("export performance should succeed");
+
+        let catalog = Catalog::load_embedded().unwrap();
+        let loaded = load_user_profile(&exported, &catalog).expect("exported profile should load");
+        assert!(
+            loaded.optimizations.len() >= 36,
+            "expected granular optimizations preserved in profile.toml, got {}",
+            loaded.optimizations.len()
+        );
+        assert!(
+            loaded
+                .optimizations
+                .iter()
+                .any(|id| id == "perf_enable_hags")
+        );
+
+        // 2. Plan from exported profile.toml and verify human-readable output lists granular steps
+        let mut plan_out = Vec::new();
+        execute_command(
+            &Commands::Plan(PlanArgs {
+                profile: None,
+                profile_file: Some(exported),
+                catalog: None,
+                json: false,
+            }),
+            &backend,
+            test_paths(&tmp),
+            &mut plan_out,
+            &mut input,
+        )
+        .expect("plan --profile-file should succeed");
+
+        let plan_text = String::from_utf8(plan_out).unwrap();
+        assert!(plan_text.contains("Optimizations:"));
+        assert!(plan_text.contains("perf_enable_hags"));
+        assert!(plan_text.contains("[Services]"));
     }
 }

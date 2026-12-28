@@ -9,19 +9,11 @@ use windust_core::{
     ApplyOptions, DoctorReport, Engine, ExecutionPlan, PlanOptions, PlanSource, PreflightOptions,
     PreflightReport, RollbackTarget, SessionSummary, StatusReport, WinDustPaths,
 };
-use windust_winops::{InstallProbe, SystemBackend};
+use windust_winops::{
+    InstallProbe, OptimizationSafety, SystemBackend, all_optimizations, optimization_ids_for_tweak,
+};
 
 use crate::commands::format_tier_badge;
-
-/// All tweaks exposed for individual toggling in Tab 1.
-pub const ALL_TWEAKS: &[TweakId] = &[
-    TweakId::Win11Debloat,
-    TweakId::JustTheBrowserChrome,
-    TweakId::JustTheBrowserEdge,
-    TweakId::JustTheBrowserBrave,
-    TweakId::WSearchDisable,
-    TweakId::IfeoTaskmgr,
-];
 
 /// Four tabs of the WinDust TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,13 +58,21 @@ impl Tab {
     }
 }
 
-/// Interactive catalog item row in Tab 1 (either a tweak or an application).
+/// Interactive catalog item row in Tab 1 (either a granular optimization or an application).
 #[derive(Debug, Clone)]
 pub enum CatalogRow {
-    Tweak(TweakId),
+    Optimization {
+        id: &'static str,
+        category_title: &'static str,
+        title: &'static str,
+        description: &'static str,
+        safety: OptimizationSafety,
+        requires_admin: bool,
+    },
     App {
         id: String,
         name: String,
+        category_title: &'static str,
         tier_badge: &'static str,
         description: String,
         probe: InstallProbe,
@@ -89,6 +89,7 @@ pub struct TuiApp<'a> {
     pub profile_ids: Vec<String>,
     pub selected_profile_idx: usize,
     pub selected_apps: HashSet<String>,
+    pub selected_optimizations: HashSet<String>,
     pub selected_tweaks: HashSet<TweakId>,
     pub ifeo_taskmgr_app: Option<String>,
     pub catalog_rows: Vec<CatalogRow>,
@@ -134,6 +135,7 @@ impl<'a> TuiApp<'a> {
             profile_ids,
             selected_profile_idx: default_idx,
             selected_apps: HashSet::new(),
+            selected_optimizations: HashSet::new(),
             selected_tweaks: HashSet::new(),
             ifeo_taskmgr_app: None,
             catalog_rows: Vec::new(),
@@ -173,21 +175,41 @@ impl<'a> TuiApp<'a> {
         let profile_id = self.selected_profile_id().to_owned();
         if let Some(profile) = self.engine.catalog().find_profile(&profile_id) {
             self.selected_apps = profile.apps.iter().cloned().collect();
-            self.selected_tweaks = profile.tweaks.iter().copied().collect();
+            let mut opts: HashSet<String> = profile.optimizations.iter().cloned().collect();
+            for &tweak in &profile.tweaks {
+                for id in optimization_ids_for_tweak(tweak) {
+                    opts.insert(id.to_owned());
+                }
+            }
+            self.selected_optimizations = opts;
+            self.selected_tweaks = profile
+                .tweaks
+                .iter()
+                .copied()
+                .filter(|t| matches!(t, TweakId::IfeoTaskmgr))
+                .collect();
             self.ifeo_taskmgr_app = profile.ifeo_taskmgr_app.clone();
             self.status_message = format!(
-                "Loaded profile '{}' ({} apps, {} tweaks).",
+                "Loaded profile '{}' ({} apps, {} optimizations).",
                 profile.id,
                 profile.apps.len(),
-                profile.tweaks.len()
+                self.selected_optimizations.len()
             );
         }
     }
 
     pub fn refresh_catalog_probes(&mut self) {
-        let mut rows = Vec::with_capacity(ALL_TWEAKS.len() + self.engine.catalog().apps.len());
-        for &tweak in ALL_TWEAKS {
-            rows.push(CatalogRow::Tweak(tweak));
+        let optimizations = all_optimizations();
+        let mut rows = Vec::with_capacity(optimizations.len() + self.engine.catalog().apps.len());
+        for opt in optimizations {
+            rows.push(CatalogRow::Optimization {
+                id: opt.id,
+                category_title: opt.category.title(),
+                title: opt.title,
+                description: opt.description,
+                safety: opt.safety,
+                requires_admin: opt.requires_admin(),
+            });
         }
         for app_entry in &self.engine.catalog().apps {
             rows.push(self.build_app_row(app_entry));
@@ -203,10 +225,19 @@ impl<'a> TuiApp<'a> {
         CatalogRow::App {
             id: entry.id.clone(),
             name: entry.name.clone(),
+            category_title: entry.category.title(),
             tier_badge: format_tier_badge(entry.tier),
             description: entry.description.clone(),
             probe,
         }
+    }
+
+    fn ordered_selected_optimizations(&self) -> Vec<String> {
+        all_optimizations()
+            .iter()
+            .filter(|opt| self.selected_optimizations.contains(opt.id))
+            .map(|opt| opt.id.to_owned())
+            .collect()
     }
 
     fn build_plan_source(&self) -> PlanSource {
@@ -218,15 +249,13 @@ impl<'a> TuiApp<'a> {
             .filter(|a| self.selected_apps.contains(&a.id))
             .map(|a| a.id.clone())
             .collect();
-        let tweaks: Vec<TweakId> = ALL_TWEAKS
-            .iter()
-            .copied()
-            .filter(|t| self.selected_tweaks.contains(t))
-            .collect();
+        let tweaks: Vec<TweakId> = self.selected_tweaks.iter().copied().collect();
+        let optimizations = self.ordered_selected_optimizations();
         PlanSource::Custom {
             name: self.selected_profile_id().to_owned(),
             apps,
             tweaks,
+            optimizations,
             ifeo_taskmgr_app: self.ifeo_taskmgr_app.clone(),
         }
     }
@@ -399,11 +428,11 @@ impl<'a> TuiApp<'a> {
             return;
         };
         match row {
-            CatalogRow::Tweak(tweak) => {
-                if !self.selected_tweaks.remove(&tweak) {
-                    self.selected_tweaks.insert(tweak);
+            CatalogRow::Optimization { id, .. } => {
+                if !self.selected_optimizations.remove(id) {
+                    self.selected_optimizations.insert(id.to_owned());
                 }
-                self.status_message = format!("Toggled tweak '{}'.", tweak.as_str());
+                self.status_message = format!("Toggled optimization '{id}'.");
             }
             CatalogRow::App { id, .. } => {
                 if !self.selected_apps.remove(&id) {
@@ -424,11 +453,8 @@ impl<'a> TuiApp<'a> {
             .filter(|a| self.selected_apps.contains(&a.id))
             .map(|a| a.id.clone())
             .collect();
-        let tweaks: Vec<TweakId> = ALL_TWEAKS
-            .iter()
-            .copied()
-            .filter(|t| self.selected_tweaks.contains(t))
-            .collect();
+        let tweaks: Vec<TweakId> = self.selected_tweaks.iter().copied().collect();
+        let optimizations = self.ordered_selected_optimizations();
 
         let profile = UserProfileFile {
             schema_version: SCHEMA_VERSION,
@@ -436,6 +462,7 @@ impl<'a> TuiApp<'a> {
             base_profile: Some(self.selected_profile_id().to_owned()),
             apps,
             tweaks,
+            optimizations,
             ifeo_taskmgr_app: self.ifeo_taskmgr_app.clone(),
         };
 
@@ -679,5 +706,22 @@ mod tests {
                 .draw(|frame| crate::tui::ui::draw(frame, &app))
                 .expect("tab should draw cleanly");
         }
+    }
+
+    #[test]
+    fn tui_toggling_granular_optimization_updates_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load_embedded().unwrap();
+        let backend = MockSystemBackend::new();
+        let paths = WinDustPaths::from_home(tmp.path().to_path_buf());
+
+        let mut app = TuiApp::new(&backend, &catalog, paths);
+        let initial_opt_count = app.current_plan.as_ref().unwrap().optimizations.len();
+        assert!(initial_opt_count >= 36);
+
+        // Cursor 0 is the first granular optimization; toggling it updates the plan count by 1.
+        app.handle_key(KeyCode::Char(' '));
+        let updated_opt_count = app.current_plan.as_ref().unwrap().optimizations.len();
+        assert_ne!(updated_opt_count, initial_opt_count);
     }
 }

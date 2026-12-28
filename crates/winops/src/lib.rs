@@ -13,12 +13,15 @@ pub use mock::{
     MockDownloadBehavior, MockFaultRule, MockStateSnapshot, MockSystemBackend, NormalizedRegKey,
 };
 pub use policies::{
-    BRAVE_POLICY_PATH, CHROME_POLICY_PATH, EDGE_POLICY_PATH, policies_for_tweak,
+    BRAVE_POLICY_PATH, CHROME_POLICY_PATH, EDGE_POLICY_PATH, FIREFOX_POLICY_PATH,
+    OptimizationAction, OptimizationCategory, OptimizationItem, OptimizationSafety,
+    all_optimizations, default_safe_optimization_ids, find_optimization,
+    optimization_ids_for_tweak, optimizations_by_category, policies_for_tweak,
     tweak_policies_require_admin,
 };
 pub use providers::{
-    GitHubReleaseProvider, WinGetInstallOutcome, WinGetProvider, classify_winget_install_exit,
-    extract_zip_safely, is_winget_already_installed_exit,
+    GitHubReleaseProvider, MAX_EXTRACTED_FILES, WinGetInstallOutcome, WinGetProvider,
+    classify_winget_install_exit, extract_zip_safely, is_winget_already_installed_exit,
 };
 pub use real_windows::{
     HKCU_RUN_PATH, RealAutostartOps, RealDownloader, RealRegistryOps, RealServiceOps,

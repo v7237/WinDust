@@ -52,6 +52,7 @@ pub fn user_profile_from_builtin(
         base_profile: Some(def.id.clone()),
         apps: def.apps.clone(),
         tweaks: def.tweaks.clone(),
+        optimizations: def.optimizations.clone(),
         ifeo_taskmgr_app: def.ifeo_taskmgr_app.clone(),
     };
 

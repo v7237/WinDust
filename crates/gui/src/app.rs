@@ -1,0 +1,576 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use egui::{
+    Align, CentralPanel, Context, CornerRadius, Frame, Layout, Margin, RichText, Sense, SidePanel,
+    Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Window,
+};
+use windust_catalog::Catalog;
+use windust_core::WinDustPaths;
+use windust_winops::SystemBackend;
+
+use crate::state::{GuiState, NavTab, PendingConfirm, ProfileIoMode};
+use crate::theme::{
+    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SURFACE,
+    BORDER_SUBTLE, HEADER_HEIGHT, RAIL_WIDTH, STATUS_STRIP_HEIGHT, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, Tone,
+};
+use crate::views::{self, QueuedCmd};
+use crate::worker::{RepaintNotifier, WorkerCmd, WorkerHandle};
+
+/// Native `eframe::App` shell wrapping `GuiState` and the dedicated background `WorkerHandle`.
+///
+/// Strict 0% idle CPU invariant:
+/// - `update()` NEVER calls `ctx.request_repaint()` or `ctx.request_repaint_after(...)`.
+/// - No `egui::Spinner` or polling timer is used anywhere.
+/// - The background worker wakes the event loop ONCE per emitted `WorkerEvent`.
+pub struct WinDustGuiApp {
+    state: GuiState,
+    worker: WorkerHandle,
+}
+
+impl WinDustGuiApp {
+    #[must_use]
+    pub fn new(
+        backend: Arc<dyn SystemBackend>,
+        catalog: Arc<Catalog>,
+        paths: WinDustPaths,
+        renderer_label: &'static str,
+        notifier: RepaintNotifier,
+    ) -> Self {
+        let mut state = GuiState::new(Arc::clone(&catalog), paths.clone(), renderer_label);
+        let worker = WorkerHandle::spawn(backend, catalog, paths, notifier);
+
+        // Kick off one initial background snapshot on startup.
+        state.set_busy("Loading system state...");
+        let _ = worker.send(state.refresh_all_cmd());
+
+        Self { state, worker }
+    }
+
+    fn drain_worker_events(&mut self) {
+        while let Some(event) = self.worker.try_recv() {
+            if let Some(follow_up) = self.state.apply_event(event) {
+                let _ = self.worker.send(follow_up);
+            }
+        }
+    }
+
+    fn dispatch_queued(&mut self, queue: Vec<QueuedCmd>) {
+        for item in queue {
+            self.state.set_busy(item.busy_label);
+            if !self.worker.send(item.cmd) {
+                self.state.busy_label = None;
+                self.state.notice = crate::state::StatusNotice {
+                    tone: Tone::Error,
+                    message: "Background worker channel is closed.".to_owned(),
+                };
+                break;
+            }
+        }
+    }
+
+    fn draw_left_rail(&mut self, ctx: &Context) {
+        SidePanel::left("windust_nav_rail")
+            .exact_width(RAIL_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show(ctx, |ui| {
+                // Wordmark & version tag
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("WinDust")
+                            .size(16.5)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    theme::pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), Tone::Neutral);
+                });
+                ui.label(
+                    RichText::new("Windows 11 Optimizer")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+
+                ui.add_space(12.0);
+                theme::hairline_divider(ui);
+                ui.add_space(10.0);
+
+                // 5 Dedicated Navigation Sections with 14px geometric icons + counters.
+                let opt_count = self.state.selected_optimizations.len();
+                let app_count = self.state.selected_apps.len();
+                let step_count = self.state.planned_step_count();
+                let drift_count = self.state.drift_count();
+                let active_sessions = self.state.active_session_count();
+
+                self.nav_item(
+                    ui,
+                    NavTab::Optimizations,
+                    (opt_count > 0).then_some((opt_count.to_string(), Tone::Neutral)),
+                );
+                self.nav_item(
+                    ui,
+                    NavTab::AppReplacements,
+                    (app_count > 0).then_some((app_count.to_string(), Tone::Neutral)),
+                );
+                self.nav_item(
+                    ui,
+                    NavTab::PlanApply,
+                    (step_count > 0).then_some((step_count.to_string(), Tone::Accent)),
+                );
+                self.nav_item(
+                    ui,
+                    NavTab::Doctor,
+                    (drift_count > 0).then_some((drift_count.to_string(), Tone::Error)),
+                );
+                self.nav_item(
+                    ui,
+                    NavTab::Rollback,
+                    (active_sessions > 0).then_some((active_sessions.to_string(), Tone::Accent)),
+                );
+
+                // Bottom static telemetry snapshot
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    Frame::new()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let build_text = self
+                                .state
+                                .system
+                                .windows_build
+                                .map_or_else(|| "Win11 --".to_owned(), |b| format!("Win11 {b}"));
+                            ui.label(
+                                RichText::new(build_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                match self.state.system.elevated {
+                                    Some(true) => theme::pill_badge(ui, "ADMIN", Tone::Warn),
+                                    Some(false) => theme::pill_badge(ui, "STANDARD", Tone::Neutral),
+                                    None => theme::pill_badge(ui, "UAC --", Tone::Neutral),
+                                }
+                                if self.state.system.winget_available {
+                                    theme::pill_badge(ui, "WinGet OK", Tone::Ok);
+                                } else {
+                                    theme::pill_badge(ui, "WinGet OFF", Tone::Warn);
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
+    fn nav_item(&mut self, ui: &mut Ui, tab: NavTab, badge: Option<(String, Tone)>) {
+        let active = self.state.active_tab == tab;
+        let fill = if active { ACCENT_TINT } else { BG_SURFACE };
+        let stroke = if active {
+            Stroke::new(1.0_f32, ACCENT_BORDER)
+        } else {
+            Stroke::NONE
+        };
+        let text_color = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        let icon_color = if active { ACCENT } else { TEXT_MUTED };
+
+        let response = Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // 3px vertical accent indicator bar on the active navigation item.
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(3.0, 15.0), Sense::hover());
+                    if active {
+                        ui.painter()
+                            .rect_filled(bar_rect, CornerRadius::same(2), ACCENT);
+                    }
+                    theme::draw_nav_icon(ui, tab.icon(), icon_color);
+                    ui.label(RichText::new(tab.title()).size(12.8).color(text_color));
+                    if let Some((count, tone)) = badge {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            theme::pill_badge(ui, &count, tone);
+                        });
+                    }
+                });
+            })
+            .response
+            .interact(Sense::click());
+
+        if response.hovered() && !active {
+            ui.painter().rect_stroke(
+                response.rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, BG_HOVER),
+                StrokeKind::Inside,
+            );
+        }
+
+        if response.clicked() {
+            self.state.active_tab = tab;
+        }
+        ui.add_space(3.0);
+    }
+
+    fn draw_top_header(&mut self, ctx: &Context, queue: &mut Vec<QueuedCmd>) {
+        TopBottomPanel::top("windust_top_header")
+            .exact_height(HEADER_HEIGHT)
+            .frame(
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(18, 9)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(self.state.active_tab.title())
+                                .size(15.5)
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(self.state.active_tab.subtitle())
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match self.state.active_tab {
+                            NavTab::Optimizations => {
+                                views::optimizations::draw_header_actions(
+                                    ui,
+                                    &mut self.state,
+                                    queue,
+                                );
+                            }
+                            NavTab::AppReplacements => {
+                                views::apps::draw_header_actions(ui, &mut self.state, queue);
+                            }
+                            NavTab::PlanApply => {
+                                views::plan_apply::draw_header_actions(ui, &mut self.state, queue);
+                            }
+                            NavTab::Doctor => {
+                                views::doctor::draw_header_actions(ui, &mut self.state, queue);
+                            }
+                            NavTab::Rollback => {
+                                views::rollback::draw_header_actions(ui, &mut self.state, queue);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_status_strip(&self, ctx: &Context) {
+        TopBottomPanel::bottom("windust_status_strip")
+            .exact_height(STATUS_STRIP_HEIGHT)
+            .frame(
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(16, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    theme::status_dot(ui, self.state.notice.tone.fg());
+                    ui.label(
+                        RichText::new(&self.state.notice.message)
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::pill_badge(ui, self.state.renderer_label, Tone::Neutral);
+                        ui.add_space(6.0);
+                        if let Some(busy) = &self.state.busy_label {
+                            theme::pill_badge(ui, &format!("Working: {busy}"), Tone::Accent);
+                        } else {
+                            theme::pill_badge(ui, "Idle", Tone::Neutral);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_confirm_modal(&mut self, ctx: &Context, queue: &mut Vec<QueuedCmd>) {
+        let Some(confirm) = self.state.pending_confirm.clone() else {
+            return;
+        };
+
+        let mut close_modal = false;
+
+        Window::new("Confirm Operation")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(430.0)
+            .max_width(430.0)
+            .show(ctx, |ui| {
+                match &confirm {
+                    PendingConfirm::ApplyPlan {
+                        profile_name,
+                        step_count,
+                        requires_admin,
+                    } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Apply profile '{profile_name}' ({step_count} step(s)) to this Windows installation?"
+                            ))
+                            .size(13.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "All portable GitHub assets are prefetched and SHA-256 verified before the first OS mutation. Every step is recorded atomically for LIFO rollback.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                        if *requires_admin {
+                            ui.add_space(6.0);
+                            theme::pill_badge(ui, "REQUIRES ADMINISTRATOR", Tone::Warn);
+                        }
+                    }
+                    PendingConfirm::RepairDrift {
+                        drift_count,
+                        requires_admin,
+                    } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Repair {drift_count} detected drift item(s)?"
+                            ))
+                            .size(13.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Creates a linked Repair journal session under the latest active Apply session.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                        if *requires_admin {
+                            ui.add_space(6.0);
+                            theme::pill_badge(ui, "REQUIRES ADMINISTRATOR", Tone::Warn);
+                        }
+                    }
+                    PendingConfirm::Rollback { description, .. } => {
+                        ui.label(
+                            RichText::new("Execute transactional rollback?")
+                                .size(13.0)
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(description).size(12.0).color(TEXT_SECONDARY));
+                    }
+                }
+
+                ui.add_space(12.0);
+                theme::hairline_divider(ui);
+                ui.add_space(8.0);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let confirm_clicked = match &confirm {
+                        PendingConfirm::Rollback { .. } => {
+                            theme::danger_button(ui, "Confirm Rollback", !self.state.is_busy())
+                                .clicked()
+                        }
+                        PendingConfirm::ApplyPlan { .. } => {
+                            theme::primary_button(ui, "Confirm Apply", !self.state.is_busy())
+                                .clicked()
+                        }
+                        PendingConfirm::RepairDrift { .. } => {
+                            theme::primary_button(ui, "Confirm Repair", !self.state.is_busy())
+                                .clicked()
+                        }
+                    };
+
+                    if confirm_clicked {
+                        match &confirm {
+                            PendingConfirm::ApplyPlan { .. } => {
+                                if let Some(plan) = self.state.current_plan.clone() {
+                                    let opts = self.state.apply_options(false);
+                                    queue.push(QueuedCmd::new(
+                                        "Applying plan...",
+                                        WorkerCmd::Apply { plan, opts },
+                                    ));
+                                }
+                            }
+                            PendingConfirm::RepairDrift { .. } => {
+                                queue.push(QueuedCmd::new(
+                                    "Repairing drift...",
+                                    WorkerCmd::DoctorFix { dry_run: false },
+                                ));
+                            }
+                            PendingConfirm::Rollback { target, .. } => {
+                                queue.push(QueuedCmd::new(
+                                    "Rolling back session(s)...",
+                                    WorkerCmd::Rollback {
+                                        target: target.clone(),
+                                        dry_run: false,
+                                    },
+                                ));
+                            }
+                        }
+                        close_modal = true;
+                    }
+
+                    if theme::secondary_button(ui, "Cancel", true).clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.state.pending_confirm = None;
+        }
+    }
+
+    fn draw_profile_modal(&mut self, ctx: &Context, queue: &mut Vec<QueuedCmd>) {
+        let Some(mut modal) = self.state.profile_modal.clone() else {
+            return;
+        };
+
+        let title = match modal.mode {
+            ProfileIoMode::Import => "Import profile.toml",
+            ProfileIoMode::Export => "Export profile.toml",
+        };
+        let mut close_modal = false;
+
+        Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(440.0)
+            .max_width(440.0)
+            .show(ctx, |ui| {
+                let prompt = match modal.mode {
+                    ProfileIoMode::Import => {
+                        "Enter the path to a validated WinDust profile.toml file to load:"
+                    }
+                    ProfileIoMode::Export => {
+                        "Enter the destination path to export your current selection as profile.toml:"
+                    }
+                };
+                ui.label(RichText::new(prompt).size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(6.0);
+
+                ui.add(
+                    TextEdit::singleline(&mut modal.path_input)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+
+                ui.add_space(10.0);
+                theme::hairline_divider(ui);
+                ui.add_space(8.0);
+
+                let trimmed = modal.path_input.trim();
+                let valid_path = !trimmed.is_empty() && !self.state.is_busy();
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let action_label = match modal.mode {
+                        ProfileIoMode::Import => "Import",
+                        ProfileIoMode::Export => "Export",
+                    };
+                    if theme::primary_button(ui, action_label, valid_path).clicked() {
+                        let path = PathBuf::from(trimmed);
+                        match modal.mode {
+                            ProfileIoMode::Import => {
+                                queue.push(QueuedCmd::new(
+                                    "Importing profile...",
+                                    WorkerCmd::ImportProfile { path },
+                                ));
+                            }
+                            ProfileIoMode::Export => {
+                                let profile = self.state.build_user_profile_file();
+                                queue.push(QueuedCmd::new(
+                                    "Exporting profile...",
+                                    WorkerCmd::ExportProfile { path, profile },
+                                ));
+                            }
+                        }
+                    }
+
+                    if theme::secondary_button(ui, "Cancel", true).clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal {
+            self.state.profile_modal = None;
+        } else {
+            self.state.profile_modal = Some(modal);
+        }
+    }
+}
+
+impl eframe::App for WinDustGuiApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Drain completed worker events. NEVER call request_repaint here.
+        self.drain_worker_events();
+
+        let mut queue = Vec::new();
+
+        self.draw_left_rail(ctx);
+        self.draw_status_strip(ctx);
+        self.draw_top_header(ctx, &mut queue);
+
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG_BASE)
+                    .inner_margin(Margin::symmetric(18, 14)),
+            )
+            .show(ctx, |ui| match self.state.active_tab {
+                NavTab::Optimizations => {
+                    views::optimizations::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::AppReplacements => {
+                    views::apps::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::PlanApply => {
+                    views::plan_apply::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::Doctor => {
+                    views::doctor::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::Rollback => {
+                    views::rollback::draw(ui, &mut self.state, &mut queue);
+                }
+            });
+
+        self.draw_confirm_modal(ctx, &mut queue);
+        self.draw_profile_modal(ctx, &mut queue);
+
+        self.dispatch_queued(queue);
+    }
+}
+
+impl Drop for WinDustGuiApp {
+    fn drop(&mut self) {
+        self.worker.shutdown();
+    }
+}

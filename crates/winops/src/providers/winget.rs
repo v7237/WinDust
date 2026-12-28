@@ -1,4 +1,6 @@
 use std::io::ErrorKind;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -11,6 +13,10 @@ use crate::traits::{
 
 /// Canonical provider name for official Windows Package Manager (`winget`).
 pub const WINGET_PROVIDER_NAME: &str = "winget";
+
+/// Win32 process creation flag suppressing console window flashes when spawned from GUI apps.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Classification of a `winget install` exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +74,17 @@ impl WinGetProvider {
         Self
     }
 
+    fn winget_command() -> Command {
+        let mut cmd = Command::new("winget");
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
     fn run_winget(args: &[&str]) -> Result<std::process::Output, WinOpsError> {
-        Command::new("winget").args(args).output().map_err(|err| {
+        Self::winget_command().args(args).output().map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 WinOpsError::ProviderUnavailable(WINGET_PROVIDER_NAME.to_owned())
             } else {
@@ -89,7 +104,7 @@ impl PackageProvider for WinGetProvider {
     }
 
     fn is_available(&self) -> bool {
-        Command::new("winget")
+        Self::winget_command()
             .arg("--version")
             .output()
             .map(|out| out.status.success())

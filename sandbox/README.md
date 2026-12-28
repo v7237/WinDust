@@ -4,11 +4,16 @@ This guide explains how to test `windust.exe` end-to-end inside a disposable **W
 
 ## Prerequisites
 
-1. Build the release binary on your host machine:
+1. Build the release binaries on your host machine:
    ```powershell
-   cargo build --release
+   cargo build --release --workspace
    ```
-   Confirm `target\release\windust.exe` exists.
+   Confirm `target\release\windust.exe` and `target\release\windust-gui.exe` exist.
+
+   > **Note for `windust-gui.exe` inside Windows Sandbox:** Windows Sandbox without vGPU exposes only OpenGL 1.1 (GDI Generic). To test `windust-gui.exe` inside Windows Sandbox using DX12 WARP software rendering, build the GUI with the optional `wgpu` backend:
+   > ```powershell
+   > cargo build --release -p windust-gui --no-default-features --features wgpu
+   > ```
 
 2. Choose one of the two isolated environments below:
    - **Option A — Windows Sandbox** (Windows 11 Pro, Enterprise, or Education with hardware virtualization enabled)
@@ -147,3 +152,16 @@ Run `windust.exe` with no arguments to launch the 4-tab `ratatui` interface:
 - Inspect/fix drift in Tab 3 (`d` to refresh, `f` to fix).
 - Inspect/revert journal history in Tab 4 (`r` to rollback).
 - Quit cleanly with `q` or `Esc`.
+
+### 7. Test the Native Dark GUI (`windust-gui.exe`)
+
+When built with `--no-default-features --features wgpu` (for DX12/WARP inside Windows Sandbox) or default `glow` (on a real GPU / vGPU VM), launch the GUI directly:
+
+```powershell
+.\windust-gui.exe
+```
+
+Verify:
+- Opens cleanly at `960x620` (minimum `760x500`) with no black console window attached.
+- CPU usage settles to **0.0%** at idle in Task Manager.
+- All 4 views (`Catalog`, `Plan & Apply`, `Doctor`, `Rollback`) operate via the background worker without freezing the window, and `Dry Run` + `profile.toml` export work without mutating the OS.

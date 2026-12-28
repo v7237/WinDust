@@ -5,153 +5,178 @@
 #   or `portable_zip`, never setup/NSIS/MSI installers) hosted under
 #   `https://github.com/<owner>/<name>/releases/download/` with a real, verified 64-hex SHA-256.
 # - Run `scripts/verify-catalog.ps1` to re-verify live URLs and SHA-256 digests.
+# - Apps are grouped by Windows 11 bottleneck category and ranked (`1` = top pick).
 
 schema_version = 1
 
 # ============================================================================
-# Stable Tier Applications
+# 1. File Manager (Replaces File Explorer — companion, never touches explorer.exe)
 # ============================================================================
 
 [[apps]]
-id = "everything"
-name = "Everything (1.4 estable)"
-description = "Instant NTFS file and folder search engine (1.4 stable, direct Flux Launcher IPC compatibility)."
+id = "file-pilot"
+name = "File Pilot"
+description = "Ultra-fast native GPU-rendered file manager with instant folder traversal and tabs."
 tier = "stable"
-category = "search"
-homepage = "https://www.voidtools.com/"
-license = "MIT-like Freeware"
-replaces = "Windows Search (WSearch)"
+category = "file-manager"
+homepage = "https://filepilot.tech/"
+license = "Proprietary (Free Beta)"
+author = "Voidstar"
+stack = "C / Win32 · GPU"
+rank = 1
+impact_note = "Sub-millisecond folder traversal and instant GPU-rendered tabs with tiny RAM footprint."
+replaces = "File Explorer"
 
 [apps.winget]
-id = "voidtools.Everything"
-notes = "1.4 stable series; compatible directly with Flux Launcher Everything IPC."
+id = "Voidstar.FilePilot"
 
 [[apps]]
-id = "flux-launcher"
-name = "Flux Launcher"
-description = "Keyboard-first Windows 11 application and file launcher in Rust with native Acrylic UI and Everything IPC."
-tier = "stable"
-category = "search"
-homepage = "https://github.com/m1nuzz/flux-launcher"
-license = "MIT"
-replaces = "Windows Start Search"
-
-[apps.winget]
-id = "m1nuzz.FluxLauncher"
-
-[[apps]]
-id = "sumatrapdf"
-name = "SumatraPDF"
-description = "Fast, lightweight native C/C++ reader for PDF, eBook (ePub, Mobi), XPS, DjVu, CHM, and comic archives."
-tier = "stable"
-category = "viewer"
-homepage = "https://www.sumatrapdfreader.org/"
-license = "GPL-3.0"
-replaces = "Microsoft Edge PDF"
-suggests_default_apps = true
-
-[apps.winget]
-id = "SumatraPDF.SumatraPDF"
-
-[[apps]]
-id = "mpv"
-name = "mpv"
-description = "Minimalist, hardware-accelerated open-source media player (official MSVC CI build)."
-tier = "stable"
-category = "media"
-homepage = "https://mpv.io/"
-license = "GPL-2.0 / LGPL-2.1"
-replaces = "Windows Media Player"
-suggests_default_apps = true
-
-[apps.winget]
-id = "mpv-player.mpv-CI.MSVC"
-
-[[apps]]
-id = "nanazip"
-name = "NanaZip"
-description = "Modern Windows 11 archive manager forked from 7-Zip with native context menu integration."
-tier = "stable"
-category = "archive"
-homepage = "https://github.com/M2Team/NanaZip"
-license = "MIT"
-replaces = "Windows Compressed Folders"
-suggests_default_apps = true
-
-[apps.winget]
-id = "M2Team.NanaZip"
-
-[[apps]]
-id = "nilesoft-shell"
-name = "Nilesoft Shell"
-description = "Lightweight native Windows File Explorer context menu customizer."
-tier = "stable"
-category = "shell"
-homepage = "https://nilesoft.org/"
-license = "MIT"
-replaces = "Windows 11 Context Menu"
-
-[apps.winget]
-id = "Nilesoft.Shell"
-
-[[apps]]
-id = "zed"
-name = "Zed"
-description = "High-performance, GPU-accelerated code and text editor written in Rust."
-tier = "stable"
-category = "editor"
-homepage = "https://zed.dev/"
-license = "GPL-3.0 / Apache-2.0"
-replaces = "Notepad"
-
-[apps.winget]
-id = "ZedIndustries.Zed"
-
-[[apps]]
-id = "krokiet"
-name = "Krokiet (Czkawka)"
-description = "Fast Rust duplicate finder, empty folder cleaner, and similar media detector (Slint GUI)."
-tier = "stable"
-category = "cleanup"
-homepage = "https://github.com/qarmin/czkawka"
-license = "MIT"
-replaces = "Manual duplicate & disk cleanup"
+id = "arke"
+name = "Arke"
+description = "Fast GPU-accelerated file manager for Windows built with Rust and GPUI (never replaces explorer.exe)."
+tier = "experimental"
+category = "file-manager"
+homepage = "https://github.com/Koimsurai/Arke"
+license = "AGPL-3.0"
+author = "Koimsurai"
+github_repo = "Koimsurai/Arke"
+github_stars = 29079
+stack = "Rust · GPUI"
+rank = 2
+impact_note = "Native GPU-accelerated Rust+GPUI companion file manager without touching explorer.exe."
+replaces = "File Explorer (companion)"
 
 [apps.github_release]
-repo = "qarmin/czkawka"
-tag = "12.0.2"
-url = "https://github.com/qarmin/czkawka/releases/download/12.0.2/windows_krokiet_on_windows_all_backends.zip"
-sha256 = "e1448221dd5df8c79653e25d094ec138150632a7b1929454648e0015ca4066ac"
-install_kind = "portable_zip"
-executable = "krokiet.exe"
+repo = "Koimsurai/Arke"
+tag = "v0.15.2"
+url = "https://github.com/Koimsurai/Arke/releases/download/v0.15.2/arke-0.15.2.exe"
+sha256 = "76e37c4e9deba407470cc51fe8dad23609e622340f9c1f2379cfb150fdb2aa03"
+install_kind = "portable_exe"
+executable = "arke.exe"
 
-# Deferred candidate (not enabled): Sniffnet (`GyulyVGC/sniffnet`)
-# Reason: As of v1.6.0, upstream Windows releases only ship `.msi` installers
-# (`Sniffnet_Windows_x64.msi`) with no portable x64 `.exe`/`.zip` archive, and no
-# official package is currently published on the WinGet `winget` source.
-# Re-enable once upstream publishes a portable Windows x64 archive or WinGet manifest.
-#
-# [[apps]]
-# id = "sniffnet"
-# name = "Sniffnet"
-# description = "Cross-platform network traffic monitor written in Rust."
-# tier = "stable"
-# category = "network"
-# homepage = "https://sniffnet.app"
-# license = "Apache-2.0"
+[[apps]]
+id = "yazi"
+name = "Yazi"
+description = "Blazing-fast async terminal file manager written in Rust with instant previews."
+tier = "stable"
+category = "file-manager"
+homepage = "https://yazi-rs.github.io/"
+license = "MIT"
+author = "sxyazi"
+github_repo = "sxyazi/yazi"
+github_stars = 44357
+stack = "Rust · Async TUI"
+rank = 3
+impact_note = "Blazing async Rust terminal file manager with zero UI lag and instant previews."
+replaces = "File Explorer (keyboard)"
+
+[apps.winget]
+id = "sxyazi.yazi"
 
 # ============================================================================
-# Experimental (Rust-Edge) Tier Applications
+# 2. Photo Viewer (Replaces Windows Photos)
 # ============================================================================
+
+[[apps]]
+id = "irfanview"
+name = "IrfanView"
+description = "Classic native Win32 image viewer, converter, and batch optimizer."
+tier = "stable"
+category = "photo-viewer"
+homepage = "https://www.irfanview.com/"
+license = "Freeware (Non-Commercial)"
+author = "Irfan Skiljan"
+stack = "C / Win32"
+rank = 1
+impact_note = "Classic native C image viewer launching in <20ms with <10MB RAM vs UWP Photos."
+replaces = "Windows Photos"
+suggests_default_apps = true
+
+[apps.winget]
+id = "IrfanSkiljan.IrfanView"
+
+[[apps]]
+id = "oculante"
+name = "Oculante"
+description = "Fast, lightweight Rust image viewer and editor supporting modern formats."
+tier = "experimental"
+category = "photo-viewer"
+homepage = "https://github.com/woelper/oculante"
+license = "MIT"
+author = "woelper"
+github_repo = "woelper/oculante"
+github_stars = 1818
+stack = "Rust · GPU"
+rank = 2
+impact_note = "Hardware-accelerated Rust viewer supporting AVIF/WebP/RAW/EXR with instant startup."
+replaces = "Windows Photos"
+suggests_default_apps = true
+
+[apps.github_release]
+repo = "woelper/oculante"
+tag = "0.9.6"
+url = "https://github.com/woelper/oculante/releases/download/0.9.6/oculante.exe"
+sha256 = "85bf65b56faa3f353384a9cafbca83e969d73cf7d6d0e0c10e5cd85c0070a6d9"
+install_kind = "portable_exe"
+executable = "oculante.exe"
+
+[[apps]]
+id = "qview"
+name = "qView"
+description = "Practical, minimal, borderless image viewer built with C++ and Qt."
+tier = "stable"
+category = "photo-viewer"
+homepage = "https://interversehq.com/qview/"
+license = "GPL-3.0"
+author = "jurplel"
+github_repo = "jurplel/qView"
+github_stars = 3858
+stack = "C++ · Qt"
+rank = 3
+impact_note = "Minimalist borderless C++ viewer focused on fast keyboard/mouse image browsing."
+replaces = "Windows Photos"
+suggests_default_apps = true
+
+[apps.winget]
+id = "jurplel.qView"
+
+# ============================================================================
+# 3. Task Manager (Replaces Task Manager)
+# ============================================================================
+
+[[apps]]
+id = "system-informer"
+name = "System Informer"
+description = "Free, powerful, multi-purpose native C system, process, handle, and network monitor."
+tier = "stable"
+category = "task-manager"
+homepage = "https://systeminformer.sourceforge.io/"
+license = "MIT"
+author = "Winsider Seminars & Solutions"
+github_repo = "winsiderss/systeminformer"
+github_stars = 16857
+stack = "C / Win32"
+rank = 1
+impact_note = "Deep low-level C process, handle, thread, disk, and network inspector with negligible CPU use."
+replaces = "Task Manager"
+
+[apps.winget]
+id = "WinsiderSS.SystemInformer"
 
 [[apps]]
 id = "argus"
 name = "Argus"
 description = "Modern Windows task manager built with Rust and GPUI."
 tier = "experimental"
-category = "system"
+category = "task-manager"
 homepage = "https://argustask.com"
 license = "AGPL-3.0"
+author = "Ray-lea"
+github_repo = "Ray-lea/Argus"
+github_stars = 40429
+stack = "Rust · GPUI"
+rank = 2
+impact_note = "Modern 120fps Rust+GPUI system monitor with clean process tree and telemetry graphs."
 replaces = "Task Manager (companion; IFEO omitted on standalone portable binary)"
 
 [apps.github_release]
@@ -165,32 +190,255 @@ executable = "argus.exe"
 # `argus-taskmgr-launcher.exe`. Per WinDust IFEO safety invariants, `[apps.ifeo]`
 # is intentionally omitted so `taskmgr.exe` is never redirected to an incompatible binary.
 
-[[apps]]
-id = "arke"
-name = "Arke"
-description = "Fast GPU-accelerated file manager for Windows built with Rust and GPUI (never replaces explorer.exe)."
-tier = "experimental"
-category = "shell"
-homepage = "https://github.com/Koimsurai/Arke"
-license = "AGPL-3.0"
-replaces = "File Explorer (companion)"
+# ============================================================================
+# 4. Search & Launcher (Replaces Windows Search & Start)
+# ============================================================================
 
-[apps.github_release]
-repo = "Koimsurai/Arke"
-tag = "v0.15.1"
-url = "https://github.com/Koimsurai/Arke/releases/download/v0.15.1/arke-0.15.1.exe"
-sha256 = "abe23d5d836e31b0ac812c280d40ada60827bd49b9b0e19e9eea515c04f5513d"
-install_kind = "portable_exe"
-executable = "arke.exe"
+[[apps]]
+id = "everything"
+name = "Everything (1.4 estable)"
+description = "Instant NTFS file and folder search engine (1.4 stable, direct Flux Launcher IPC compatibility)."
+tier = "stable"
+category = "search-launcher"
+homepage = "https://www.voidtools.com/"
+license = "MIT-like Freeware"
+author = "voidtools"
+stack = "C / Win32"
+rank = 1
+impact_note = "Instant NTFS MFT indexing across millions of files with <15MB RAM and zero disk thrash."
+replaces = "Windows Search (WSearch)"
+
+[apps.winget]
+id = "voidtools.Everything"
+notes = "1.4 stable series; compatible directly with Flux Launcher Everything IPC."
+
+[[apps]]
+id = "flux-launcher"
+name = "Flux Launcher"
+description = "Keyboard-first Windows 11 application and file launcher in Rust with native Acrylic UI and Everything IPC."
+tier = "stable"
+category = "search-launcher"
+homepage = "https://github.com/m1nuzz/flux-launcher"
+license = "MIT"
+author = "m1nuzz"
+github_repo = "m1nuzz/flux-launcher"
+github_stars = 51
+stack = "Rust · Win32"
+rank = 2
+impact_note = "Keyboard-first Rust launcher with native Acrylic UI and direct Everything 1.4 IPC."
+replaces = "Windows Start Search"
+
+[apps.winget]
+id = "m1nuzz.FluxLauncher"
+
+[[apps]]
+id = "flow-launcher"
+name = "Flow Launcher"
+description = "Quick file searcher and extensible application launcher with rich plugin ecosystem."
+tier = "stable"
+category = "search-launcher"
+homepage = "https://www.flowlauncher.com/"
+license = "MIT"
+author = "Flow-Launcher"
+github_repo = "Flow-Launcher/Flow.Launcher"
+github_stars = 16471
+stack = "C# · WPF"
+rank = 3
+impact_note = "Extensible community launcher with rich plugin ecosystem and Everything integration."
+replaces = "Windows Start Search"
+
+[apps.winget]
+id = "Flow-Launcher.Flow-Launcher"
+
+# ============================================================================
+# 5. Context Menu & Shell (Replaces Windows 11 Context Menu)
+# ============================================================================
+
+[[apps]]
+id = "nilesoft-shell"
+name = "Nilesoft Shell"
+description = "Lightweight native Windows File Explorer context menu customizer."
+tier = "stable"
+category = "context-menu"
+homepage = "https://nilesoft.org/"
+license = "MIT"
+author = "moudey"
+github_repo = "moudey/Shell"
+github_stars = 7069
+stack = "C++ / Win32"
+rank = 1
+impact_note = "Replaces sluggish Win11 right-click menus with fast, scriptable native Win32 menus."
+replaces = "Windows 11 Context Menu"
+
+[apps.winget]
+id = "Nilesoft.Shell"
+
+[[apps]]
+id = "windhawk"
+name = "Windhawk"
+description = "The customization marketplace for native Windows programs, taskbar, and shell."
+tier = "stable"
+category = "context-menu"
+homepage = "https://windhawk.net/"
+license = "GPL-3.0"
+author = "Ramen Software"
+github_repo = "ramensoftware/windhawk"
+github_stars = 10868
+stack = "C++ / Win32"
+rank = 2
+impact_note = "Modular live-compiled C++ customization marketplace for Windows taskbar and shell."
+replaces = "Taskbar & Shell UX"
+
+[apps.winget]
+id = "RamenSoftware.Windhawk"
+
+# ============================================================================
+# 6. PDF & Document Viewer (Replaces Microsoft Edge PDF)
+# ============================================================================
+
+[[apps]]
+id = "sumatrapdf"
+name = "SumatraPDF"
+description = "Fast, lightweight native C/C++ reader for PDF, eBook (ePub, Mobi), XPS, DjVu, CHM, and comic archives."
+tier = "stable"
+category = "pdf-viewer"
+homepage = "https://www.sumatrapdfreader.org/"
+license = "GPL-3.0"
+author = "Krzysztof Kowalczyk"
+github_repo = "sumatrapdfreader/sumatrapdf"
+github_stars = 18373
+stack = "C / C++ · Win32"
+rank = 1
+impact_note = "Instantaneous PDF/EPUB/DjVu/CBZ reader using ~15MB RAM instead of a full Chromium engine."
+replaces = "Microsoft Edge PDF"
+suggests_default_apps = true
+
+[apps.winget]
+id = "SumatraPDF.SumatraPDF"
+
+# ============================================================================
+# 7. Media Player (Replaces Windows Media Player)
+# ============================================================================
+
+[[apps]]
+id = "mpv"
+name = "mpv"
+description = "Minimalist, hardware-accelerated open-source media player (official MSVC CI build)."
+tier = "stable"
+category = "media-player"
+homepage = "https://mpv.io/"
+license = "GPL-2.0 / LGPL-2.1"
+author = "mpv-player"
+github_repo = "mpv-player/mpv"
+github_stars = 38825
+stack = "C · GPU"
+rank = 1
+impact_note = "Hardware-accelerated video player with near-zero startup time and unmatched codec support."
+replaces = "Windows Media Player"
+suggests_default_apps = true
+
+[apps.winget]
+id = "mpv-player.mpv-CI.MSVC"
+
+[[apps]]
+id = "foobar2000"
+name = "foobar2000"
+description = "Advanced, ultra-lightweight native freeware audio player for Windows."
+tier = "stable"
+category = "media-player"
+homepage = "https://www.foobar2000.org/"
+license = "Freeware"
+author = "Peter Pawlowski"
+stack = "C++ / Win32"
+rank = 2
+impact_note = "Ultra-lightweight native audio player handling 100k+ track libraries in under 25MB RAM."
+replaces = "Media Player (Audio)"
+suggests_default_apps = true
+
+[apps.winget]
+id = "PeterPawlowski.foobar2000"
+
+# ============================================================================
+# 8. Archive Manager (Replaces Windows Compressed Folders)
+# ============================================================================
+
+[[apps]]
+id = "nanazip"
+name = "NanaZip"
+description = "Modern Windows 11 archive manager forked from 7-Zip with native context menu integration."
+tier = "stable"
+category = "archive"
+homepage = "https://github.com/M2Team/NanaZip"
+license = "MIT"
+author = "Kenji Mouri (M2Team)"
+github_repo = "M2Team/NanaZip"
+github_stars = 17176
+stack = "C++ · WinUI"
+rank = 1
+impact_note = "Modern 7-Zip fork with native Windows 11 context menu and fast multi-threaded codecs."
+replaces = "Windows Compressed Folders"
+suggests_default_apps = true
+
+[apps.winget]
+id = "M2Team.NanaZip"
+
+[[apps]]
+id = "7zip"
+name = "7-Zip"
+description = "Classic open-source file archiver with high compression ratio and tiny footprint."
+tier = "stable"
+category = "archive"
+homepage = "https://www.7-zip.org/"
+license = "LGPL-2.1"
+author = "Igor Pavlov"
+github_repo = "ip7z/7zip"
+github_stars = 4915
+stack = "C / C++ · Win32"
+rank = 2
+impact_note = "Classic ultra-compact archive engine with rock-solid compression speed and tiny footprint."
+replaces = "Windows Compressed Folders"
+suggests_default_apps = true
+
+[apps.winget]
+id = "7zip.7zip"
+
+# ============================================================================
+# 9. Screenshot & Capture (Replaces Snipping Tool)
+# ============================================================================
+
+[[apps]]
+id = "sharex"
+name = "ShareX"
+description = "Open-source screen capture, scrolling screenshot, OCR, and productivity workflow suite."
+tier = "stable"
+category = "screenshot"
+homepage = "https://getsharex.com/"
+license = "GPL-3.0"
+author = "ShareX Team"
+github_repo = "ShareX/ShareX"
+github_stars = 42763
+stack = "C# · .NET"
+rank = 1
+impact_note = "Power-user capture, scrolling screenshot, OCR, GIF recording, and automated workflow suite."
+replaces = "Snipping Tool"
+
+[apps.winget]
+id = "ShareX.ShareX"
 
 [[apps]]
 id = "rustshot"
 name = "Rustshot"
 description = "Tiny, fast open-source Rust tool for screenshots, annotation, and capture."
 tier = "experimental"
-category = "utility"
+category = "screenshot"
 homepage = "https://github.com/nappsllc/Rustshot"
 license = "Apache-2.0"
+author = "nappsllc"
+github_repo = "nappsllc/Rustshot"
+github_stars = 11
+stack = "Rust"
+rank = 2
+impact_note = "Tiny 2.8MB standalone Rust capture and annotation tool with instant cold launch."
 replaces = "Snipping Tool"
 
 [apps.github_release]
@@ -201,33 +449,435 @@ sha256 = "f171b2d12e32a13eb176b38bceec9a157ea3ee3d7db8ba316d8a34e62f0d4f0e"
 install_kind = "portable_exe"
 executable = "rustshot.exe"
 
-[[apps]]
-id = "oculante"
-name = "Oculante"
-description = "Fast, lightweight Rust image viewer and editor supporting modern formats."
-tier = "experimental"
-category = "viewer"
-homepage = "https://github.com/woelper/oculante"
-license = "MIT"
-replaces = "Windows Photos"
-suggests_default_apps = true
+# ============================================================================
+# 10. Clipboard Manager (Replaces Windows Clipboard History)
+# ============================================================================
 
-[apps.github_release]
-repo = "woelper/oculante"
-tag = "0.9.6"
-url = "https://github.com/woelper/oculante/releases/download/0.9.6/oculante.exe"
-sha256 = "85bf65b56faa3f353384a9cafbca83e969d73cf7d6d0e0c10e5cd85c0070a6d9"
-install_kind = "portable_exe"
-executable = "oculante.exe"
+[[apps]]
+id = "ditto"
+name = "Ditto"
+description = "Battle-tested native C++ extension to the standard Windows clipboard with SQLite search."
+tier = "stable"
+category = "clipboard"
+homepage = "https://ditto-cp.sourceforge.io/"
+license = "GPL-3.0"
+author = "Scott Brogden"
+github_repo = "sabrogden/Ditto"
+github_stars = 7723
+stack = "C++ · Win32"
+rank = 1
+impact_note = "Battle-tested native C++ clipboard history with SQLite instant search and minimal RAM."
+replaces = "Windows Clipboard History"
+
+[apps.winget]
+id = "Ditto.Ditto"
+
+[[apps]]
+id = "ecopaste"
+name = "EcoPaste"
+description = "Modern cross-platform clipboard manager built with Rust and Tauri supporting offline OCR."
+tier = "stable"
+category = "clipboard"
+homepage = "https://github.com/ayangweb/EcoPaste"
+license = "Apache-2.0"
+author = "ayangweb"
+github_repo = "ayangweb/EcoPaste"
+github_stars = 7815
+stack = "Rust · Tauri"
+rank = 2
+impact_note = "Clean modern Rust+Tauri clipboard manager with offline OCR, image/file history, and FTS5 search."
+replaces = "Windows Clipboard History"
+
+[apps.winget]
+id = "EcoPaste.EcoPaste"
 
 # ============================================================================
-# Built-in Profiles
+# 11. Calculator (Replaces Windows Calculator)
+# ============================================================================
+
+[[apps]]
+id = "speedcrunch"
+name = "SpeedCrunch"
+description = "High-precision keyboard-driven scientific calculator with syntax highlighting."
+tier = "stable"
+category = "calculator"
+homepage = "https://heldercorreia.bitbucket.io/speedcrunch/"
+license = "GPL-2.0"
+author = "SpeedCrunch"
+github_repo = "speedcrunch/SpeedCrunch"
+github_stars = 292
+stack = "C++ · Qt"
+rank = 1
+impact_note = "Instant keyboard-driven scientific calculator with syntax highlighting and 50-digit precision."
+replaces = "Windows Calculator"
+
+[apps.winget]
+id = "SpeedCrunch.SpeedCrunch"
+
+[[apps]]
+id = "qalculate"
+name = "Qalculate!"
+description = "Multi-purpose desktop calculator with symbolic math, units, currencies, and plotting."
+tier = "stable"
+category = "calculator"
+homepage = "https://qalculate.github.io/"
+license = "GPL-2.0"
+author = "Hanna Knutsson"
+github_repo = "Qalculate/libqalculate"
+github_stars = 2780
+stack = "C++ · Qt"
+rank = 2
+impact_note = "Symbolic math, live currency/unit conversion, and plotting far faster than UWP Calc."
+replaces = "Windows Calculator"
+
+[apps.winget]
+id = "Qalculate.Qalculate"
+
+[[apps]]
+id = "numbat"
+name = "Numbat"
+description = "Statically typed programming language and scientific calculator in Rust with physical dimensions."
+tier = "experimental"
+category = "calculator"
+homepage = "https://numbat.dev/"
+license = "MIT / Apache-2.0"
+author = "David Peter (sharkdp)"
+github_repo = "sharkdp/numbat"
+github_stars = 2891
+stack = "Rust · CLI"
+rank = 3
+impact_note = "Statically typed Rust scientific calculator with first-class physical dimensions and units."
+replaces = "Windows Calculator (CLI)"
+
+[apps.github_release]
+repo = "sharkdp/numbat"
+tag = "v1.24.0"
+url = "https://github.com/sharkdp/numbat/releases/download/v1.24.0/numbat-v1.24.0-x86_64-pc-windows-msvc.zip"
+sha256 = "450027111a5df0dd3ee4ce97a557c4847fc76b05851fccb9e26e875433084049"
+install_kind = "portable_zip"
+executable = "numbat-v1.24.0-x86_64-pc-windows-msvc/numbat.exe"
+
+# ============================================================================
+# 12. Text & Code Editor (Replaces Windows Notepad)
+# ============================================================================
+
+[[apps]]
+id = "zed"
+name = "Zed"
+description = "High-performance, GPU-accelerated code and text editor written in Rust."
+tier = "stable"
+category = "editor"
+homepage = "https://zed.dev/"
+license = "GPL-3.0 / Apache-2.0"
+author = "Zed Industries"
+github_repo = "zed-industries/zed"
+github_stars = 97727
+stack = "Rust · GPUI"
+rank = 1
+impact_note = "120fps GPU-accelerated Rust code & text editor with instant startup on huge files."
+replaces = "Notepad / VS Code"
+
+[apps.winget]
+id = "ZedIndustries.Zed"
+
+[[apps]]
+id = "notepadpp"
+name = "Notepad++"
+description = "Fast, battle-tested native Win32 source code and plain-text editor."
+tier = "stable"
+category = "editor"
+homepage = "https://notepad-plus-plus.org/"
+license = "GPL-3.0"
+author = "Don Ho"
+github_repo = "notepad-plus-plus/notepad-plus-plus"
+github_stars = 30278
+stack = "C++ · Win32"
+rank = 2
+impact_note = "Classic Win32 text/log editor without Windows 11 Notepad's Copilot/telemetry bloat."
+replaces = "Windows Notepad"
+
+[apps.winget]
+id = "Notepad++.Notepad++"
+
+# ============================================================================
+# 13. Storage & Duplicate Cleaner (Replaces Storage Sense & Disk Cleanup)
+# ============================================================================
+
+[[apps]]
+id = "wiztree"
+name = "WizTree"
+description = "High-speed disk space analyzer reading the NTFS Master File Table directly."
+tier = "stable"
+category = "storage-cleaner"
+homepage = "https://diskanalyzer.com/"
+license = "Freeware (Personal)"
+author = "Antibody Software"
+stack = "Native Win32 · MFT"
+rank = 1
+impact_note = "Reads NTFS Master File Table directly to map entire 2TB+ drives in 2-3 seconds."
+replaces = "Storage Sense"
+
+[apps.winget]
+id = "AntibodySoftware.WizTree"
+
+[[apps]]
+id = "krokiet"
+name = "Krokiet (Czkawka)"
+description = "Fast Rust duplicate finder, empty folder cleaner, and similar media detector (Slint GUI)."
+tier = "stable"
+category = "storage-cleaner"
+homepage = "https://github.com/qarmin/czkawka"
+license = "MIT"
+author = "qarmin"
+github_repo = "qarmin/czkawka"
+github_stars = 36737
+stack = "Rust · Slint"
+rank = 2
+impact_note = "Multi-threaded Rust duplicate, empty-folder, and similar-media cleaner with Slint GUI."
+replaces = "Disk Cleanup"
+
+[apps.github_release]
+repo = "qarmin/czkawka"
+tag = "12.0.2"
+url = "https://github.com/qarmin/czkawka/releases/download/12.0.2/windows_krokiet_on_windows_all_backends.zip"
+sha256 = "e1448221dd5df8c79653e25d094ec138150632a7b1929454648e0015ca4066ac"
+install_kind = "portable_zip"
+executable = "krokiet.exe"
+
+# ============================================================================
+# 14. Network & Firewall (Replaces Windows Firewall UI)
+# ============================================================================
+
+[[apps]]
+id = "simplewall"
+name = "simplewall"
+description = "Tiny native C tool to configure Windows Filtering Platform (WFP) per-app network rules."
+tier = "stable"
+category = "network-firewall"
+homepage = "https://www.henrypp.org/product/simplewall"
+license = "GPL-3.0"
+author = "Henry++"
+github_repo = "henrypp/simplewall"
+github_stars = 9562
+stack = "C · Win32 WFP"
+rank = 1
+impact_note = "Tiny native C frontend to Windows Filtering Platform (WFP) for per-app outbound control."
+replaces = "Windows Firewall UI"
+
+[apps.winget]
+id = "Henry++.simplewall"
+
+# Deferred candidate (not enabled): Sniffnet (`GyulyVGC/sniffnet`, 44,303 stars)
+# Reason: As of v1.6.0, upstream Windows releases only ship `.msi` installers
+# (`Sniffnet_Windows_x64.msi`) with no portable x64 `.exe`/`.zip` archive, and no
+# official package is currently published on the WinGet `winget` source.
+# Re-enable once upstream publishes a portable Windows x64 archive or WinGet manifest.
+#
+# [[apps]]
+# id = "sniffnet"
+# name = "Sniffnet"
+# description = "Cross-platform network traffic monitor written in Rust."
+# tier = "stable"
+# category = "network-firewall"
+# homepage = "https://sniffnet.app"
+# license = "Apache-2.0"
+
+# ============================================================================
+# 15. Uninstaller & Package Manager (Replaces Apps & Features / Store)
+# ============================================================================
+
+[[apps]]
+id = "bcuninstaller"
+name = "Bulk Crap Uninstaller"
+description = "Open-source bulk program uninstaller with leftover detection and automation."
+tier = "stable"
+category = "package-manager"
+homepage = "https://www.bcuninstaller.com/"
+license = "Apache-2.0"
+author = "Marcin Szeniak"
+github_repo = "BCUninstaller/Bulk-Crap-Uninstaller"
+github_stars = 23738
+stack = "C# · .NET"
+rank = 1
+impact_note = "Batch uninstaller that detects leftovers, orphaned entries, and silent uninstall flags."
+replaces = "Apps & Features"
+
+[apps.winget]
+id = "Klocman.BulkCrapUninstaller"
+
+[[apps]]
+id = "unigetui"
+name = "UniGetUI"
+description = "Unified graphical interface for WinGet, Scoop, Chocolatey, Pip, and Cargo."
+tier = "stable"
+category = "package-manager"
+homepage = "https://www.marticliment.com/unigetui/"
+license = "MIT"
+author = "Marti Climent / Devolutions"
+github_repo = "Devolutions/UniGetUI"
+github_stars = 28120
+stack = "C# · WinUI 3"
+rank = 2
+impact_note = "Unified GUI manager for WinGet, Scoop, Chocolatey, Pip, and Cargo with update alerts."
+replaces = "Microsoft Store"
+
+[apps.winget]
+id = "Devolutions.UniGetUI"
+
+# ============================================================================
+# 16. Terminal Emulator (Replaces Windows Console / Terminal)
+# ============================================================================
+
+[[apps]]
+id = "alacritty"
+name = "Alacritty"
+description = "Cross-platform, OpenGL GPU-accelerated terminal emulator written in Rust."
+tier = "stable"
+category = "terminal-shell"
+homepage = "https://alacritty.org/"
+license = "Apache-2.0 / MIT"
+author = "Alacritty"
+github_repo = "alacritty/alacritty"
+github_stars = 66717
+stack = "Rust · OpenGL"
+rank = 1
+impact_note = "GPU-accelerated Rust terminal emulator engineered for lowest possible input latency."
+replaces = "Windows Console"
+
+[apps.winget]
+id = "Alacritty.Alacritty"
+
+[[apps]]
+id = "wezterm"
+name = "WezTerm"
+description = "GPU-accelerated Rust terminal emulator and multiplexer configured in Lua."
+tier = "stable"
+category = "terminal-shell"
+homepage = "https://wezterm.org/"
+license = "MIT"
+author = "Wez Furlong"
+github_repo = "wezterm/wezterm"
+github_stars = 30127
+stack = "Rust · GPU"
+rank = 2
+impact_note = "GPU-accelerated Rust terminal & multiplexer with Lua configuration and native ligatures."
+replaces = "Windows Terminal"
+
+[apps.winget]
+id = "wez.wezterm"
+
+# ============================================================================
+# 17. Window Tiling (Enhances Windows Snap Layouts)
+# ============================================================================
+
+[[apps]]
+id = "glazewm"
+name = "GlazeWM"
+description = "Lightweight tiling window manager for Windows 11 written in Rust, inspired by i3wm."
+tier = "stable"
+category = "window-manager"
+homepage = "https://github.com/glzr-io/glazewm"
+license = "GPL-3.0"
+author = "Glzr Software"
+github_repo = "glzr-io/glazewm"
+github_stars = 13199
+stack = "Rust · Win32"
+rank = 1
+impact_note = "Lightweight Rust tiling window manager for Windows 11 inspired by i3wm."
+replaces = "Windows Snap"
+
+[apps.winget]
+id = "glzr-io.glazewm"
+
+# ============================================================================
+# 18. Utilities & Hardware (Replaces Explorer Copy & OEM Suites)
+# ============================================================================
+
+[[apps]]
+id = "fastcopy"
+name = "FastCopy"
+description = "High-speed native C++ file copy, move, and verification engine for Windows."
+tier = "stable"
+category = "hardware-utility"
+homepage = "https://fastcopy.jp/"
+license = "Freeware (Non-Commercial)"
+author = "H.Shirouzu"
+stack = "C++ · Win32"
+rank = 1
+impact_note = "Fastest Windows copy/sync engine bypassing OS cache bottlenecks with hash verification."
+replaces = "Explorer File Copy"
+
+[apps.winget]
+id = "FastCopy.FastCopy"
+
+[[apps]]
+id = "fancontrol"
+name = "FanControl"
+description = "Focused, highly customizable fan control software for Windows."
+tier = "stable"
+category = "hardware-utility"
+homepage = "https://getfancontrol.com/"
+license = "Freeware"
+author = "Remi Mercier (Rem0o)"
+github_repo = "Rem0o/FanControl.Releases"
+github_stars = 21893
+stack = "C# · Win32"
+rank = 2
+impact_note = "Replaces heavy 500MB OEM RGB/fan suites with a lightweight unified sensor/curve engine."
+replaces = "OEM Bloatware (Armoury Crate/iCUE)"
+
+[apps.winget]
+id = "Rem0o.FanControl"
+
+[[apps]]
+id = "rustdesk"
+name = "RustDesk"
+description = "Open-source remote desktop application written in Rust with self-hosted relay support."
+tier = "stable"
+category = "hardware-utility"
+homepage = "https://rustdesk.com/"
+license = "AGPL-3.0"
+author = "RustDesk"
+github_repo = "rustdesk/rustdesk"
+github_stars = 138015
+stack = "Rust · Flutter"
+rank = 3
+impact_note = "Standalone portable open-source Rust remote desktop supporting self-hosted relays."
+replaces = "Quick Assist / TeamViewer"
+
+[apps.github_release]
+repo = "rustdesk/rustdesk"
+tag = "1.5.5"
+url = "https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.exe"
+sha256 = "24102101febd3cecd44a31b015c36221bb21bd5369a580435252b43353888cd9"
+install_kind = "portable_exe"
+executable = "rustdesk.exe"
+
+[[apps]]
+id = "hwinfo"
+name = "HWiNFO"
+description = "Comprehensive hardware analysis, thermal monitoring, and sensor reporting utility."
+tier = "stable"
+category = "hardware-utility"
+homepage = "https://www.hwinfo.com/"
+license = "Freeware (Personal)"
+author = "Martin Malik (REALiX)"
+stack = "C / C++ · Win32"
+rank = 4
+impact_note = "Gold-standard low-level CPU/GPU/NVMe thermal & sensor diagnostics with zero bloat."
+replaces = "OEM Hardware Suites"
+
+[apps.winget]
+id = "REALiX.HWiNFO"
+
+# ============================================================================
+# Built-in Profiles (4 Presets)
 # ============================================================================
 
 [[profiles]]
 id = "safe-debloat"
 name = "Safe Debloat"
-description = "Policy-only Windows 11 and browser debloat (zero apps installed, Defender and Windows Update untouched)."
+description = "Policy-only Windows 11, privacy, AI/Recall, and browser debloat (zero apps installed; Defender and Windows Update untouched)."
 tier = "stable"
 apps = []
 tweaks = [
@@ -235,6 +885,44 @@ tweaks = [
     "just_the_browser_chrome",
     "just_the_browser_edge",
     "just_the_browser_brave",
+]
+optimizations = [
+    "privacy_telemetry_basic",
+    "privacy_advertising_id",
+    "privacy_tailored_experiences",
+    "privacy_activity_history",
+    "privacy_feedback_frequency",
+    "privacy_error_reporting",
+    "privacy_input_typing_telemetry",
+    "privacy_app_launch_tracking",
+    "ai_windows_copilot",
+    "ai_windows_recall",
+    "ai_bing_web_search",
+    "ai_search_highlights",
+    "ai_lockscreen_tips_spotlight",
+    "shell_widgets_off",
+    "shell_start_ads_suggestions",
+    "shell_silent_apps_sync_ads",
+    "shell_show_file_extensions",
+    "shell_explorer_this_pc",
+    "shell_menu_show_delay",
+    "shell_disable_sticky_keys_nag",
+    "shell_taskbar_chat_off",
+    "shell_taskbar_end_task",
+    "perf_disable_gamedvr",
+    "perf_enable_game_mode",
+    "perf_disable_background_apps",
+    "svc_diagtrack_disable",
+    "svc_wersvc_disable",
+    "svc_mapsbroker_disable",
+    "svc_fax_disable",
+    "svc_remoteregistry_disable",
+    "browser_chrome_jtb",
+    "browser_edge_jtb",
+    "browser_brave_jtb",
+    "browser_firefox_jtb",
+    "net_delivery_optimization_off",
+    "net_disable_wifi_sense",
 ]
 
 [[profiles]]
@@ -251,6 +939,10 @@ apps = [
     "nilesoft-shell",
     "zed",
     "krokiet",
+    "irfanview",
+    "wiztree",
+    "ditto",
+    "fastcopy",
 ]
 tweaks = [
     "win11_debloat",
@@ -259,11 +951,126 @@ tweaks = [
     "just_the_browser_brave",
     "w_search_disable",
 ]
+optimizations = [
+    "privacy_telemetry_basic",
+    "privacy_advertising_id",
+    "privacy_tailored_experiences",
+    "privacy_activity_history",
+    "privacy_feedback_frequency",
+    "privacy_error_reporting",
+    "privacy_input_typing_telemetry",
+    "privacy_app_launch_tracking",
+    "ai_windows_copilot",
+    "ai_windows_recall",
+    "ai_bing_web_search",
+    "ai_search_highlights",
+    "ai_lockscreen_tips_spotlight",
+    "shell_widgets_off",
+    "shell_start_ads_suggestions",
+    "shell_silent_apps_sync_ads",
+    "shell_show_file_extensions",
+    "shell_explorer_this_pc",
+    "shell_menu_show_delay",
+    "shell_disable_sticky_keys_nag",
+    "shell_taskbar_chat_off",
+    "shell_taskbar_end_task",
+    "perf_disable_gamedvr",
+    "perf_enable_game_mode",
+    "perf_disable_background_apps",
+    "svc_wsearch_disable",
+    "svc_diagtrack_disable",
+    "svc_wersvc_disable",
+    "svc_mapsbroker_disable",
+    "svc_fax_disable",
+    "svc_remoteregistry_disable",
+    "browser_chrome_jtb",
+    "browser_edge_jtb",
+    "browser_brave_jtb",
+    "browser_firefox_jtb",
+    "net_delivery_optimization_off",
+    "net_disable_wifi_sense",
+]
+
+[[profiles]]
+id = "performance"
+name = "Performance"
+description = "Workstation and gaming power profile with top native utilities plus reversible latency and GPU/SSD optimizations."
+tier = "stable"
+apps = [
+    "file-pilot",
+    "irfanview",
+    "system-informer",
+    "everything",
+    "flux-launcher",
+    "sumatrapdf",
+    "mpv",
+    "nanazip",
+    "sharex",
+    "ditto",
+    "zed",
+    "wiztree",
+    "simplewall",
+    "alacritty",
+    "fastcopy",
+    "fancontrol",
+]
+tweaks = [
+    "win11_debloat",
+    "just_the_browser_chrome",
+    "just_the_browser_edge",
+    "just_the_browser_brave",
+    "w_search_disable",
+]
+optimizations = [
+    "privacy_telemetry_basic",
+    "privacy_advertising_id",
+    "privacy_tailored_experiences",
+    "privacy_activity_history",
+    "privacy_feedback_frequency",
+    "privacy_error_reporting",
+    "privacy_input_typing_telemetry",
+    "privacy_app_launch_tracking",
+    "ai_windows_copilot",
+    "ai_windows_recall",
+    "ai_bing_web_search",
+    "ai_search_highlights",
+    "ai_lockscreen_tips_spotlight",
+    "shell_widgets_off",
+    "shell_start_ads_suggestions",
+    "shell_silent_apps_sync_ads",
+    "shell_show_file_extensions",
+    "shell_explorer_this_pc",
+    "shell_menu_show_delay",
+    "shell_disable_sticky_keys_nag",
+    "shell_taskbar_chat_off",
+    "shell_taskbar_end_task",
+    "perf_disable_gamedvr",
+    "perf_enable_game_mode",
+    "perf_enable_hags",
+    "perf_disable_background_apps",
+    "perf_disable_fast_startup",
+    "perf_visual_effects_snappy",
+    "perf_foreground_priority",
+    "svc_wsearch_disable",
+    "svc_diagtrack_disable",
+    "svc_wersvc_disable",
+    "svc_mapsbroker_disable",
+    "svc_sysmain_disable",
+    "svc_fax_disable",
+    "svc_remoteregistry_disable",
+    "browser_chrome_jtb",
+    "browser_edge_jtb",
+    "browser_brave_jtb",
+    "browser_firefox_jtb",
+    "net_delivery_optimization_off",
+    "net_disable_throttling",
+    "net_disable_wifi_sense",
+]
 
 [[profiles]]
 id = "rust-edge"
 name = "Rust Edge"
-description = "Stable profile plus curated experimental Rust portable utilities (Argus, Arke, Rustshot, Oculante)."
+description = "Rust-native showcase pairing core stable tools with bleeding-edge GPU/portable Rust utilities."
 tier = "experimental"
 apps = [
     "everything",
@@ -276,8 +1083,14 @@ apps = [
     "krokiet",
     "argus",
     "arke",
+    "yazi",
     "rustshot",
     "oculante",
+    "ecopaste",
+    "numbat",
+    "alacritty",
+    "glazewm",
+    "rustdesk",
 ]
 tweaks = [
     "win11_debloat",
@@ -285,5 +1098,44 @@ tweaks = [
     "just_the_browser_edge",
     "just_the_browser_brave",
     "w_search_disable",
+]
+optimizations = [
+    "privacy_telemetry_basic",
+    "privacy_advertising_id",
+    "privacy_tailored_experiences",
+    "privacy_activity_history",
+    "privacy_feedback_frequency",
+    "privacy_error_reporting",
+    "privacy_input_typing_telemetry",
+    "privacy_app_launch_tracking",
+    "ai_windows_copilot",
+    "ai_windows_recall",
+    "ai_bing_web_search",
+    "ai_search_highlights",
+    "ai_lockscreen_tips_spotlight",
+    "shell_widgets_off",
+    "shell_start_ads_suggestions",
+    "shell_silent_apps_sync_ads",
+    "shell_show_file_extensions",
+    "shell_explorer_this_pc",
+    "shell_menu_show_delay",
+    "shell_disable_sticky_keys_nag",
+    "shell_taskbar_chat_off",
+    "shell_taskbar_end_task",
+    "perf_disable_gamedvr",
+    "perf_enable_game_mode",
+    "perf_disable_background_apps",
+    "svc_wsearch_disable",
+    "svc_diagtrack_disable",
+    "svc_wersvc_disable",
+    "svc_mapsbroker_disable",
+    "svc_fax_disable",
+    "svc_remoteregistry_disable",
+    "browser_chrome_jtb",
+    "browser_edge_jtb",
+    "browser_brave_jtb",
+    "browser_firefox_jtb",
+    "net_delivery_optimization_off",
+    "net_disable_wifi_sense",
 ]
 # `ifeo_taskmgr_app` intentionally omitted: portable Argus does not ship `argus-taskmgr-launcher.exe`.

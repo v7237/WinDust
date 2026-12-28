@@ -331,16 +331,16 @@ impl<'a> Engine<'a> {
         dry_run: bool,
     ) -> Result<RollbackReport, CoreError> {
         let all_sessions = self.journal.list_sessions()?;
-        let sessions_to_revert = select_sessions_for_rollback(&all_sessions, &target)?;
+        let selections = select_sessions_for_rollback(&all_sessions, &target)?;
 
-        if sessions_to_revert.is_empty() {
+        if selections.is_empty() {
             return Err(CoreError::NoActiveSessions);
         }
 
         // Granular UAC check: require Admin only when reverting HKLM/SCM/IFEO in non-dry-run mode.
-        let requires_admin = sessions_to_revert
+        let requires_admin = selections
             .iter()
-            .any(JournalSession::rollback_requires_admin);
+            .any(|sel| !sel.skip_entry_reversal && sel.session.rollback_requires_admin());
         if !dry_run && requires_admin {
             let elevated = self.backend.inspector().is_elevated()?;
             if !elevated {
@@ -356,10 +356,20 @@ impl<'a> Engine<'a> {
         let mut warnings = Vec::new();
 
         if dry_run {
-            for session in &sessions_to_revert {
-                reverted_sessions.push(session.id.clone());
-                for entry in session.entries.iter().rev() {
-                    let (summary, was_preexisting) = describe_rollback_entry(&session.id, entry);
+            for sel in &selections {
+                reverted_sessions.push(sel.session.id.clone());
+                if sel.skip_entry_reversal {
+                    actions.push(RollbackActionSummary {
+                        session_id: sel.session.id.clone(),
+                        kind: "repair_session".to_owned(),
+                        detail: "mark dependent repair session rolled back without re-writing degraded post-drift prior values".to_owned(),
+                        skipped: true,
+                    });
+                    continue;
+                }
+                for entry in sel.session.entries.iter().rev() {
+                    let (summary, was_preexisting) =
+                        describe_rollback_entry(&sel.session.id, entry);
                     if let Some(app_id) = was_preexisting {
                         skipped_preexisting.push(app_id);
                     }
@@ -376,32 +386,48 @@ impl<'a> Engine<'a> {
         }
 
         let mut uninstalled_apps = HashSet::new();
-        for mut session in sessions_to_revert {
+        for mut sel in selections {
+            if sel.skip_entry_reversal {
+                // Dependent Repair session: mark RolledBack WITHOUT writing its degraded post-drift
+                // `prior` values onto the system so the anchor Apply restores original pre-Apply state
+                // directly without corrupting any earlier still-active Apply session.
+                actions.push(RollbackActionSummary {
+                    session_id: sel.session.id.clone(),
+                    kind: "repair_session".to_owned(),
+                    detail: "mark dependent repair session rolled back without re-writing degraded post-drift prior values".to_owned(),
+                    skipped: true,
+                });
+                sel.session.status = SessionStatus::RolledBack;
+                self.journal.save_atomic(&sel.session)?;
+                reverted_sessions.push(sel.session.id);
+                continue;
+            }
+
             let mut errors = Vec::new();
             self.revert_session_entries(
-                &session,
+                &sel.session,
                 &mut actions,
                 &mut skipped_preexisting,
                 &mut uninstalled_apps,
                 &mut errors,
             );
             if !errors.is_empty() {
-                session.status = SessionStatus::PartialFailed;
-                session.warnings.push(format!(
+                sel.session.status = SessionStatus::PartialFailed;
+                sel.session.warnings.push(format!(
                     "Rollback encountered {} error(s): {}",
                     errors.len(),
                     errors.join("; ")
                 ));
-                let _ = self.journal.save_atomic(&session);
+                let _ = self.journal.save_atomic(&sel.session);
                 return Err(CoreError::RollbackFailed {
-                    session_id: session.id,
+                    session_id: sel.session.id,
                     errors,
                 });
             }
 
-            session.status = SessionStatus::RolledBack;
-            self.journal.save_atomic(&session)?;
-            reverted_sessions.push(session.id);
+            sel.session.status = SessionStatus::RolledBack;
+            self.journal.save_atomic(&sel.session)?;
+            reverted_sessions.push(sel.session.id);
         }
 
         if !skipped_preexisting.is_empty() {
@@ -626,6 +652,14 @@ impl<'a> Engine<'a> {
                     })
                     .unwrap_or_else(|| self.paths.app_dir(app_id));
                 let launcher_path = base_dir.join(launcher_relative_path);
+                if !self.backend.inspector().path_exists(&launcher_path) {
+                    return Err(CoreError::WinOps(windust_winops::WinOpsError::InvalidPath(
+                        format!(
+                            "IFEO launcher binary does not exist on disk: {}",
+                            launcher_path.display()
+                        ),
+                    )));
+                }
                 let key = ifeo_debugger_key(target_exe)?;
                 let quoted_debugger = format_ifeo_debugger_value(&launcher_path)?;
 
@@ -648,13 +682,15 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
 
-            PlanStep::ConfigureServiceWSearch {
+            PlanStep::ConfigureService {
+                service_name,
                 desired_start_type,
                 desired_running,
+                ..
             } => {
-                let prior = self.backend.services().query_service("WSearch")?;
+                let prior = self.backend.services().query_service(service_name)?;
                 session.entries.push(JournalEntry::ServiceChange {
-                    service: "WSearch".to_owned(),
+                    service: service_name.clone(),
                     prior_start_type: prior.start_type,
                     prior_running: prior.running,
                     applied_start_type: *desired_start_type,
@@ -664,18 +700,18 @@ impl<'a> Engine<'a> {
 
                 self.backend
                     .services()
-                    .set_start_type("WSearch", *desired_start_type)?;
+                    .set_start_type(service_name, *desired_start_type)?;
                 if *desired_running {
                     if !prior.running {
-                        self.backend.services().start_service("WSearch")?;
+                        self.backend.services().start_service(service_name)?;
                     }
                 } else if prior.running {
-                    self.backend.services().stop_service("WSearch")?;
+                    self.backend.services().stop_service(service_name)?;
                 }
                 Ok(())
             }
 
-            PlanStep::ApplyPolicies { entries, .. } => {
+            PlanStep::ApplyOptimization { entries, .. } => {
                 for policy in entries {
                     let prior = self.backend.registry().read_value(&policy.key)?;
                     session.entries.push(JournalEntry::RegistryChange {
@@ -914,7 +950,7 @@ pub(crate) fn revert_single_entry(
             ..
         } => {
             let res = match prior_command {
-                Some(cmd) => backend.autostart().write_run_entry(name, cmd),
+                Some(cmd) => backend.autostart().write_raw_run_entry(name, cmd),
                 None => backend.autostart().delete_run_entry(name),
             };
             if let Err(err) = res {
@@ -1049,18 +1085,40 @@ fn describe_rollback_entry(
     }
 }
 
+struct RollbackSelection {
+    session: JournalSession,
+    /// When true, mark the dependent `Repair` session `RolledBack` without re-writing
+    /// its post-drift `prior` values onto the OS.
+    skip_entry_reversal: bool,
+}
+
 /// Selects active sessions to revert in strict LIFO order (newest first).
 fn select_sessions_for_rollback(
     chronological_sessions: &[JournalSession],
     target: &RollbackTarget,
-) -> Result<Vec<JournalSession>, CoreError> {
+) -> Result<Vec<RollbackSelection>, CoreError> {
     match target {
         RollbackTarget::All => {
-            let active: Vec<JournalSession> = chronological_sessions
+            let active_apply_ids: HashSet<&str> = chronological_sessions
+                .iter()
+                .filter(|s| s.is_active() && s.session_kind == SessionKind::Apply)
+                .map(|s| s.id.as_str())
+                .collect();
+
+            let active: Vec<RollbackSelection> = chronological_sessions
                 .iter()
                 .rev()
                 .filter(|s| s.is_active())
-                .cloned()
+                .map(|s| {
+                    let dependent_repair = s.session_kind == SessionKind::Repair
+                        && s.parent_apply_session_id
+                            .as_deref()
+                            .is_some_and(|pid| active_apply_ids.contains(pid));
+                    RollbackSelection {
+                        session: s.clone(),
+                        skip_entry_reversal: dependent_repair,
+                    }
+                })
                 .collect();
             Ok(active)
         }
@@ -1107,12 +1165,13 @@ fn select_sessions_for_rollback(
 fn collect_session_and_dependents_lifo(
     chronological_sessions: &[JournalSession],
     anchor: &JournalSession,
-) -> Vec<JournalSession> {
+) -> Vec<RollbackSelection> {
     let mut selected = Vec::new();
     let mut seen = HashSet::new();
 
-    // Dependent active Repair sessions linked to this Apply session MUST be reverted first (newest -> oldest)
-    // so that reverting the anchor Apply session last always restores the original pre-Apply `prior` state.
+    // Dependent active Repair sessions linked to this Apply session are marked RolledBack
+    // WITHOUT re-writing their post-drift `prior` values; the anchor Apply then restores
+    // its original pre-Apply `prior` values cleanly without corrupting earlier Apply sessions.
     if anchor.session_kind == SessionKind::Apply {
         for session in chronological_sessions.iter().rev() {
             if session.is_active()
@@ -1120,13 +1179,19 @@ fn collect_session_and_dependents_lifo(
                 && session.parent_apply_session_id.as_deref() == Some(anchor.id.as_str())
                 && seen.insert(session.id.clone())
             {
-                selected.push(session.clone());
+                selected.push(RollbackSelection {
+                    session: session.clone(),
+                    skip_entry_reversal: true,
+                });
             }
         }
     }
 
     if seen.insert(anchor.id.clone()) {
-        selected.push(anchor.clone());
+        selected.push(RollbackSelection {
+            session: anchor.clone(),
+            skip_entry_reversal: false,
+        });
     }
 
     selected
@@ -1138,9 +1203,15 @@ fn synthetic_app_entry_for_rollback(app_id: &str, artifact: &InstalledArtifact) 
         name: app_id.to_owned(),
         description: String::new(),
         tier: Tier::Stable,
-        category: AppCategory::Utility,
+        category: AppCategory::HardwareUtility,
         homepage: String::new(),
         license: String::new(),
+        author: String::new(),
+        github_repo: None,
+        github_stars: None,
+        stack: String::new(),
+        rank: 1,
+        impact_note: String::new(),
         replaces: None,
         winget: artifact.winget_id.as_ref().map(|id| WinGetSource {
             id: id.clone(),

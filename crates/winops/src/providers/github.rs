@@ -12,6 +12,9 @@ use crate::traits::{
 /// Canonical provider name for SHA-256 verified portable GitHub Releases.
 pub const GITHUB_PROVIDER_NAME: &str = "github_release";
 
+/// Defensive upper bound on total files extracted from a single portable `.zip` archive.
+pub const MAX_EXTRACTED_FILES: usize = 10_000;
+
 /// Defensive total uncompressed extraction cap (1 GiB) to guard against zip bombs.
 const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -46,19 +49,37 @@ fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, WinOpsError> {
     Ok(path.to_path_buf())
 }
 
-/// Safely extracts a `.zip` archive into `dest_dir`, strictly guarding against Zip Slip.
+/// Safely extracts a `.zip` archive into `dest_dir`, strictly guarding against Zip Slip,
+/// zip bombs, and excessive file counts (`MAX_EXTRACTED_FILES`).
 ///
 /// Every archive entry MUST have a valid `entry.enclosed_name()` without `..`, root/prefix
 /// components, or symlinks. Any violating entry aborts immediately with
 /// `WinOpsError::ZipSlipDetected`.
 pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), WinOpsError> {
+    extract_zip_safely_with_limits(zip_path, dest_dir, MAX_EXTRACTED_FILES, MAX_EXTRACTED_BYTES)
+}
+
+fn extract_zip_safely_with_limits(
+    zip_path: &Path,
+    dest_dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(), WinOpsError> {
     let file = File::open(zip_path)?;
     let mut archive =
         ZipArchive::new(file).map_err(|err| WinOpsError::Other(format!("invalid zip: {err}")))?;
 
+    if archive.len() > max_files {
+        return Err(WinOpsError::Other(format!(
+            "zip archive contains {} entries, exceeding maximum allowed limit of {max_files} files",
+            archive.len()
+        )));
+    }
+
     fs::create_dir_all(dest_dir)?;
     let canonical_dest = fs::canonicalize(dest_dir)?;
     let mut total_extracted: u64 = 0;
+    let mut extracted_files: usize = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -96,6 +117,13 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), WinOps
             continue;
         }
 
+        extracted_files += 1;
+        if extracted_files > max_files {
+            return Err(WinOpsError::Other(format!(
+                "zip extraction exceeded maximum allowed limit of {max_files} files"
+            )));
+        }
+
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -108,9 +136,9 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), WinOps
                 break;
             }
             total_extracted = total_extracted.saturating_add(n as u64);
-            if total_extracted > MAX_EXTRACTED_BYTES {
+            if total_extracted > max_bytes {
                 return Err(WinOpsError::Other(format!(
-                    "zip extraction exceeded safety cap of {MAX_EXTRACTED_BYTES} bytes"
+                    "zip extraction exceeded safety cap of {max_bytes} bytes"
                 )));
             }
             out_file.write_all(&buf[..n])?;
@@ -293,9 +321,15 @@ mod tests {
             name: "Sample Tool".to_owned(),
             description: "Portable test tool".to_owned(),
             tier: Tier::Stable,
-            category: AppCategory::Utility,
+            category: AppCategory::HardwareUtility,
             homepage: "https://github.com/example/sample".to_owned(),
             license: "MIT".to_owned(),
+            author: "example".to_owned(),
+            github_repo: Some("example/sample".to_owned()),
+            github_stars: Some(500),
+            stack: "Rust".to_owned(),
+            rank: 1,
+            impact_note: "Fast portable test tool".to_owned(),
             replaces: None,
             winget: None,
             github_release: Some(GitHubReleaseSource {
@@ -324,6 +358,32 @@ mod tests {
         let err = extract_zip_safely(&zip_path, &dest_dir).unwrap_err();
         assert!(matches!(err, WinOpsError::ZipSlipDetected(_)));
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn extract_zip_safely_enforces_max_extracted_files_cap() {
+        assert_eq!(MAX_EXTRACTED_FILES, 10_000);
+
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("many.zip");
+        let dest_dir = dir.path().join("extracted");
+
+        write_raw_zip(
+            &zip_path,
+            &[("a.txt", b"1"), ("b.txt", b"2"), ("c.txt", b"3")],
+        )
+        .unwrap();
+
+        let err = extract_zip_safely_with_limits(&zip_path, &dest_dir, 2, MAX_EXTRACTED_BYTES)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeding maximum allowed limit of 2 files")
+        );
+        assert!(!dest_dir.exists());
+
+        extract_zip_safely_with_limits(&zip_path, &dest_dir, 3, MAX_EXTRACTED_BYTES).unwrap();
+        assert!(dest_dir.join("c.txt").is_file());
     }
 
     #[test]

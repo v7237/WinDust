@@ -32,6 +32,8 @@ impl TestFixture {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths = WinDustPaths::from_home(tmp.path().join("WinDust"));
         let backend = MockSystemBackend::new();
+        // Seed the IFEO launcher binary path for argus so existing-launcher tests succeed.
+        backend.seed_existing_path(&paths.app_dir("argus").join("argus-taskmgr-launcher.exe"));
 
         let sniffnet_url =
             "https://github.com/GyulyVGC/sniffnet/releases/download/v1.3.2/sniffnet.zip".to_owned();
@@ -57,9 +59,15 @@ impl TestFixture {
                     name: "Everything (1.4 estable)".to_owned(),
                     description: "Instant file search".to_owned(),
                     tier: Tier::Stable,
-                    category: AppCategory::Search,
+                    category: AppCategory::SearchLauncher,
                     homepage: "https://www.voidtools.com".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "voidtools".to_owned(),
+                    github_repo: None,
+                    github_stars: None,
+                    stack: "C · Win32".to_owned(),
+                    rank: 1,
+                    impact_note: "Instant NTFS MFT search".to_owned(),
                     replaces: Some("Windows Search".to_owned()),
                     winget: Some(WinGetSource {
                         id: "voidtools.Everything".to_owned(),
@@ -75,9 +83,15 @@ impl TestFixture {
                     name: "SumatraPDF".to_owned(),
                     description: "Lightweight PDF viewer".to_owned(),
                     tier: Tier::Stable,
-                    category: AppCategory::Viewer,
+                    category: AppCategory::PdfViewer,
                     homepage: "https://www.sumatrapdfreader.org".to_owned(),
                     license: "GPL-3.0".to_owned(),
+                    author: "Krzysztof Kowalczyk".to_owned(),
+                    github_repo: Some("sumatrapdfreader/sumatrapdf".to_owned()),
+                    github_stars: Some(14_000),
+                    stack: "C++ · Win32".to_owned(),
+                    rank: 1,
+                    impact_note: "Instant PDF rendering".to_owned(),
                     replaces: Some("Edge PDF".to_owned()),
                     winget: Some(WinGetSource {
                         id: "SumatraPDF.SumatraPDF".to_owned(),
@@ -93,9 +107,15 @@ impl TestFixture {
                     name: "Sniffnet".to_owned(),
                     description: "Network monitor".to_owned(),
                     tier: Tier::Stable,
-                    category: AppCategory::Network,
+                    category: AppCategory::NetworkFirewall,
                     homepage: "https://github.com/GyulyVGC/sniffnet".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "Giuliano Bellini".to_owned(),
+                    github_repo: Some("GyulyVGC/sniffnet".to_owned()),
+                    github_stars: Some(44_000),
+                    stack: "Rust".to_owned(),
+                    rank: 2,
+                    impact_note: "Real-time traffic inspection".to_owned(),
                     replaces: None,
                     winget: None,
                     github_release: Some(GitHubReleaseSource {
@@ -119,9 +139,15 @@ impl TestFixture {
                     name: "Argus".to_owned(),
                     description: "Rust Task Manager".to_owned(),
                     tier: Tier::Experimental,
-                    category: AppCategory::System,
+                    category: AppCategory::TaskManager,
                     homepage: "https://github.com/Ray-lea/Argus".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "Ray-lea".to_owned(),
+                    github_repo: Some("Ray-lea/Argus".to_owned()),
+                    github_stars: Some(1_000),
+                    stack: "Rust · GPUI".to_owned(),
+                    rank: 2,
+                    impact_note: "Fast Rust Task Manager".to_owned(),
                     replaces: Some("Task Manager".to_owned()),
                     winget: None,
                     github_release: Some(GitHubReleaseSource {
@@ -145,9 +171,15 @@ impl TestFixture {
                     name: "Hybrid Tool".to_owned(),
                     description: "Supports WinGet and GitHub Release fallback".to_owned(),
                     tier: Tier::Stable,
-                    category: AppCategory::Utility,
+                    category: AppCategory::HardwareUtility,
                     homepage: "https://github.com/example/hybrid".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "Example".to_owned(),
+                    github_repo: Some("example/hybrid".to_owned()),
+                    github_stars: None,
+                    stack: "Rust".to_owned(),
+                    rank: 1,
+                    impact_note: "Hybrid test tool".to_owned(),
                     replaces: None,
                     winget: Some(WinGetSource {
                         id: "Example.HybridTool".to_owned(),
@@ -170,9 +202,15 @@ impl TestFixture {
                     name: "Bad IFEO".to_owned(),
                     description: "Missing argv1 passthrough".to_owned(),
                     tier: Tier::Experimental,
-                    category: AppCategory::System,
+                    category: AppCategory::TaskManager,
                     homepage: "https://github.com/example/bad".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "Example".to_owned(),
+                    github_repo: None,
+                    github_stars: None,
+                    stack: "Rust".to_owned(),
+                    rank: 3,
+                    impact_note: String::new(),
                     replaces: None,
                     winget: Some(WinGetSource {
                         id: "Example.BadIfeo".to_owned(),
@@ -192,9 +230,15 @@ impl TestFixture {
                     name: "Evil Explorer IFEO".to_owned(),
                     description: "Attempts to redirect explorer.exe".to_owned(),
                     tier: Tier::Experimental,
-                    category: AppCategory::Shell,
+                    category: AppCategory::ContextMenu,
                     homepage: "https://github.com/example/evil".to_owned(),
                     license: "MIT".to_owned(),
+                    author: "Example".to_owned(),
+                    github_repo: None,
+                    github_stars: None,
+                    stack: "Rust".to_owned(),
+                    rank: 3,
+                    impact_note: String::new(),
                     replaces: None,
                     winget: Some(WinGetSource {
                         id: "Example.EvilIfeo".to_owned(),
@@ -223,6 +267,7 @@ impl TestFixture {
                         TweakId::JustTheBrowserEdge,
                         TweakId::JustTheBrowserBrave,
                     ],
+                    optimizations: vec![],
                     ifeo_taskmgr_app: None,
                 },
                 ProfileDef {
@@ -241,6 +286,7 @@ impl TestFixture {
                         TweakId::JustTheBrowserEdge,
                         TweakId::WSearchDisable,
                     ],
+                    optimizations: vec![],
                     ifeo_taskmgr_app: None,
                 },
                 ProfileDef {
@@ -261,6 +307,7 @@ impl TestFixture {
                         TweakId::WSearchDisable,
                         TweakId::IfeoTaskmgr,
                     ],
+                    optimizations: vec![],
                     ifeo_taskmgr_app: Some("argus".to_owned()),
                 },
             ],
@@ -411,12 +458,17 @@ fn full_apply_and_rollback_last_restores_exact_initial_state() {
     let wsearch_pos = plan
         .steps
         .iter()
-        .position(|s| matches!(s, PlanStep::ConfigureServiceWSearch { .. }))
+        .position(|s| {
+            matches!(
+                s,
+                PlanStep::ConfigureService { service_name, .. } if service_name == "WSearch"
+            )
+        })
         .unwrap();
     let policy_pos = plan
         .steps
         .iter()
-        .position(|s| matches!(s, PlanStep::ApplyPolicies { .. }))
+        .position(|s| matches!(s, PlanStep::ApplyOptimization { .. }))
         .unwrap();
     let autostart_pos = plan
         .steps
@@ -700,6 +752,7 @@ fn granular_preflight_and_planner_guards() {
                 name: "no-everything".to_owned(),
                 apps: vec!["sniffnet".to_owned()],
                 tweaks: vec![TweakId::WSearchDisable],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions::default(),
@@ -715,6 +768,7 @@ fn granular_preflight_and_planner_guards() {
                 name: "preexisting-everything".to_owned(),
                 apps: vec![],
                 tweaks: vec![TweakId::WSearchDisable],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions {
@@ -726,7 +780,7 @@ fn granular_preflight_and_planner_guards() {
         plan_with_preexisting
             .steps
             .iter()
-            .any(|s| matches!(s, PlanStep::ConfigureServiceWSearch { .. }))
+            .any(|s| matches!(s, PlanStep::ConfigureService { service_name, .. } if service_name == "WSearch"))
     );
 
     // 3. IFEO rejected when supports_argv1_passthrough == false or target == explorer.exe.
@@ -737,6 +791,7 @@ fn granular_preflight_and_planner_guards() {
                     name: "bad-ifeo-1".to_owned(),
                     apps: vec!["bad-ifeo-nopassthrough".to_owned()],
                     tweaks: vec![TweakId::IfeoTaskmgr],
+                    optimizations: vec![],
                     ifeo_taskmgr_app: Some("bad-ifeo-nopassthrough".to_owned()),
                 },
                 &PlanOptions::default(),
@@ -750,6 +805,7 @@ fn granular_preflight_and_planner_guards() {
                     name: "bad-ifeo-2".to_owned(),
                     apps: vec!["bad-ifeo-explorer".to_owned()],
                     tweaks: vec![TweakId::IfeoTaskmgr],
+                    optimizations: vec![],
                     ifeo_taskmgr_app: Some("bad-ifeo-explorer".to_owned()),
                 },
                 &PlanOptions::default(),
@@ -765,6 +821,7 @@ fn granular_preflight_and_planner_guards() {
                 name: "portable-only".to_owned(),
                 apps: vec!["sniffnet".to_owned()],
                 tweaks: vec![],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions {
@@ -839,6 +896,7 @@ fn granular_preflight_and_planner_guards() {
                 name: "hybrid-fallback".to_owned(),
                 apps: vec!["hybrid-tool".to_owned()],
                 tweaks: vec![],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions {
@@ -870,6 +928,7 @@ fn granular_preflight_and_planner_guards() {
                 name: "winget-only".to_owned(),
                 apps: vec!["sumatrapdf".to_owned()],
                 tweaks: vec![],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions {
@@ -921,6 +980,7 @@ fn doctor_detects_drift_repairs_as_repair_session_and_rollback_last_reverts_both
             TweakId::WSearchDisable,
             TweakId::IfeoTaskmgr,
         ],
+        optimizations: vec![],
         ifeo_taskmgr_app: Some("argus".to_owned()),
     };
 
@@ -1070,6 +1130,7 @@ fn rollback_session_by_id_reverts_dependent_repairs_without_touching_earlier_app
                 name: "apply-1".to_owned(),
                 apps: vec!["sniffnet".to_owned()],
                 tweaks: vec![],
+                optimizations: vec![],
                 ifeo_taskmgr_app: None,
             },
             &PlanOptions {
@@ -1130,7 +1191,7 @@ fn embedded_catalog_plans_all_builtin_profiles_and_dry_run_without_admin() {
     let catalog = Catalog::load_embedded().expect("embedded catalog must load and validate");
     let engine = Engine::new(&backend, &catalog, paths);
 
-    for profile_id in ["safe-debloat", "stable", "rust-edge"] {
+    for profile_id in ["safe-debloat", "stable", "performance", "rust-edge"] {
         let plan = engine
             .plan(
                 &PlanSource::BuiltinProfile(profile_id.to_owned()),
@@ -1138,6 +1199,7 @@ fn embedded_catalog_plans_all_builtin_profiles_and_dry_run_without_admin() {
             )
             .unwrap_or_else(|e| panic!("failed to plan embedded profile '{profile_id}': {e}"));
         assert!(plan.requires_admin);
+        assert!(!plan.optimizations.is_empty());
         assert!(!plan.steps.is_empty());
 
         let dry = engine
@@ -1152,4 +1214,577 @@ fn embedded_catalog_plans_all_builtin_profiles_and_dry_run_without_admin() {
         assert!(dry.dry_run);
         assert!(dry.session_id.is_none());
     }
+}
+
+#[test]
+fn pending_file_rename_operations_warns_without_blocking_while_cbs_wu_blocks() {
+    let fx = TestFixture::new();
+    let engine = fx.engine();
+
+    let plan = engine
+        .plan(
+            &PlanSource::BuiltinProfile("safe-debloat".to_owned()),
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+
+    // 1. PendingFileRenameOperations alone -> CheckSeverity::Warn, NOT blocking!
+    fx.backend.set_pending_file_rename_operations(vec![
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations"
+            .to_owned(),
+    ]);
+    let pf_warn = engine.preflight(Some(&plan), PreflightOptions::default());
+    assert!(pf_warn.is_ok());
+    assert!(
+        pf_warn
+            .checks
+            .iter()
+            .any(|c| c.id == "pending_reboot" && c.severity == CheckSeverity::Warn)
+    );
+
+    // Apply succeeds WITHOUT --force-pending-reboot!
+    let applied = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    assert_eq!(applied.status, SessionStatus::Applied);
+    engine.rollback(RollbackTarget::Last, false).unwrap();
+
+    // 2. CBS/WU blocking reasons combined with PendingFileRenameOperations -> CheckSeverity::Blocking!
+    fx.backend.set_pending_reboot_split(
+        vec![r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending".to_owned()],
+        vec![r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\PendingFileRenameOperations".to_owned()],
+    );
+    let pf_block = engine.preflight(Some(&plan), PreflightOptions::default());
+    assert!(pf_block.has_blocking());
+    assert!(
+        pf_block
+            .checks
+            .iter()
+            .any(|c| c.id == "pending_reboot" && c.severity == CheckSeverity::Blocking)
+    );
+    assert!(matches!(
+        engine.apply(&plan, &ApplyOptions::default()),
+        Err(CoreError::PreflightBlocked(_))
+    ));
+
+    // Overridable via --force-pending-reboot.
+    let forced = engine
+        .apply(
+            &plan,
+            &ApplyOptions {
+                force_pending_reboot: true,
+                ..ApplyOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(forced.status, SessionStatus::Applied);
+    engine.rollback(RollbackTarget::Last, false).unwrap();
+}
+
+#[test]
+fn two_apply_sessions_with_repair_and_rollback_last_preserves_earlier_apply_state() {
+    let fx = TestFixture::new();
+    let engine = fx.engine();
+
+    let chrome_shopping = RegistryKeySpec {
+        hive: RegHive::Hklm,
+        path: CHROME_POLICY_PATH.to_owned(),
+        name: "ShoppingListEnabled".to_owned(),
+    };
+    let edge_sidebar = RegistryKeySpec {
+        hive: RegHive::Hklm,
+        path: EDGE_POLICY_PATH.to_owned(),
+        name: "HubsSidebarEnabled".to_owned(),
+    };
+
+    // Session A (Apply #1): Chrome policies + everything + sniffnet.
+    let plan_a = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "session-a".to_owned(),
+                apps: vec!["everything".to_owned(), "sniffnet".to_owned()],
+                tweaks: vec![TweakId::JustTheBrowserChrome],
+                optimizations: vec![],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+    let apply_a = engine.apply(&plan_a, &ApplyOptions::default()).unwrap();
+    let session_a_id = apply_a.session_id.unwrap();
+    let snapshot_after_a = fx.backend.snapshot();
+    assert_eq!(
+        fx.backend.registry().read_value(&chrome_shopping).unwrap(),
+        Some(RegValue::Dword(0))
+    );
+
+    // Session B (Apply #2): Edge policies + WSearchDisable (everything already present from A).
+    let plan_b = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "session-b".to_owned(),
+                apps: vec![],
+                tweaks: vec![TweakId::JustTheBrowserEdge, TweakId::WSearchDisable],
+                optimizations: vec![],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+    let apply_b = engine.apply(&plan_b, &ApplyOptions::default()).unwrap();
+    let session_b_id = apply_b.session_id.unwrap();
+
+    // Simulate Windows Update drift across BOTH Session A's key AND Session B's items!
+    // - Session A's Chrome key is corrupted to Dword(99)
+    // - Session B's Edge key is deleted
+    // - Session B's WSearch is flipped to Manual + running
+    fx.backend
+        .seed_registry(&chrome_shopping, RegValue::Dword(99));
+    fx.backend.remove_registry_directly(&edge_sidebar);
+    fx.backend.set_service_state(
+        "WSearch",
+        ServiceState {
+            start_type: ServiceStartType::Manual,
+            running: true,
+        },
+    );
+
+    // doctor --fix creates a Repair session linked via parent_apply_session_id = Some(session_b_id)
+    // whose entries record prior=Dword(99) for Chrome, prior=None for Edge, prior=Manual for WSearch.
+    let repair = engine.doctor_fix(false).unwrap();
+    let repair_id = repair.session_id.unwrap();
+    assert_eq!(repair.repaired_count, 3);
+    assert_eq!(
+        repair.parent_apply_session_id.as_deref(),
+        Some(session_b_id.as_str())
+    );
+    assert!(engine.doctor().unwrap().is_clean());
+
+    // CRITICAL INVARIANT (Finding #2):
+    // rollback --last marks Repair + Session B RolledBack WITHOUT re-writing Repair's degraded
+    // post-drift `prior` (Chrome=99) onto the system, so Session A's active state is preserved 100%!
+    let rb = engine.rollback(RollbackTarget::Last, false).unwrap();
+    assert_eq!(
+        rb.reverted_sessions,
+        vec![repair_id.clone(), session_b_id.clone()]
+    );
+    assert_eq!(fx.backend.snapshot(), snapshot_after_a);
+    assert_eq!(
+        fx.backend.registry().read_value(&chrome_shopping).unwrap(),
+        Some(RegValue::Dword(0))
+    );
+    assert_eq!(
+        fx.backend.registry().read_value(&edge_sidebar).unwrap(),
+        None
+    );
+    assert_eq!(
+        fx.backend.services().query_service("WSearch").unwrap(),
+        ServiceState {
+            start_type: ServiceStartType::Automatic,
+            running: true,
+        }
+    );
+    assert_eq!(
+        engine.journal().load_session(&repair_id).unwrap().status,
+        SessionStatus::RolledBack
+    );
+    assert_eq!(
+        engine.journal().load_session(&session_b_id).unwrap().status,
+        SessionStatus::RolledBack
+    );
+    assert_eq!(
+        engine.journal().load_session(&session_a_id).unwrap().status,
+        SessionStatus::Applied
+    );
+    assert!(engine.doctor().unwrap().is_clean());
+}
+
+#[test]
+fn standalone_repair_session_rollback_by_id_reverts_repair_entries_normally() {
+    let fx = TestFixture::new();
+    let engine = fx.engine();
+
+    let chrome_shopping = RegistryKeySpec {
+        hive: RegHive::Hklm,
+        path: CHROME_POLICY_PATH.to_owned(),
+        name: "ShoppingListEnabled".to_owned(),
+    };
+
+    let plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "chrome-only".to_owned(),
+                apps: vec![],
+                tweaks: vec![TweakId::JustTheBrowserChrome],
+                optimizations: vec![],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+    let apply = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    let apply_id = apply.session_id.unwrap();
+
+    // Drift Chrome key to Dword(42) and repair it.
+    fx.backend
+        .seed_registry(&chrome_shopping, RegValue::Dword(42));
+    let repair = engine.doctor_fix(false).unwrap();
+    let repair_id = repair.session_id.unwrap();
+    assert_eq!(
+        fx.backend.registry().read_value(&chrome_shopping).unwrap(),
+        Some(RegValue::Dword(0))
+    );
+
+    // Explicitly targeting ONLY the standalone Repair session reverts its entries normally.
+    let rb = engine
+        .rollback(RollbackTarget::Session(repair_id.clone()), false)
+        .unwrap();
+    assert_eq!(rb.reverted_sessions, vec![repair_id.clone()]);
+    assert_eq!(
+        fx.backend.registry().read_value(&chrome_shopping).unwrap(),
+        Some(RegValue::Dword(42))
+    );
+    assert_eq!(
+        engine.journal().load_session(&apply_id).unwrap().status,
+        SessionStatus::Applied
+    );
+}
+
+#[test]
+fn autostart_rollback_restores_exact_unquoted_prior_entry_with_args() {
+    let fx = TestFixture::new();
+    let unquoted_prior = r"C:\Legacy Tool\custom-monitor.exe --background --profile default";
+    fx.backend.seed_autostart("WinDustSniffnet", unquoted_prior);
+
+    let initial = fx.backend.snapshot();
+    let engine = fx.engine();
+
+    let plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "autostart-test".to_owned(),
+                apps: vec!["sniffnet".to_owned()],
+                tweaks: vec![],
+                optimizations: vec![],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+
+    let applied = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    assert_eq!(applied.status, SessionStatus::Applied);
+
+    // New WinDust entry MUST be strictly quoted.
+    let current = fx
+        .backend
+        .autostart()
+        .read_run_entry("WinDustSniffnet")
+        .unwrap()
+        .unwrap();
+    assert!(current.starts_with('"'));
+    assert!(current.contains("sniffnet.exe\" --minimized"));
+
+    // Rollback MUST restore the exact unquoted prior entry byte-for-byte via write_raw_run_entry!
+    engine.rollback(RollbackTarget::Last, false).unwrap();
+    assert_eq!(
+        fx.backend
+            .autostart()
+            .read_run_entry("WinDustSniffnet")
+            .unwrap()
+            .as_deref(),
+        Some(unquoted_prior)
+    );
+    assert_eq!(fx.backend.snapshot(), initial);
+}
+
+#[test]
+fn apply_ifeo_validates_launcher_path_exists_before_writing() {
+    let fx = TestFixture::new();
+    let launcher_path = fx.paths.app_dir("argus").join("argus-taskmgr-launcher.exe");
+    // Explicitly remove the seeded launcher path to simulate a missing IFEO launcher binary.
+    fx.backend.remove_existing_path(&launcher_path);
+
+    let initial = fx.backend.snapshot();
+    let engine = fx.engine();
+
+    let plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "ifeo-check".to_owned(),
+                apps: vec!["argus".to_owned()],
+                tweaks: vec![TweakId::IfeoTaskmgr],
+                optimizations: vec![],
+                ifeo_taskmgr_app: Some("argus".to_owned()),
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+
+    // Missing launcher fails cleanly, writes NOTHING to IFEO, and auto-rollbacks argus!
+    let err = engine
+        .apply(&plan, &ApplyOptions::default())
+        .expect_err("missing IFEO launcher must fail apply");
+    match err {
+        CoreError::ApplyFailed {
+            step,
+            error,
+            auto_rolled_back,
+            ..
+        } => {
+            assert!(step.starts_with("apply_ifeo:"));
+            assert!(error.contains("does not exist on disk"));
+            assert!(auto_rolled_back);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let ifeo_key = ifeo_debugger_key("taskmgr.exe").unwrap();
+    assert_eq!(fx.backend.registry().read_value(&ifeo_key).unwrap(), None);
+    assert_eq!(fx.backend.snapshot(), initial);
+
+    // Once the launcher binary exists on disk, apply succeeds and writes quoted IFEO Debugger.
+    fx.backend.seed_existing_path(&launcher_path);
+    let applied = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    assert_eq!(applied.status, SessionStatus::Applied);
+    match fx.backend.registry().read_value(&ifeo_key).unwrap() {
+        Some(RegValue::String(val)) => {
+            assert!(val.starts_with('"') && val.ends_with('"'));
+            assert!(val.contains("argus-taskmgr-launcher.exe"));
+        }
+        other => panic!("expected quoted IFEO debugger, got {other:?}"),
+    }
+}
+
+#[test]
+fn granular_privacy_selection_applies_only_selected_items_and_rolls_back_cleanly() {
+    let fx = TestFixture::new();
+    // Non-elevated user applying 2 HKCU-only Privacy & Telemetry items without restore point!
+    fx.backend.set_elevated(false);
+    let initial = fx.backend.snapshot();
+    let engine = fx.engine();
+
+    let plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "two-privacy-items".to_owned(),
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec![
+                    "privacy_advertising_id".to_owned(),
+                    "privacy_tailored_experiences".to_owned(),
+                ],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!plan.requires_admin);
+    assert_eq!(plan.optimizations.len(), 2);
+    assert_eq!(plan.steps.len(), 2);
+
+    let applied = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    assert_eq!(applied.status, SessionStatus::Applied);
+    assert_eq!(applied.entries_recorded, 2);
+
+    // Exactly those 2 registry keys exist in mock state — NO other Privacy & Telemetry keys!
+    let snap = fx.backend.snapshot();
+    assert_eq!(snap.registry.len(), 2);
+    assert_eq!(
+        fx.backend
+            .registry()
+            .read_value(&RegistryKeySpec {
+                hive: RegHive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo".to_owned(),
+                name: "Enabled".to_owned(),
+            })
+            .unwrap(),
+        Some(RegValue::Dword(0))
+    );
+    assert_eq!(
+        fx.backend
+            .registry()
+            .read_value(&RegistryKeySpec {
+                hive: RegHive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\Privacy".to_owned(),
+                name: "TailoredExperiencesWithDiagnosticDataEnabled".to_owned(),
+            })
+            .unwrap(),
+        Some(RegValue::Dword(0))
+    );
+    // Unselected privacy item (AllowTelemetry) was NOT touched.
+    assert_eq!(
+        fx.backend
+            .registry()
+            .read_value(&RegistryKeySpec {
+                hive: RegHive::Hklm,
+                path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection".to_owned(),
+                name: "AllowTelemetry".to_owned(),
+            })
+            .unwrap(),
+        None
+    );
+
+    // Rollback without Admin restores 100% initial state.
+    engine.rollback(RollbackTarget::Last, false).unwrap();
+    assert_eq!(fx.backend.snapshot(), initial);
+}
+
+#[test]
+fn safe_services_diagtrack_and_sysmain_apply_doctor_repair_and_rollback() {
+    let fx = TestFixture::new();
+    let initial = fx.backend.snapshot();
+    let engine = fx.engine();
+
+    let plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "safe-services".to_owned(),
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec![
+                    "svc_diagtrack_disable".to_owned(),
+                    "svc_sysmain_disable".to_owned(),
+                ],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+    assert!(plan.requires_admin);
+    assert_eq!(plan.steps.len(), 2);
+
+    let applied = engine.apply(&plan, &ApplyOptions::default()).unwrap();
+    assert_eq!(applied.status, SessionStatus::Applied);
+    assert_eq!(
+        fx.backend.services().query_service("DiagTrack").unwrap(),
+        ServiceState {
+            start_type: ServiceStartType::Disabled,
+            running: false,
+        }
+    );
+    assert_eq!(
+        fx.backend.services().query_service("SysMain").unwrap(),
+        ServiceState {
+            start_type: ServiceStartType::Disabled,
+            running: false,
+        }
+    );
+
+    // Simulate Windows Update drift re-enabling both services.
+    fx.backend.set_service_state(
+        "DiagTrack",
+        ServiceState {
+            start_type: ServiceStartType::Manual,
+            running: true,
+        },
+    );
+    fx.backend.set_service_state(
+        "SysMain",
+        ServiceState {
+            start_type: ServiceStartType::Automatic,
+            running: true,
+        },
+    );
+
+    let doc = engine.doctor().unwrap();
+    assert_eq!(doc.drift_count(), 2);
+    assert!(
+        doc.items
+            .iter()
+            .any(|d| matches!(d, DriftItem::Service { service, .. } if service == "DiagTrack"))
+    );
+    assert!(
+        doc.items
+            .iter()
+            .any(|d| matches!(d, DriftItem::Service { service, .. } if service == "SysMain"))
+    );
+
+    let fix = engine.doctor_fix(false).unwrap();
+    assert_eq!(fix.repaired_count, 2);
+    assert!(engine.doctor().unwrap().is_clean());
+
+    // rollback --last restores original Automatic + running state for BOTH services!
+    engine.rollback(RollbackTarget::Last, false).unwrap();
+    assert_eq!(fx.backend.snapshot(), initial);
+}
+
+#[test]
+fn wsearch_granular_optimization_id_blocks_without_everything() {
+    let fx = TestFixture::new();
+    let engine = fx.engine();
+
+    // Direct granular optimization ID `svc_wsearch_disable` MUST still block without `everything`.
+    let err = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "wsearch-opt-only".to_owned(),
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec!["svc_wsearch_disable".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .expect_err("svc_wsearch_disable without everything must be rejected");
+    assert!(matches!(err, CoreError::InvalidPlan(_)));
+
+    // Unknown optimization ID is also rejected cleanly.
+    let err_unknown = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "unknown-opt".to_owned(),
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec!["nonexistent_opt_xyz".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .expect_err("unknown optimization ID must be rejected");
+    assert!(matches!(err_unknown, CoreError::InvalidPlan(_)));
+
+    // Including `everything` in the plan permits `svc_wsearch_disable`.
+    let ok_plan = engine
+        .plan(
+            &PlanSource::Custom {
+                name: "wsearch-with-everything".to_owned(),
+                apps: vec!["everything".to_owned()],
+                tweaks: vec![],
+                optimizations: vec!["svc_wsearch_disable".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &PlanOptions {
+                skip_restore_point: true,
+            },
+        )
+        .unwrap();
+    assert!(ok_plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::ConfigureService {
+            service_name,
+            optimization_id,
+            requires_app: Some(req),
+            ..
+        } if service_name == "WSearch" && optimization_id == "svc_wsearch_disable" && req == "everything"
+    )));
 }

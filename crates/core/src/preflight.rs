@@ -279,7 +279,9 @@ pub fn run_preflight(
         },
     });
 
-    // 5. Pending Windows Update reboot (blocking unless --force-pending-reboot, dry-run, or read-only).
+    // 5. Pending Windows Update reboot:
+    //    - CBS (RebootPending) and Windows Update (RebootRequired) are blocking unless overridden.
+    //    - PendingFileRenameOperations alone is a non-blocking warning.
     checks.push(match inspector.has_pending_reboot() {
         Ok(status) if !status.pending => PreflightCheck {
             id: "pending_reboot".to_owned(),
@@ -287,18 +289,23 @@ pub fn run_preflight(
             severity: CheckSeverity::Ok,
             message: "no pending Windows Update reboot detected".to_owned(),
         },
-        Ok(status) => {
-            let reasons = if status.reasons.is_empty() {
-                "Windows Update / servicing flags present".to_owned()
-            } else {
+        Ok(status) if status.has_blocking_reboot() => {
+            let blocking = if status.blocking_reasons.is_empty() {
                 status.reasons.join(", ")
+            } else {
+                status.blocking_reasons.join(", ")
+            };
+            let suffix = if status.warning_reasons.is_empty() {
+                String::new()
+            } else {
+                format!("; warnings: {}", status.warning_reasons.join(", "))
             };
             if options.force_pending_reboot || options.dry_run || plan.is_none() {
                 PreflightCheck {
                     id: "pending_reboot".to_owned(),
                     title: "Pending Reboot".to_owned(),
                     severity: CheckSeverity::Warn,
-                    message: format!("pending reboot detected ({reasons}); continuing"),
+                    message: format!("pending reboot detected ({blocking}{suffix}); continuing"),
                 }
             } else {
                 PreflightCheck {
@@ -306,9 +313,24 @@ pub fn run_preflight(
                     title: "Pending Reboot".to_owned(),
                     severity: CheckSeverity::Blocking,
                     message: format!(
-                        "pending Windows Update reboot detected ({reasons}); reboot first or pass --force-pending-reboot"
+                        "pending Windows Update reboot detected ({blocking}{suffix}); reboot first or pass --force-pending-reboot"
                     ),
                 }
+            }
+        }
+        Ok(status) => {
+            let warnings = if status.warning_reasons.is_empty() {
+                status.reasons.join(", ")
+            } else {
+                status.warning_reasons.join(", ")
+            };
+            PreflightCheck {
+                id: "pending_reboot".to_owned(),
+                title: "Pending Reboot".to_owned(),
+                severity: CheckSeverity::Warn,
+                message: format!(
+                    "pending file rename operations detected ({warnings}); non-blocking warning"
+                ),
             }
         }
         Err(err) => PreflightCheck {

@@ -86,6 +86,8 @@ pub fn validate_user_profile(
         }
     }
 
+    validate_optimization_ids("user profile", &profile.optimizations, &mut errors);
+
     validate_ifeo_profile_link(
         "user profile",
         &profile.apps,
@@ -244,6 +246,18 @@ fn validate_app(
 
     if app.name.trim().is_empty() {
         errors.push(format!("{label}: name must not be empty"));
+    }
+
+    if app.rank == 0 {
+        errors.push(format!("{label}: rank must be >= 1"));
+    }
+
+    if let Some(repo) = &app.github_repo
+        && !is_valid_github_repo(repo)
+    {
+        errors.push(format!(
+            "{label}: invalid github_repo '{repo}' (expected 'owner/name')"
+        ));
     }
 
     if app.winget.is_none() && app.github_release.is_none() {
@@ -446,6 +460,8 @@ fn validate_profile(
         }
     }
 
+    validate_optimization_ids(&label, &profile.optimizations, errors);
+
     validate_ifeo_profile_link(
         &label,
         &profile.apps,
@@ -506,6 +522,19 @@ fn validate_ifeo_profile_link(
                     }
                 }
             },
+        }
+    }
+}
+
+fn validate_optimization_ids(label: &str, optimizations: &[String], errors: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    for opt_id in optimizations {
+        if !is_valid_id(opt_id) {
+            errors.push(format!(
+                "{label}: invalid optimization id '{opt_id}' (must match [a-z0-9_-]+)"
+            ));
+        } else if !seen.insert(opt_id.as_str()) {
+            errors.push(format!("{label}: lists duplicate optimization '{opt_id}'"));
         }
     }
 }

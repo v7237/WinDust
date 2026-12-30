@@ -1,6 +1,6 @@
-use windust_catalog::{AppEntry, Tier};
+use windust_catalog::{AppEntry, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftItem, PlanStep, ResolvedProvider, SessionKind, SessionStatus,
+    CheckSeverity, DriftItem, LiveItemState, PlanStep, ResolvedProvider, SessionKind, SessionStatus,
 };
 use windust_winops::{
     InstallProbe, OptimizationAction, OptimizationItem, OptimizationSafety, RegHive, RegValue,
@@ -14,6 +14,26 @@ pub const fn format_safety(safety: OptimizationSafety) -> (&'static str, Tone) {
     match safety {
         OptimizationSafety::Safe => ("SAFE", Tone::Ok),
         OptimizationSafety::OptIn => ("OPT-IN", Tone::Warn),
+    }
+}
+
+#[must_use]
+pub const fn format_live_state(state: LiveItemState) -> (&'static str, Tone) {
+    match state {
+        LiveItemState::WindowsDefault => ("DEFAULT", Tone::Neutral),
+        LiveItemState::WinDustApplied => ("WINDUST", Tone::Ok),
+        LiveItemState::UserCustom => ("CUSTOM", Tone::Warn),
+        LiveItemState::Drifted => ("DRIFTED", Tone::Error),
+    }
+}
+
+#[must_use]
+pub fn format_catalog_trust(trust: &CatalogTrustState) -> (String, Tone) {
+    match trust {
+        CatalogTrustState::Embedded => ("Catalog: Embedded".to_owned(), Tone::Neutral),
+        CatalogTrustState::SignedCache { key_id, .. } => {
+            (format!("Catalog: Signed ({key_id})"), Tone::Ok)
+        }
     }
 }
 

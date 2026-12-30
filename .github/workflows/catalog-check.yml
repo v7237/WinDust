@@ -1,0 +1,118 @@
+name: Catalog Integrity & Upstream Check
+
+on:
+  schedule:
+    # Weekly read-only audit every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch: {}
+
+# Strictly read-only: this audit workflow NEVER modifies or pushes to main.
+permissions:
+  contents: read
+
+jobs:
+  catalog-audit:
+    name: Verify Catalog Schema, SHA-256 & Upstream Releases
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run windust-catalog unit tests
+        id: cargo_test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p windust-catalog 2>&1 | Tee-Object -FilePath cargo-test-catalog.log
+          $code = $LASTEXITCODE
+          "exit_code=$code" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($code -ne 0) {
+            Write-Warning "cargo test -p windust-catalog exited with code $code"
+          }
+
+      - name: Verify GitHub Releases SHA-256 & check upstream tags
+        id: verify_catalog
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          .\scripts\verify-catalog.ps1 -PrintLatest 2>&1 | Tee-Object -FilePath verify-catalog.log
+          $code = $LASTEXITCODE
+          "exit_code=$code" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($code -ne 0) {
+            Write-Warning "verify-catalog.ps1 exited with code $code"
+          }
+
+      - name: Publish read-only audit summary
+        if: always()
+        shell: pwsh
+        run: |
+          $cargoExit = "${{ steps.cargo_test.outputs.exit_code }}"
+          $verifyExit = "${{ steps.verify_catalog.outputs.exit_code }}"
+
+          $cargoStatus = if ($cargoExit -eq '0') { 'PASS' } else { "FAIL (exit $cargoExit)" }
+          $verifyStatus = if ($verifyExit -eq '0') { 'PASS' } else { "FAIL (exit $verifyExit)" }
+
+          $updates = @()
+          if (Test-Path -LiteralPath 'verify-catalog.log') {
+            $updates = Get-Content -LiteralPath 'verify-catalog.log' | Where-Object { $_ -match 'newer release available' }
+          }
+
+          $summary = New-Object System.Collections.Generic.List[string]
+          $summary.Add("## WinDust Weekly Catalog Audit (Read-Only)")
+          $summary.Add("")
+          $summary.Add("| Check | Result |")
+          $summary.Add("| --- | --- |")
+          $summary.Add("| `cargo test -p windust-catalog` | $cargoStatus |")
+          $summary.Add("| `scripts/verify-catalog.ps1 -PrintLatest` | $verifyStatus |")
+          $summary.Add("")
+
+          if ($updates.Count -gt 0) {
+            $summary.Add("### Newer Upstream Releases Detected ($($updates.Count))")
+            $summary.Add("")
+            foreach ($line in $updates) {
+              $summary.Add("- $($line.Trim())")
+            }
+            $summary.Add("")
+          } else {
+            $summary.Add("All pinned GitHub Releases are up to date or no upstream updates were reported.")
+            $summary.Add("")
+          }
+
+          if (Test-Path -LiteralPath 'verify-catalog.log') {
+            $summary.Add("<details><summary>Full verify-catalog.ps1 output</summary>")
+            $summary.Add("")
+            $summary.Add('```text')
+            foreach ($line in (Get-Content -LiteralPath 'verify-catalog.log')) {
+              $summary.Add($line)
+            }
+            $summary.Add('```')
+            $summary.Add("</details>")
+            $summary.Add("")
+          }
+
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload audit logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-audit-logs
+          path: |
+            cargo-test-catalog.log
+            verify-catalog.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Report audit status
+        shell: pwsh
+        run: |
+          $cargoExit = "${{ steps.cargo_test.outputs.exit_code }}"
+          $verifyExit = "${{ steps.verify_catalog.outputs.exit_code }}"
+          if ($cargoExit -ne '0' -or $verifyExit -ne '0') {
+            Write-Host "Catalog audit detected issues (cargo_test=$cargoExit, verify_catalog=$verifyExit). Review the job summary and uploaded logs." -ForegroundColor Yellow
+            exit 1
+          }
+          Write-Host "Catalog audit passed cleanly." -ForegroundColor Green

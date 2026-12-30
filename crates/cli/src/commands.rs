@@ -1,21 +1,24 @@
+use std::fs;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use windust_catalog::{
-    Catalog, CatalogError, Tier, UserProfileFile, load_user_profile, save_user_profile,
-    user_profile_from_builtin,
+    Catalog, CatalogError, CatalogSyncConfig, CatalogTrustState, LoadedCatalog, Tier,
+    UserProfileFile, cached_catalog_path, cached_signature_path, load_user_profile,
+    save_user_profile, sync_catalog, user_profile_from_builtin, validate_user_profile,
 };
 use windust_core::{
     ApplyOptions, ApplyReport, CheckSeverity, CoreError, DoctorFixReport, DoctorReport, DriftItem,
-    Engine, ExecutionPlan, PlanOptions, PlanSource, PlanStep, PreflightOptions, PreflightReport,
-    RollbackReport, SessionKind, SessionStatus, StatusReport, WinDustPaths,
+    Engine, ExecutionPlan, ExportFormat, LiveItemState, LiveStateSnapshot, PlanOptions, PlanSource,
+    PlanStep, PreflightOptions, PreflightReport, RollbackReport, SessionKind, SessionStatus,
+    StatusReport, WinDustPaths, export_plan_to_powershell,
 };
 use windust_winops::{InstallProbe, RegValue, SystemBackend, WinOpsError};
 
 use crate::cli::{
-    ApplyArgs, Commands, DEFAULT_PROFILE, DoctorArgs, ExportArgs, PlanArgs, RollbackArgs,
-    StatusArgs,
+    ApplyArgs, CatalogArgs, CatalogCommands, CatalogStatusArgs, CatalogSyncArgs, Commands,
+    DEFAULT_PROFILE, DoctorArgs, ExportArgs, PlanArgs, RollbackArgs, StatusArgs,
 };
 
 /// Process exit codes for clear CLI automation and scripting.
@@ -72,9 +75,25 @@ impl CliError {
 
 impl From<CatalogError> for CliError {
     fn from(err: CatalogError) -> Self {
-        Self::new(ExitCode::ValidationOrPlanError, err.to_string()).with_hint(
-            "Verify your catalog.toml or profile.toml syntax, GitHub HTTPS URLs, and 64-hex SHA-256 digests.",
-        )
+        match &err {
+            CatalogError::SignatureVerification(_)
+            | CatalogError::SyncUrlRejected(_)
+            | CatalogError::PayloadTooLarge { .. } => Self::new(
+                ExitCode::PrefetchOrIntegrityError,
+                format!("Catalog trust/security verification failed: {err}"),
+            )
+            .with_hint(
+                "Cache was left untouched and WinDust continues using the verified embedded catalog offline.",
+            ),
+            CatalogError::SyncNetwork(_) => {
+                Self::new(ExitCode::GeneralError, format!("Catalog sync failed: {err}")).with_hint(
+                    "Check network access to github.com / raw.githubusercontent.com. WinDust continues working offline with its embedded catalog.",
+                )
+            }
+            _ => Self::new(ExitCode::ValidationOrPlanError, err.to_string()).with_hint(
+                "Verify your catalog.toml or profile.toml syntax, GitHub HTTPS URLs, and 64-hex SHA-256 digests.",
+            ),
+        }
     }
 }
 
@@ -210,11 +229,83 @@ pub struct PlanJsonOutput {
     pub preflight: PreflightReport,
 }
 
-/// Loads either an external validated `catalog.toml` or the embedded catalog.
-pub fn load_catalog(catalog_path: Option<&Path>) -> Result<Catalog, CliError> {
+/// Concise Live State optimization counts included in `windust status` (text and `--json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LiveStateSummary {
+    pub total: usize,
+    pub windows_default: usize,
+    pub windust_applied: usize,
+    pub user_custom: usize,
+    pub drifted: usize,
+}
+
+impl LiveStateSummary {
+    #[must_use]
+    pub fn from_snapshot(snapshot: &LiveStateSnapshot) -> Self {
+        Self {
+            total: snapshot.optimizations.len(),
+            windows_default: snapshot.count_by_state(LiveItemState::WindowsDefault),
+            windust_applied: snapshot.count_by_state(LiveItemState::WinDustApplied),
+            user_custom: snapshot.count_by_state(LiveItemState::UserCustom),
+            drifted: snapshot.count_by_state(LiveItemState::Drifted),
+        }
+    }
+}
+
+/// JSON envelope returned by `windust status --json`.
+///
+/// Flattens [`StatusReport`] to preserve all existing top-level JSON fields while adding
+/// `catalog_trust`, `catalog_fallback_reason`, and `live_state_summary`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusJsonOutput {
+    #[serde(flatten)]
+    pub report: StatusReport,
+    pub catalog_trust: CatalogTrustState,
+    pub catalog_fallback_reason: Option<String>,
+    pub live_state_summary: LiveStateSummary,
+}
+
+/// JSON envelope returned by `windust catalog status --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogStatusOutput {
+    pub trust: CatalogTrustState,
+    pub source_path: Option<PathBuf>,
+    pub cache_catalog_path: PathBuf,
+    pub cache_signature_path: PathBuf,
+    pub cache_catalog_exists: bool,
+    pub cache_signature_exists: bool,
+    pub app_count: usize,
+    pub profile_count: usize,
+    pub fallback_reason: Option<String>,
+}
+
+/// JSON envelope returned by `windust catalog sync --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogSyncOutput {
+    pub trust: CatalogTrustState,
+    pub cached_catalog_path: PathBuf,
+    pub cached_signature_path: PathBuf,
+    pub app_count: usize,
+    pub profile_count: usize,
+}
+
+/// Loads either an external validated `catalog.toml` or the best locally verified catalog
+/// (`SignedCache` when valid, otherwise automatic fallback to `Embedded` — ZERO network).
+pub fn load_catalog(
+    catalog_path: Option<&Path>,
+    paths: &WinDustPaths,
+) -> Result<LoadedCatalog, CliError> {
     match catalog_path {
-        Some(path) => Ok(Catalog::load_from_path(path)?),
-        None => Ok(Catalog::load_embedded()?),
+        Some(path) => Ok(LoadedCatalog {
+            catalog: Catalog::load_from_path(path)?,
+            trust: CatalogTrustState::Embedded,
+            source_path: Some(path.to_path_buf()),
+            fallback_reason: None,
+        }),
+        None => Ok(Catalog::load_best(
+            &paths.cache,
+            &CatalogSyncConfig::default(),
+        )),
     }
 }
 
@@ -232,7 +323,8 @@ pub fn execute_command(
         Commands::Rollback(args) => run_rollback(args, backend, paths, out, input),
         Commands::Status(args) => run_status(args, backend, paths, out),
         Commands::Doctor(args) => run_doctor(args, backend, paths, out),
-        Commands::Export(args) => run_export(args, out),
+        Commands::Export(args) => run_export(args, backend, paths, out),
+        Commands::Catalog(args) => run_catalog(args, paths, out),
     }
 }
 
@@ -256,12 +348,12 @@ pub fn run_plan(
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let catalog = load_catalog(args.catalog.as_deref())?;
-    let engine = Engine::new(backend, &catalog, paths);
+    let loaded = load_catalog(args.catalog.as_deref(), &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
     let source = resolve_plan_source(
         args.profile.as_deref(),
         args.profile_file.as_deref(),
-        &catalog,
+        &loaded.catalog,
     )?;
     let plan = engine.plan(&source, &PlanOptions::default())?;
     let preflight = engine.preflight(
@@ -288,12 +380,12 @@ pub fn run_apply(
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<(), CliError> {
-    let catalog = load_catalog(args.catalog.as_deref())?;
-    let engine = Engine::new(backend, &catalog, paths);
+    let loaded = load_catalog(args.catalog.as_deref(), &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
     let source = resolve_plan_source(
         args.profile.as_deref(),
         args.profile_file.as_deref(),
-        &catalog,
+        &loaded.catalog,
     )?;
     let plan = engine.plan(
         &source,
@@ -367,8 +459,8 @@ pub fn run_rollback(
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<(), CliError> {
-    let catalog = Catalog::load_embedded()?;
-    let engine = Engine::new(backend, &catalog, paths);
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
     let target = args.target();
 
     if !args.dry_run && !args.yes {
@@ -396,16 +488,32 @@ pub fn run_status(
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let catalog = Catalog::load_embedded()?;
-    let engine = Engine::new(backend, &catalog, paths);
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
     let report = engine.status()?;
+    let live_snapshot = engine.inspect_live_state_with_probes(loaded.trust.clone(), false)?;
+    let live_state_summary = LiveStateSummary::from_snapshot(&live_snapshot);
 
     if args.json {
-        write_json(out, &report)?;
+        write_json(
+            out,
+            &StatusJsonOutput {
+                report,
+                catalog_trust: loaded.trust,
+                catalog_fallback_reason: loaded.fallback_reason,
+                live_state_summary,
+            },
+        )?;
         return Ok(());
     }
 
-    render_status_report(&report, out)?;
+    render_status_report(
+        &report,
+        &loaded.trust,
+        loaded.fallback_reason.as_deref(),
+        &live_state_summary,
+        out,
+    )?;
     Ok(())
 }
 
@@ -415,8 +523,8 @@ pub fn run_doctor(
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let catalog = Catalog::load_embedded()?;
-    let engine = Engine::new(backend, &catalog, paths);
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
 
     if args.fix {
         let fix_report = engine.doctor_fix(args.dry_run)?;
@@ -437,20 +545,185 @@ pub fn run_doctor(
     Ok(())
 }
 
-pub fn run_export(args: &ExportArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let catalog = load_catalog(args.catalog.as_deref())?;
-    let profile_id = args.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-    let user_profile: UserProfileFile = user_profile_from_builtin(&catalog, profile_id)?;
-    save_user_profile(&args.output, &user_profile, &catalog)?;
+pub fn run_export(
+    args: &ExportArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let loaded = load_catalog(args.catalog.as_deref(), &paths)?;
+    let to_stdout = args.output == Path::new("-");
+
+    match args.format {
+        ExportFormat::Toml => {
+            let user_profile: UserProfileFile = if let Some(path) = args.profile_file.as_deref() {
+                load_user_profile(path, &loaded.catalog)?
+            } else {
+                let profile_id = args.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+                user_profile_from_builtin(&loaded.catalog, profile_id)?
+            };
+
+            if to_stdout {
+                validate_user_profile(&user_profile, &loaded.catalog)?;
+                let rendered = toml::to_string_pretty(&user_profile)
+                    .map_err(|err| CliError::new(ExitCode::GeneralError, err.to_string()))?;
+                write!(out, "{rendered}").map_err(io_err)?;
+            } else {
+                save_user_profile(&args.output, &user_profile, &loaded.catalog)?;
+                write_line(
+                    out,
+                    &format!(
+                        "Exported profile '{}' ({} apps, {} optimizations, {} tweaks) to {}",
+                        user_profile.name,
+                        user_profile.apps.len(),
+                        user_profile.optimizations.len(),
+                        user_profile.tweaks.len(),
+                        args.output.display()
+                    ),
+                )?;
+            }
+        }
+        ExportFormat::PowerShell => {
+            let engine = Engine::new(backend, &loaded.catalog, paths);
+            let source = resolve_plan_source(
+                args.profile.as_deref(),
+                args.profile_file.as_deref(),
+                &loaded.catalog,
+            )?;
+            let base_plan = engine.plan(
+                &source,
+                &PlanOptions {
+                    skip_restore_point: true,
+                },
+            )?;
+            let plan = if base_plan.requires_admin {
+                engine.plan(
+                    &source,
+                    &PlanOptions {
+                        skip_restore_point: false,
+                    },
+                )?
+            } else {
+                base_plan
+            };
+            let script = export_plan_to_powershell(&plan, &loaded.catalog);
+
+            if to_stdout {
+                write!(out, "{script}").map_err(io_err)?;
+            } else {
+                if let Some(parent) = args.output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(io_err)?;
+                }
+                fs::write(&args.output, script.as_bytes()).map_err(io_err)?;
+                write_line(
+                    out,
+                    &format!(
+                        "Exported plain auditable PowerShell script for profile '{}' ({} steps, requires_admin={}) to {}",
+                        plan.profile_name,
+                        plan.steps.len(),
+                        plan.requires_admin,
+                        args.output.display()
+                    ),
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn run_catalog(
+    args: &CatalogArgs,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    match &args.command {
+        CatalogCommands::Status(status_args) => run_catalog_status(status_args, &paths, out),
+        CatalogCommands::Sync(sync_args) => run_catalog_sync(sync_args, &paths, out),
+    }
+}
+
+pub fn run_catalog_status(
+    args: &CatalogStatusArgs,
+    paths: &WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    // Strictly read-only, ZERO network!
+    let loaded = Catalog::load_best(&paths.cache, &CatalogSyncConfig::default());
+    let cache_catalog = cached_catalog_path(&paths.cache);
+    let cache_sig = cached_signature_path(&paths.cache);
+    let output = CatalogStatusOutput {
+        trust: loaded.trust,
+        source_path: loaded.source_path,
+        cache_catalog_exists: cache_catalog.is_file(),
+        cache_signature_exists: cache_sig.is_file(),
+        cache_catalog_path: cache_catalog,
+        cache_signature_path: cache_sig,
+        app_count: loaded.catalog.apps.len(),
+        profile_count: loaded.catalog.profiles.len(),
+        fallback_reason: loaded.fallback_reason,
+    };
+
+    if args.json {
+        write_json(out, &output)?;
+        return Ok(());
+    }
+
+    render_catalog_status(&output, out)?;
+    Ok(())
+}
+
+pub fn run_catalog_sync(
+    args: &CatalogSyncArgs,
+    paths: &WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut config = CatalogSyncConfig::default();
+    if let Some(url) = &args.url {
+        config.catalog_url = url.clone();
+        if args.sig_url.is_none() {
+            config.signature_url = format!("{url}.sig");
+        }
+    }
+    if let Some(sig_url) = &args.sig_url {
+        config.signature_url = sig_url.clone();
+    }
+
+    let outcome = sync_catalog(&config, &paths.cache)?;
+    let output = CatalogSyncOutput {
+        trust: outcome.trust,
+        cached_catalog_path: outcome.cached_catalog_path,
+        cached_signature_path: outcome.cached_signature_path,
+        app_count: outcome.catalog.apps.len(),
+        profile_count: outcome.catalog.profiles.len(),
+    };
+
+    if args.json {
+        write_json(out, &output)?;
+        return Ok(());
+    }
+
+    write_line(out, "WinDust Catalog Sync Succeeded")?;
+    write_line(out, "==================================================")?;
+    write_line(
+        out,
+        &format!("Trust:     {}", format_trust_state(&output.trust)),
+    )?;
+    write_line(
+        out,
+        &format!("Catalog:   {}", output.cached_catalog_path.display()),
+    )?;
+    write_line(
+        out,
+        &format!("Signature: {}", output.cached_signature_path.display()),
+    )?;
     write_line(
         out,
         &format!(
-            "Exported profile '{}' ({} apps, {} optimizations, {} tweaks) to {}",
-            user_profile.name,
-            user_profile.apps.len(),
-            user_profile.optimizations.len(),
-            user_profile.tweaks.len(),
-            args.output.display()
+            "Loaded:    {} apps, {} built-in profiles",
+            output.app_count, output.profile_count
         ),
     )?;
     Ok(())
@@ -654,13 +927,38 @@ fn render_rollback_report(report: &RollbackReport, out: &mut dyn Write) -> Resul
     Ok(())
 }
 
-fn render_status_report(report: &StatusReport, out: &mut dyn Write) -> Result<(), CliError> {
+fn render_status_report(
+    report: &StatusReport,
+    catalog_trust: &CatalogTrustState,
+    catalog_fallback_reason: Option<&str>,
+    live_state: &LiveStateSummary,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     write_line(out, "WinDust Status")?;
     write_line(out, "==================================================")?;
     write_line(out, &format!("Home:    {}", report.paths.home.display()))?;
     write_line(out, &format!("Apps:    {}", report.paths.apps.display()))?;
     write_line(out, &format!("Cache:   {}", report.paths.cache.display()))?;
     write_line(out, &format!("Journal: {}", report.paths.journal.display()))?;
+    write_line(
+        out,
+        &format!("Catalog: {}", format_trust_state(catalog_trust)),
+    )?;
+    if let Some(reason) = catalog_fallback_reason {
+        write_line(out, &format!("  Note:  {reason}"))?;
+    }
+
+    write_line(
+        out,
+        &format!(
+            "\nLive State ({} optimizations): DEFAULT={} | WINDUST={} | CUSTOM={} | DRIFTED={}",
+            live_state.total,
+            live_state.windows_default,
+            live_state.windust_applied,
+            live_state.user_custom,
+            live_state.drifted
+        ),
+    )?;
 
     render_preflight_section(&report.preflight, out)?;
 
@@ -736,6 +1034,74 @@ fn render_status_report(report: &StatusReport, out: &mut dyn Write) -> Result<()
         )?;
     }
     Ok(())
+}
+
+fn render_catalog_status(
+    status: &CatalogStatusOutput,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    write_line(out, "WinDust Catalog Status (offline, zero network)")?;
+    write_line(out, "==================================================")?;
+    write_line(
+        out,
+        &format!("Trust:     {}", format_trust_state(&status.trust)),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "Source:    {}",
+            status
+                .source_path
+                .as_ref()
+                .map_or_else(|| "embedded".to_owned(), |p| p.display().to_string())
+        ),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "Cache:     {} ({})",
+            status.cache_catalog_path.display(),
+            if status.cache_catalog_exists {
+                "present"
+            } else {
+                "not cached"
+            }
+        ),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "Signature: {} ({})",
+            status.cache_signature_path.display(),
+            if status.cache_signature_exists {
+                "present"
+            } else {
+                "not cached"
+            }
+        ),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "Contents:  {} apps, {} built-in profiles",
+            status.app_count, status.profile_count
+        ),
+    )?;
+    if let Some(reason) = &status.fallback_reason {
+        write_line(out, &format!("Fallback:  {reason}"))?;
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn format_trust_state(trust: &CatalogTrustState) -> String {
+    match trust {
+        CatalogTrustState::Embedded => "Embedded (compiled-in)".to_owned(),
+        CatalogTrustState::SignedCache { synced_at, key_id } => format!(
+            "SignedCache (key_id: {key_id}, synced_at: {})",
+            synced_at.format("%Y-%m-%d %H:%M UTC")
+        ),
+    }
 }
 
 fn render_doctor_report(report: &DoctorReport, out: &mut dyn Write) -> Result<(), CliError> {
@@ -1018,6 +1384,12 @@ mod tests {
             serde_json::from_slice(&status_out).expect("valid status json");
         assert_eq!(status_json["active_sessions"].as_array().unwrap().len(), 0);
         assert!(status_json["paths"]["home"].is_string());
+        assert_eq!(status_json["catalog_trust"]["source"], "embedded");
+        assert_eq!(status_json["live_state_summary"]["total"], 49);
+        assert_eq!(status_json["live_state_summary"]["windows_default"], 49);
+        assert_eq!(status_json["live_state_summary"]["windust_applied"], 0);
+        assert_eq!(status_json["live_state_summary"]["user_custom"], 0);
+        assert_eq!(status_json["live_state_summary"]["drifted"], 0);
 
         let mut doctor_out = Vec::new();
         execute_command(
@@ -1173,6 +1545,8 @@ mod tests {
             &Commands::Export(ExportArgs {
                 output: exported.clone(),
                 profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                format: ExportFormat::Toml,
                 catalog: None,
             }),
             &backend,
@@ -1358,6 +1732,8 @@ mod tests {
             &Commands::Export(ExportArgs {
                 output: exported.clone(),
                 profile: Some("performance".to_owned()),
+                profile_file: None,
+                format: ExportFormat::Toml,
                 catalog: None,
             }),
             &backend,
@@ -1401,5 +1777,297 @@ mod tests {
         assert!(plan_text.contains("Optimizations:"));
         assert!(plan_text.contains("perf_enable_hags"));
         assert!(plan_text.contains("[Services]"));
+    }
+
+    #[test]
+    fn status_live_state_summary_reflects_all_four_states_in_text_and_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = MockSystemBackend::new();
+        let catalog = Catalog::load_embedded().unwrap();
+
+        // 1. Pre-configure one optimization outside WinDust -> UserCustom (`shell_show_file_extensions`)
+        let ext_opt = windust_winops::find_optimization("shell_show_file_extensions")
+            .expect("shell_show_file_extensions exists");
+        if let windust_winops::OptimizationAction::Registry(entries) = &ext_opt.action {
+            for entry in entries {
+                backend
+                    .registry()
+                    .write_value(&entry.key, &entry.desired)
+                    .expect("seed user custom registry value");
+            }
+        }
+
+        // 2. Apply a profile containing two optimizations (`privacy_telemetry_basic` and `ai_windows_copilot`)
+        let profile_path = tmp.path().join("two-opts.toml");
+        let user_profile = UserProfileFile {
+            schema_version: windust_catalog::SCHEMA_VERSION,
+            name: "two-opts".to_owned(),
+            base_profile: None,
+            apps: vec![],
+            tweaks: vec![],
+            optimizations: vec![
+                "privacy_telemetry_basic".to_owned(),
+                "ai_windows_copilot".to_owned(),
+            ],
+            ifeo_taskmgr_app: None,
+        };
+        save_user_profile(&profile_path, &user_profile, &catalog).unwrap();
+
+        let mut apply_out = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+        execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: None,
+                profile_file: Some(profile_path),
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            test_paths(&tmp),
+            &mut apply_out,
+            &mut input,
+        )
+        .expect("apply two-opts should succeed");
+
+        // 3. Simulate Windows Update drifting `ai_windows_copilot`
+        let copilot_opt = windust_winops::find_optimization("ai_windows_copilot")
+            .expect("ai_windows_copilot exists");
+        if let windust_winops::OptimizationAction::Registry(entries) = &copilot_opt.action {
+            backend.remove_registry_directly(&entries[0].key);
+        }
+
+        // 4. Verify `windust status --json` reports all 4 classifications accurately
+        backend.set_elevated(false); // status never requires Admin
+        let mut json_out = Vec::new();
+        execute_command(
+            &Commands::Status(StatusArgs { json: true }),
+            &backend,
+            test_paths(&tmp),
+            &mut json_out,
+            &mut input,
+        )
+        .expect("status --json should succeed");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("valid JSON");
+        assert_eq!(parsed["catalog_trust"]["source"], "embedded");
+        assert_eq!(parsed["live_state_summary"]["total"], 49);
+        assert_eq!(parsed["live_state_summary"]["windust_applied"], 1);
+        assert_eq!(parsed["live_state_summary"]["drifted"], 1);
+        assert_eq!(parsed["live_state_summary"]["user_custom"], 1);
+        assert_eq!(parsed["live_state_summary"]["windows_default"], 46);
+
+        // 5. Verify human-readable `windust status` includes Catalog trust and Live State summary
+        let mut text_out = Vec::new();
+        execute_command(
+            &Commands::Status(StatusArgs { json: false }),
+            &backend,
+            test_paths(&tmp),
+            &mut text_out,
+            &mut input,
+        )
+        .expect("status text should succeed");
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains("Catalog: Embedded"));
+        assert!(text.contains("DEFAULT=46 | WINDUST=1 | CUSTOM=1 | DRIFTED=1"));
+    }
+
+    #[test]
+    fn catalog_status_reports_embedded_and_fallback_reason_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Fresh cache directory -> Embedded (zero network)
+        let mut json_out = Vec::new();
+        execute_command(
+            &Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Status(CatalogStatusArgs { json: true }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut json_out,
+            &mut input,
+        )
+        .expect("catalog status --json should succeed");
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out).expect("valid catalog status json");
+        assert_eq!(parsed["trust"]["source"], "embedded");
+        assert_eq!(parsed["cache_catalog_exists"], false);
+        assert_eq!(parsed["cache_signature_exists"], false);
+        assert!(parsed["app_count"].as_u64().unwrap() >= 39);
+        assert!(parsed["profile_count"].as_u64().unwrap() >= 4);
+
+        // 2. Write tampered cached catalog without valid signature -> safe fallback to Embedded with reason
+        fs::create_dir_all(&paths.cache).unwrap();
+        fs::write(cached_catalog_path(&paths.cache), "tampered = true\n").unwrap();
+        fs::write(cached_signature_path(&paths.cache), "bad sig\n").unwrap();
+
+        let mut text_out = Vec::new();
+        execute_command(
+            &Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Status(CatalogStatusArgs { json: false }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut text_out,
+            &mut input,
+        )
+        .expect("catalog status text should succeed on tampered cache");
+
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains("Trust:     Embedded"));
+        assert!(text.contains("Fallback:"));
+
+        let mut tampered_json = Vec::new();
+        execute_command(
+            &Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Status(CatalogStatusArgs { json: true }),
+            }),
+            &backend,
+            paths,
+            &mut tampered_json,
+            &mut input,
+        )
+        .expect("catalog status --json should succeed on tampered cache");
+        let tampered_parsed: serde_json::Value = serde_json::from_slice(&tampered_json).unwrap();
+        assert_eq!(tampered_parsed["trust"]["source"], "embedded");
+        assert_eq!(tampered_parsed["cache_catalog_exists"], true);
+        assert!(
+            tampered_parsed["fallback_reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+        );
+    }
+
+    #[test]
+    fn catalog_sync_rejects_disallowed_url_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        let mut out = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+
+        let err = execute_command(
+            &Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Sync(CatalogSyncArgs {
+                    url: Some("http://evil.example/catalog.toml".to_owned()),
+                    sig_url: None,
+                    json: false,
+                }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect_err("disallowed sync URL must be rejected before network");
+
+        assert_eq!(err.code, ExitCode::PrefetchOrIntegrityError);
+        assert!(!cached_catalog_path(&paths.cache).exists());
+        assert!(!cached_signature_path(&paths.cache).exists());
+    }
+
+    #[test]
+    fn export_format_ps1_generates_plain_auditable_powershell_file_and_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false); // export never requires Admin
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Export `stable` profile to a `.ps1` file
+        let ps1_path = tmp.path().join("stable.ps1");
+        let mut file_cmd_out = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: ps1_path.clone(),
+                profile: Some("stable".to_owned()),
+                profile_file: None,
+                format: ExportFormat::PowerShell,
+                catalog: None,
+            }),
+            &backend,
+            paths.clone(),
+            &mut file_cmd_out,
+            &mut input,
+        )
+        .expect("export --format ps1 to file should succeed");
+
+        assert!(ps1_path.is_file());
+        let file_script = fs::read_to_string(&ps1_path).expect("read exported ps1");
+        assert!(file_script.contains("#Requires -Version 5.1"));
+        assert!(file_script.contains("#Requires -RunAsAdministrator"));
+        assert!(file_script.contains("winget install"));
+        assert!(file_script.contains("Get-FileHash"));
+        assert!(file_script.contains("SHA256"));
+        assert!(file_script.contains("Set-ItemProperty"));
+
+        // Strictly plain auditable PowerShell — zero obfuscation
+        let lower = file_script.to_ascii_lowercase();
+        assert!(!lower.contains("-encodedcommand"));
+        assert!(!lower.contains("-enc "));
+        assert!(!lower.contains("frombase64string"));
+        assert!(!lower.contains("invoke-expression"));
+
+        // 2. Export same profile to stdout (`--output -`) and confirm byte-for-byte determinism
+        let mut stdout_buf = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: PathBuf::from("-"),
+                profile: Some("stable".to_owned()),
+                profile_file: None,
+                format: ExportFormat::PowerShell,
+                catalog: None,
+            }),
+            &backend,
+            paths.clone(),
+            &mut stdout_buf,
+            &mut input,
+        )
+        .expect("export --format ps1 --output - should succeed");
+        let stdout_script = String::from_utf8(stdout_buf).expect("valid utf8");
+        assert_eq!(stdout_script, file_script);
+
+        // 3. Export custom HKCU-only profile.toml to `.ps1` -> must NOT emit `#Requires -RunAsAdministrator`
+        let catalog = Catalog::load_embedded().unwrap();
+        let hkcu_profile_path = tmp.path().join("hkcu-only.toml");
+        let hkcu_profile = UserProfileFile {
+            schema_version: windust_catalog::SCHEMA_VERSION,
+            name: "hkcu-only".to_owned(),
+            base_profile: None,
+            apps: vec![],
+            tweaks: vec![],
+            optimizations: vec!["shell_show_file_extensions".to_owned()],
+            ifeo_taskmgr_app: None,
+        };
+        save_user_profile(&hkcu_profile_path, &hkcu_profile, &catalog).unwrap();
+
+        let mut hkcu_stdout = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: PathBuf::from("-"),
+                profile: None,
+                profile_file: Some(hkcu_profile_path),
+                format: ExportFormat::PowerShell,
+                catalog: None,
+            }),
+            &backend,
+            paths,
+            &mut hkcu_stdout,
+            &mut input,
+        )
+        .expect("export --profile-file --format ps1 should succeed");
+        let hkcu_script = String::from_utf8(hkcu_stdout).unwrap();
+        assert!(hkcu_script.contains("#Requires -Version 5.1"));
+        assert!(!hkcu_script.contains("#Requires -RunAsAdministrator"));
+        assert!(hkcu_script.contains("HKCU:"));
     }
 }

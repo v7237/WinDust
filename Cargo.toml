@@ -15,9 +15,11 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 eframe = { version = "0.31", default-features = false }
 egui = { version = "0.31", default-features = false }
 hex = "0.4"

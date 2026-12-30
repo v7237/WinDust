@@ -16,6 +16,7 @@ crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 windust-catalog.workspace = true
 windust-core.workspace = true
 windust-winops.workspace = true

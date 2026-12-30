@@ -351,4 +351,16 @@ pub enum CatalogError {
 
     #[error("validation failed:\n{0}")]
     Validation(String),
+
+    #[error("catalog sync URL rejected: {0}")]
+    SyncUrlRejected(String),
+
+    #[error("catalog sync network error: {0}")]
+    SyncNetwork(String),
+
+    #[error("catalog sync payload from '{url}' exceeded maximum size of {max_bytes} bytes")]
+    PayloadTooLarge { url: String, max_bytes: u64 },
+
+    #[error("catalog signature verification failed: {0}")]
+    SignatureVerification(String),
 }

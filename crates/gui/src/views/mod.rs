@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod doctor;
 pub mod optimizations;
+pub mod palette;
 pub mod plan_apply;
 pub mod rollback;
 

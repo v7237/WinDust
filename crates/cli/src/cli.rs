@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use windust_core::RollbackTarget;
+use windust_core::{ExportFormat, RollbackTarget};
 
 /// Default built-in profile used when neither `--profile` nor `--profile-file` is provided.
 pub const DEFAULT_PROFILE: &str = "stable";
@@ -28,8 +28,10 @@ pub enum Commands {
     Status(StatusArgs),
     /// Detect and optionally repair configuration drift against active journal sessions.
     Doctor(DoctorArgs),
-    /// Export a built-in profile as a portable `profile.toml` file.
+    /// Export a profile as a portable `profile.toml` or plain auditable PowerShell (`.ps1`) script.
     Export(ExportArgs),
+    /// Inspect catalog trust status or explicitly sync a signed catalog over HTTPS.
+    Catalog(CatalogArgs),
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -151,17 +153,61 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
 pub struct ExportArgs {
-    /// Destination path for the exported `profile.toml`.
+    /// Destination path for the exported file (pass `-` to write to stdout).
     #[arg(short = 'o', long, value_name = "FILE")]
     pub output: PathBuf,
 
     /// Built-in profile ID to export (defaults to `stable`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "profile_file")]
     pub profile: Option<String>,
+
+    /// Path to a custom `profile.toml` exported by `windust export`.
+    #[arg(long, value_name = "PATH", conflicts_with = "profile")]
+    pub profile_file: Option<PathBuf>,
+
+    /// Output format: `toml` (default portable profile) or `ps1` (plain auditable PowerShell script).
+    #[arg(long, value_name = "FORMAT", default_value = "toml")]
+    pub format: ExportFormat,
 
     /// Optional external `catalog.toml` path.
     #[arg(long, value_name = "PATH")]
     pub catalog: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct CatalogArgs {
+    #[command(subcommand)]
+    pub command: CatalogCommands,
+}
+
+#[derive(Debug, Subcommand, Clone, PartialEq, Eq)]
+pub enum CatalogCommands {
+    /// Show active catalog trust state (`Embedded` vs `SignedCache`), cache paths, and counts (zero network).
+    Status(CatalogStatusArgs),
+    /// Explicitly download and Ed25519-verify a remote catalog into the local cache.
+    Sync(CatalogSyncArgs),
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct CatalogStatusArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct CatalogSyncArgs {
+    /// Optional HTTPS catalog URL (must be on `github.com` or `raw.githubusercontent.com`).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+
+    /// Optional HTTPS detached Ed25519 signature URL (defaults to `<url>.sig` when `--url` is set).
+    #[arg(long, value_name = "URL")]
+    pub sig_url: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[cfg(test)]
@@ -317,9 +363,117 @@ mod tests {
             Some(Commands::Export(args)) => {
                 assert_eq!(args.output, PathBuf::from("out.toml"));
                 assert_eq!(args.profile.as_deref(), Some("safe-debloat"));
+                assert!(args.profile_file.is_none());
+                assert_eq!(args.format, ExportFormat::Toml);
                 assert_eq!(args.catalog, Some(PathBuf::from("c.toml")));
             }
             other => panic!("expected Export, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_export_formats_and_profile_file() {
+        let ps1 = Cli::try_parse_from([
+            "windust",
+            "export",
+            "--output",
+            "apply.ps1",
+            "--profile",
+            "stable",
+            "--format",
+            "ps1",
+        ])
+        .expect("export --format ps1 should parse");
+        match ps1.command {
+            Some(Commands::Export(args)) => {
+                assert_eq!(args.output, PathBuf::from("apply.ps1"));
+                assert_eq!(args.profile.as_deref(), Some("stable"));
+                assert!(args.profile_file.is_none());
+                assert_eq!(args.format, ExportFormat::PowerShell);
+            }
+            other => panic!("expected Export, got {other:?}"),
+        }
+
+        let ps1_from_file = Cli::try_parse_from([
+            "windust",
+            "export",
+            "-o",
+            "-",
+            "--profile-file",
+            "custom.toml",
+            "--format",
+            "ps1",
+        ])
+        .expect("export --profile-file --format ps1 should parse");
+        match ps1_from_file.command {
+            Some(Commands::Export(args)) => {
+                assert_eq!(args.output, PathBuf::from("-"));
+                assert!(args.profile.is_none());
+                assert_eq!(args.profile_file, Some(PathBuf::from("custom.toml")));
+                assert_eq!(args.format, ExportFormat::PowerShell);
+            }
+            other => panic!("expected Export, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "windust",
+                "export",
+                "-o",
+                "out.ps1",
+                "--profile",
+                "stable",
+                "--profile-file",
+                "custom.toml",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["windust", "export", "-o", "out.bat", "--format", "bat"]).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_catalog_status_and_sync() {
+        let status = Cli::try_parse_from(["windust", "catalog", "status", "--json"])
+            .expect("catalog status should parse");
+        assert!(matches!(
+            status.command,
+            Some(Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Status(CatalogStatusArgs { json: true })
+            }))
+        ));
+
+        let sync = Cli::try_parse_from([
+            "windust",
+            "catalog",
+            "sync",
+            "--url",
+            "https://raw.githubusercontent.com/v7237/WinDust/main/crates/catalog/catalog.toml",
+            "--sig-url",
+            "https://raw.githubusercontent.com/v7237/WinDust/main/crates/catalog/catalog.toml.sig",
+            "--json",
+        ])
+        .expect("catalog sync should parse");
+        match sync.command {
+            Some(Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Sync(args),
+            })) => {
+                assert_eq!(
+                    args.url.as_deref(),
+                    Some(
+                        "https://raw.githubusercontent.com/v7237/WinDust/main/crates/catalog/catalog.toml"
+                    )
+                );
+                assert_eq!(
+                    args.sig_url.as_deref(),
+                    Some(
+                        "https://raw.githubusercontent.com/v7237/WinDust/main/crates/catalog/catalog.toml.sig"
+                    )
+                );
+                assert!(args.json);
+            }
+            other => panic!("expected Catalog Sync, got {other:?}"),
         }
     }
 }

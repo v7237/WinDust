@@ -2,13 +2,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{
-    Align, CentralPanel, Context, CornerRadius, Frame, Layout, Margin, RichText, Sense, SidePanel,
-    Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Window,
+    Align, CentralPanel, Context, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense,
+    SidePanel, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Window,
 };
-use windust_catalog::Catalog;
+use windust_catalog::{Catalog, CatalogTrustState};
 use windust_core::WinDustPaths;
 use windust_winops::SystemBackend;
 
+use crate::present::format_catalog_trust;
 use crate::state::{GuiState, NavTab, PendingConfirm, ProfileIoMode};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SURFACE,
@@ -34,14 +35,20 @@ impl WinDustGuiApp {
     pub fn new(
         backend: Arc<dyn SystemBackend>,
         catalog: Arc<Catalog>,
+        catalog_trust: CatalogTrustState,
         paths: WinDustPaths,
         renderer_label: &'static str,
         notifier: RepaintNotifier,
     ) -> Self {
-        let mut state = GuiState::new(Arc::clone(&catalog), paths.clone(), renderer_label);
-        let worker = WorkerHandle::spawn(backend, catalog, paths, notifier);
+        let mut state = GuiState::new(
+            Arc::clone(&catalog),
+            catalog_trust.clone(),
+            paths.clone(),
+            renderer_label,
+        );
+        let worker = WorkerHandle::spawn(backend, catalog, catalog_trust, paths, notifier);
 
-        // Kick off one initial background snapshot on startup.
+        // Kick off one initial offline background snapshot on startup (ZERO network traffic).
         state.set_busy("Loading system state...");
         let _ = worker.send(state.refresh_all_cmd());
 
@@ -70,7 +77,7 @@ impl WinDustGuiApp {
         }
     }
 
-    fn draw_left_rail(&mut self, ctx: &Context) {
+    fn draw_left_rail(&mut self, ctx: &Context, queue: &mut Vec<QueuedCmd>) {
         SidePanel::left("windust_nav_rail")
             .exact_width(RAIL_WIDTH)
             .resizable(false)
@@ -167,6 +174,23 @@ impl WinDustGuiApp {
                                     theme::pill_badge(ui, "WinGet OFF", Tone::Warn);
                                 }
                             });
+
+                            ui.add_space(7.0);
+                            theme::hairline_divider(ui);
+                            ui.add_space(7.0);
+
+                            let (trust_label, trust_tone) =
+                                format_catalog_trust(&self.state.catalog_trust);
+                            theme::pill_badge(ui, &trust_label, trust_tone);
+                            ui.add_space(5.0);
+                            if theme::micro_button(ui, "Sync Catalog", false, !self.state.is_busy())
+                                .clicked()
+                            {
+                                queue.push(QueuedCmd::new(
+                                    "Syncing signed catalog...",
+                                    WorkerCmd::SyncCatalog,
+                                ));
+                            }
                         });
                 });
             });
@@ -251,6 +275,11 @@ impl WinDustGuiApp {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::search_pill_button(ui).clicked() {
+                            self.state.open_palette();
+                        }
+                        ui.add_space(4.0);
+
                         match self.state.active_tab {
                             NavTab::Optimizations => {
                                 views::optimizations::draw_header_actions(
@@ -327,6 +356,7 @@ impl WinDustGuiApp {
                         profile_name,
                         step_count,
                         requires_admin,
+                        custom_overrides,
                     } => {
                         ui.label(
                             RichText::new(format!(
@@ -344,6 +374,52 @@ impl WinDustGuiApp {
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                         );
+                        if !custom_overrides.is_empty() {
+                            ui.add_space(8.0);
+                            theme::banner_frame(Tone::Warn).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    theme::pill_badge(ui, "CUSTOM OVERRIDE", Tone::Warn);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} user-customized setting(s)",
+                                            custom_overrides.len()
+                                        ))
+                                        .size(11.8)
+                                        .color(Tone::Warn.fg())
+                                        .strong(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "The following planned optimization(s) already have a custom value outside WinDust and will be overridden. Exact prior values are saved to the WAL journal so Rollback remains 100% reversible:",
+                                    )
+                                    .size(11.2)
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(3.0);
+                                for id in custom_overrides.iter().take(5) {
+                                    ui.label(
+                                        RichText::new(format!("  - {id}"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                }
+                                if custom_overrides.len() > 5 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "  + {} more",
+                                            custom_overrides.len() - 5
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        }
                         if *requires_admin {
                             ui.add_space(6.0);
                             theme::pill_badge(ui, "REQUIRES ADMINISTRATOR", Tone::Warn);
@@ -455,6 +531,7 @@ impl WinDustGuiApp {
         let title = match modal.mode {
             ProfileIoMode::Import => "Import profile.toml",
             ProfileIoMode::Export => "Export profile.toml",
+            ProfileIoMode::ExportPs1 => "Export Auditable PowerShell (.ps1)",
         };
         let mut close_modal = false;
 
@@ -472,6 +549,9 @@ impl WinDustGuiApp {
                     ProfileIoMode::Export => {
                         "Enter the destination path to export your current selection as profile.toml:"
                     }
+                    ProfileIoMode::ExportPs1 => {
+                        "Enter the destination path to write a plain, auditable PowerShell (.ps1) script for the current plan:"
+                    }
                 };
                 ui.label(RichText::new(prompt).size(12.0).color(TEXT_SECONDARY));
                 ui.add_space(6.0);
@@ -487,12 +567,16 @@ impl WinDustGuiApp {
                 ui.add_space(8.0);
 
                 let trimmed = modal.path_input.trim();
-                let valid_path = !trimmed.is_empty() && !self.state.is_busy();
+                let valid_path = !trimmed.is_empty()
+                    && !self.state.is_busy()
+                    && (modal.mode != ProfileIoMode::ExportPs1
+                        || self.state.current_plan.is_some());
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let action_label = match modal.mode {
                         ProfileIoMode::Import => "Import",
                         ProfileIoMode::Export => "Export",
+                        ProfileIoMode::ExportPs1 => "Export .ps1",
                     };
                     if theme::primary_button(ui, action_label, valid_path).clicked() {
                         let path = PathBuf::from(trimmed);
@@ -509,6 +593,14 @@ impl WinDustGuiApp {
                                     "Exporting profile...",
                                     WorkerCmd::ExportProfile { path, profile },
                                 ));
+                            }
+                            ProfileIoMode::ExportPs1 => {
+                                if let Some(plan) = self.state.current_plan.clone() {
+                                    queue.push(QueuedCmd::new(
+                                        "Exporting PowerShell script...",
+                                        WorkerCmd::ExportPlanPs1 { path, plan },
+                                    ));
+                                }
                             }
                         }
                     }
@@ -532,9 +624,14 @@ impl eframe::App for WinDustGuiApp {
         // Drain completed worker events. NEVER call request_repaint here.
         self.drain_worker_events();
 
+        // Global Ctrl+K shortcut toggles the Quick Search palette.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            self.state.toggle_palette();
+        }
+
         let mut queue = Vec::new();
 
-        self.draw_left_rail(ctx);
+        self.draw_left_rail(ctx, &mut queue);
         self.draw_status_strip(ctx);
         self.draw_top_header(ctx, &mut queue);
 
@@ -564,6 +661,7 @@ impl eframe::App for WinDustGuiApp {
 
         self.draw_confirm_modal(ctx, &mut queue);
         self.draw_profile_modal(ctx, &mut queue);
+        views::palette::draw(ctx, &mut self.state);
 
         self.dispatch_queued(queue);
     }

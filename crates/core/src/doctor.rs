@@ -113,29 +113,37 @@ pub struct DoctorFixReport {
 }
 
 #[derive(Debug)]
-struct DesiredPolicy {
-    key: RegistryKeySpec,
-    expected: Option<RegValue>,
-    description: String,
+pub(crate) struct DesiredPolicy {
+    pub(crate) key: RegistryKeySpec,
+    pub(crate) expected: Option<RegValue>,
+    pub(crate) description: String,
 }
 
 #[derive(Debug, Default)]
-struct DesiredState {
-    policies: BTreeMap<(u8, String, String), DesiredPolicy>,
-    services: BTreeMap<String, (String, ServiceStartType, bool)>,
-    ifeo: BTreeMap<String, (String, String)>,
-    autostart: BTreeMap<String, (String, String)>,
-    managed_apps: BTreeMap<String, String>,
+pub(crate) struct DesiredState {
+    pub(crate) policies: BTreeMap<(u8, String, String), DesiredPolicy>,
+    pub(crate) services: BTreeMap<String, (String, ServiceStartType, bool)>,
+    pub(crate) ifeo: BTreeMap<String, (String, String)>,
+    pub(crate) autostart: BTreeMap<String, (String, String)>,
+    pub(crate) managed_apps: BTreeMap<String, String>,
 }
 
-fn hive_rank(hive: RegHive) -> u8 {
+pub(crate) fn hive_rank(hive: RegHive) -> u8 {
     match hive {
         RegHive::Hklm => 0,
         RegHive::Hkcu => 1,
     }
 }
 
-fn reconstruct_desired_state(active_sessions: &[JournalSession]) -> DesiredState {
+pub(crate) fn policy_map_key(key: &RegistryKeySpec) -> (u8, String, String) {
+    (
+        hive_rank(key.hive),
+        key.path.to_ascii_lowercase(),
+        key.name.to_ascii_lowercase(),
+    )
+}
+
+pub(crate) fn reconstruct_desired_state(active_sessions: &[JournalSession]) -> DesiredState {
     let mut desired = DesiredState::default();
 
     // Replay chronologically so newer Applied/Repair sessions take precedence.
@@ -151,11 +159,7 @@ fn reconstruct_desired_state(active_sessions: &[JournalSession]) -> DesiredState
                     description,
                     ..
                 } => {
-                    let map_key = (
-                        hive_rank(key.hive),
-                        key.path.to_ascii_lowercase(),
-                        key.name.to_ascii_lowercase(),
-                    );
+                    let map_key = policy_map_key(key);
                     desired.policies.insert(
                         map_key,
                         DesiredPolicy {

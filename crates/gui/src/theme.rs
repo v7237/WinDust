@@ -236,34 +236,54 @@ pub fn card_frame() -> Frame {
         .inner_margin(Margin::symmetric(14, 11))
 }
 
-/// Selectable card frame with subtle accent highlight when active.
+/// Selectable card frame with subtle accent highlight when active or palette-targeted.
 pub fn selectable_card_frame(selected: bool) -> Frame {
+    highlighted_selectable_card_frame(selected, false)
+}
+
+/// Selectable card frame with a crisp accent border when targeted by `Ctrl+K` quick search.
+pub fn highlighted_selectable_card_frame(selected: bool, highlighted: bool) -> Frame {
+    let fill = if highlighted || selected {
+        BG_HOVER
+    } else {
+        BG_ELEVATED
+    };
+    let stroke = if highlighted {
+        Stroke::new(1.5_f32, ACCENT)
+    } else if selected {
+        Stroke::new(1.0_f32, ACCENT_BORDER)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
     Frame::new()
-        .fill(if selected { BG_HOVER } else { BG_ELEVATED })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if selected {
-                ACCENT_BORDER
-            } else {
-                BORDER_SUBTLE
-            },
-        ))
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(12, 10))
 }
 
 /// Compact row container inside cards and accordions.
 pub fn row_frame(selected: bool) -> Frame {
+    highlighted_row_frame(selected, false)
+}
+
+/// Compact row container with a crisp accent border when targeted by `Ctrl+K` quick search.
+pub fn highlighted_row_frame(selected: bool, highlighted: bool) -> Frame {
+    let fill = if highlighted || selected {
+        BG_HOVER
+    } else {
+        BG_SURFACE
+    };
+    let stroke = if highlighted {
+        Stroke::new(1.5_f32, ACCENT)
+    } else if selected {
+        Stroke::new(1.0_f32, ACCENT_BORDER)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
+    };
     Frame::new()
-        .fill(if selected { BG_HOVER } else { BG_SURFACE })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if selected {
-                ACCENT_BORDER
-            } else {
-                BORDER_SUBTLE
-            },
-        ))
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(11, 8))
 }
@@ -750,6 +770,62 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(6)),
     )
+}
+
+/// Subtle `Search (Ctrl+K)` pill trigger rendered in the top header.
+pub fn search_pill_button(ui: &mut Ui) -> Response {
+    let resp = Frame::new()
+        .fill(BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_search_icon(ui, TEXT_MUTED);
+                ui.label(RichText::new("Search").size(11.8).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(4, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Ctrl+K")
+                                .font(FontId::new(10.0, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+            });
+        })
+        .response
+        .interact(Sense::click());
+
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, BORDER_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    resp
+}
+
+/// Crisp 12px monochrome vector magnifying glass icon for search inputs.
+pub fn draw_search_icon(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let p = ui.painter();
+    let s = Stroke::new(1.3_f32, color);
+    let center = Pos2::new(rect.left() + 5.0, rect.top() + 5.0);
+    p.circle_stroke(center, 3.6, s);
+    p.line_segment(
+        [
+            Pos2::new(center.x + 2.6, center.y + 2.6),
+            Pos2::new(rect.right() - 1.2, rect.bottom() - 1.2),
+        ],
+        s,
+    );
 }
 
 /// Subtle `1px` horizontal hairline divider.

@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use windust_catalog::{AppCategory, Catalog, SCHEMA_VERSION, Tier, TweakId, UserProfileFile};
+use windust_catalog::{
+    AppCategory, Catalog, CatalogTrustState, SCHEMA_VERSION, Tier, TweakId, UserProfileFile,
+};
 use windust_core::{
-    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, ExecutionPlan, PlanOptions,
-    PlanSource, PreflightReport, RollbackReport, RollbackTarget, SessionSummary, StatusReport,
-    WinDustPaths,
+    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, ExecutionPlan, LiveItemState,
+    LiveOptimizationStatus, LiveStateSnapshot, PlanOptions, PlanSource, PreflightReport,
+    RollbackReport, RollbackTarget, SessionSummary, StatusReport, WinDustPaths,
 };
 use windust_winops::{
     InstallProbe, OptimizationCategory, OptimizationItem, OptimizationSafety, all_optimizations,
@@ -114,6 +116,7 @@ pub enum PendingConfirm {
         profile_name: String,
         step_count: usize,
         requires_admin: bool,
+        custom_overrides: Vec<String>,
     },
     RepairDrift {
         drift_count: usize,
@@ -125,17 +128,50 @@ pub enum PendingConfirm {
     },
 }
 
-/// Inline modal for importing or exporting a `profile.toml` file.
+/// Inline modal for importing/exporting `profile.toml` or exporting an auditable `.ps1` plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileIoMode {
     Import,
     Export,
+    ExportPs1,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileIoModal {
     pub mode: ProfileIoMode,
     pub path_input: String,
+}
+
+/// Target item selected from the `Ctrl+K` quick-search palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Optimization {
+        id: String,
+        category: OptimizationCategory,
+    },
+    App {
+        id: String,
+        category: AppCategory,
+    },
+}
+
+/// Single ranked search hit rendered inside the `Ctrl+K` quick-search palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteResult {
+    pub target: PaletteTarget,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub id: String,
+}
+
+/// Headless-testable state for the `Ctrl+K` quick-search palette overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickSearchState {
+    pub open: bool,
+    pub query: String,
+    pub selected_index: usize,
+    pub needs_focus: bool,
 }
 
 /// Status strip notification message with semantic tone.
@@ -148,6 +184,7 @@ pub struct StatusNotice {
 /// Pure, headless-testable state machine for the WinDust native GUI.
 pub struct GuiState {
     pub catalog: Arc<Catalog>,
+    pub catalog_trust: CatalogTrustState,
     pub paths: WinDustPaths,
     pub renderer_label: &'static str,
 
@@ -167,12 +204,21 @@ pub struct GuiState {
     pub opt_safety_filter: OptSafetyFilter,
     pub expanded_opt_categories: BTreeSet<String>,
     pub expanded_opt_details: BTreeSet<String>,
+    pub live_state: Option<LiveStateSnapshot>,
+    pub live_state_error: Option<String>,
 
     // App Replacements view UI state
     pub selected_app_category: Option<AppCategory>,
     pub app_tier_filter: AppTierFilter,
     pub app_search_query: String,
     pub app_probes: BTreeMap<String, InstallProbe>,
+
+    // Quick search palette (`Ctrl+K`) and jump-to-target navigation state
+    pub palette: QuickSearchState,
+    pub highlighted_opt_id: Option<String>,
+    pub scroll_to_opt_id: Option<String>,
+    pub highlighted_app_id: Option<String>,
+    pub scroll_to_app_id: Option<String>,
 
     // Plan & Apply options and results
     pub skip_restore_point: bool,
@@ -203,15 +249,21 @@ pub struct GuiState {
 }
 
 impl GuiState {
-    /// Initializes GUI state from the embedded catalog, defaulting to the `stable` (Balanced) preset.
+    /// Initializes GUI state from a validated catalog and trust provenance, defaulting to `stable`.
     #[must_use]
-    pub fn new(catalog: Arc<Catalog>, paths: WinDustPaths, renderer_label: &'static str) -> Self {
+    pub fn new(
+        catalog: Arc<Catalog>,
+        catalog_trust: CatalogTrustState,
+        paths: WinDustPaths,
+        renderer_label: &'static str,
+    ) -> Self {
         let mut expanded = BTreeSet::new();
         expanded.insert(OptimizationCategory::PrivacyTelemetry.as_str().to_owned());
         expanded.insert(OptimizationCategory::AiCopilot.as_str().to_owned());
 
         let mut state = Self {
             catalog,
+            catalog_trust,
             paths,
             renderer_label,
             active_tab: NavTab::Optimizations,
@@ -229,10 +281,17 @@ impl GuiState {
             opt_safety_filter: OptSafetyFilter::All,
             expanded_opt_categories: expanded,
             expanded_opt_details: BTreeSet::new(),
+            live_state: None,
+            live_state_error: None,
             selected_app_category: None,
             app_tier_filter: AppTierFilter::All,
             app_search_query: String::new(),
             app_probes: BTreeMap::new(),
+            palette: QuickSearchState::default(),
+            highlighted_opt_id: None,
+            scroll_to_opt_id: None,
+            highlighted_app_id: None,
+            scroll_to_app_id: None,
             skip_restore_point: false,
             keep_partial: false,
             force_pending_reboot: false,
@@ -531,12 +590,264 @@ impl GuiState {
         self.paths.home.join("profiles").join("profile.toml")
     }
 
+    /// Default path pre-filled in the inline `Export .ps1` modal.
+    #[must_use]
+    pub fn default_ps1_export_path(&self) -> PathBuf {
+        let raw_name = self
+            .current_plan
+            .as_ref()
+            .map_or(self.custom_profile_name.as_str(), |p| {
+                p.profile_name.as_str()
+            });
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let stem = if safe_name.trim_matches('-').is_empty() {
+            "windust-plan"
+        } else {
+            safe_name.as_str()
+        };
+        self.paths.home.join("profiles").join(format!("{stem}.ps1"))
+    }
+
     pub fn open_profile_modal(&mut self, mode: ProfileIoMode) {
-        let default_path = self.default_profile_path().to_string_lossy().into_owned();
+        let default_path = match mode {
+            ProfileIoMode::Import | ProfileIoMode::Export => self.default_profile_path(),
+            ProfileIoMode::ExportPs1 => self.default_ps1_export_path(),
+        };
         self.profile_modal = Some(ProfileIoModal {
             mode,
-            path_input: default_path,
+            path_input: default_path.to_string_lossy().into_owned(),
         });
+    }
+
+    /// Returns the latest live optimization status record if live inspection has completed.
+    #[must_use]
+    pub fn live_optimization_status(&self, opt_id: &str) -> Option<&LiveOptimizationStatus> {
+        self.live_state
+            .as_ref()
+            .and_then(|snap| snap.optimizations.get(opt_id))
+    }
+
+    /// Returns the latest live classification (`DEFAULT`/`WINDUST`/`CUSTOM`/`DRIFTED`) for an optimization.
+    #[must_use]
+    pub fn live_optimization_state(&self, opt_id: &str) -> Option<LiveItemState> {
+        self.live_state
+            .as_ref()
+            .and_then(|snap| snap.optimization_state(opt_id))
+    }
+
+    /// Returns `true` when `opt_id` is currently selected AND classified as `UserCustom` on this host.
+    #[must_use]
+    pub fn is_selected_custom_override(&self, opt_id: &str) -> bool {
+        self.is_optimization_selected(opt_id)
+            && self.live_optimization_state(opt_id) == Some(LiveItemState::UserCustom)
+    }
+
+    /// Returns currently selected optimization IDs (in canonical order) classified as `UserCustom`.
+    #[must_use]
+    pub fn selected_custom_override_ids(&self) -> Vec<String> {
+        all_optimizations()
+            .iter()
+            .filter(|item| self.is_selected_custom_override(item.id))
+            .map(|item| item.id.to_owned())
+            .collect()
+    }
+
+    /// Returns planned optimization IDs inside `plan` whose live OS state is `UserCustom`.
+    #[must_use]
+    pub fn custom_override_optimizations_for_plan(&self, plan: &ExecutionPlan) -> Vec<String> {
+        plan.optimizations
+            .iter()
+            .filter(|id| self.live_optimization_state(id) == Some(LiveItemState::UserCustom))
+            .cloned()
+            .collect()
+    }
+
+    /// Opens the `Ctrl+K` quick-search palette and focuses its text input.
+    pub fn open_palette(&mut self) {
+        self.palette.open = true;
+        self.palette.selected_index = 0;
+        self.palette.needs_focus = true;
+    }
+
+    /// Toggles the `Ctrl+K` quick-search palette.
+    pub fn toggle_palette(&mut self) {
+        if self.palette.open {
+            self.close_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    /// Closes the `Ctrl+K` quick-search palette and clears its ephemeral query.
+    pub fn close_palette(&mut self) {
+        self.palette.open = false;
+        self.palette.query.clear();
+        self.palette.selected_index = 0;
+        self.palette.needs_focus = false;
+    }
+
+    /// Moves the highlighted result row inside the `Ctrl+K` quick-search palette.
+    pub fn palette_move_selection(&mut self, delta: isize, total: usize) {
+        if total == 0 {
+            self.palette.selected_index = 0;
+            return;
+        }
+        let current = self.palette.selected_index.min(total - 1) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.palette.selected_index = next;
+    }
+
+    /// Filters and ranks all optimizations and catalog apps against `self.palette.query`.
+    #[must_use]
+    pub fn quick_search_results(&self) -> Vec<PaletteResult> {
+        let query = self.palette.query.trim().to_ascii_lowercase();
+        let mut ranked: Vec<(u8, u8, PaletteResult)> = Vec::new();
+
+        for item in all_optimizations() {
+            let id_lower = item.id.to_ascii_lowercase();
+            let title_lower = item.title.to_ascii_lowercase();
+            let cat_lower = item.category.title().to_ascii_lowercase();
+            let desc_lower = item.description.to_ascii_lowercase();
+            let impact_lower = item.impact.to_ascii_lowercase();
+
+            let score = if query.is_empty() {
+                Some(2)
+            } else if id_lower == query || title_lower == query {
+                Some(0)
+            } else if id_lower.starts_with(&query) || title_lower.starts_with(&query) {
+                Some(1)
+            } else if title_lower.contains(&query) || id_lower.contains(&query) {
+                Some(2)
+            } else if cat_lower.contains(&query) {
+                Some(3)
+            } else if desc_lower.contains(&query) || impact_lower.contains(&query) {
+                Some(4)
+            } else {
+                None
+            };
+
+            if let Some(rank_score) = score {
+                ranked.push((
+                    rank_score,
+                    0,
+                    PaletteResult {
+                        target: PaletteTarget::Optimization {
+                            id: item.id.to_owned(),
+                            category: item.category,
+                        },
+                        title: item.title.to_owned(),
+                        subtitle: format!("{}  |  {}", item.category.title(), item.id),
+                        badge: "OPT".to_owned(),
+                        id: item.id.to_owned(),
+                    },
+                ));
+            }
+        }
+
+        for app in &self.catalog.apps {
+            let id_lower = app.id.to_ascii_lowercase();
+            let name_lower = app.name.to_ascii_lowercase();
+            let cat_lower = app.category.title().to_ascii_lowercase();
+            let replaces_entry = app.replaces.as_deref().unwrap_or("");
+            let replaces_lower = replaces_entry.to_ascii_lowercase();
+            let replaces_cat_lower = app.category.replaces_label().to_ascii_lowercase();
+            let author_lower = app.author.to_ascii_lowercase();
+            let stack_lower = app.stack.to_ascii_lowercase();
+            let note_lower = app.impact_note.to_ascii_lowercase();
+            let desc_lower = app.description.to_ascii_lowercase();
+
+            let score = if query.is_empty() {
+                Some(2)
+            } else if id_lower == query || name_lower == query {
+                Some(0)
+            } else if id_lower.starts_with(&query) || name_lower.starts_with(&query) {
+                Some(1)
+            } else if name_lower.contains(&query) || id_lower.contains(&query) {
+                Some(2)
+            } else if cat_lower.contains(&query)
+                || replaces_lower.contains(&query)
+                || replaces_cat_lower.contains(&query)
+            {
+                Some(3)
+            } else if author_lower.contains(&query)
+                || stack_lower.contains(&query)
+                || note_lower.contains(&query)
+                || desc_lower.contains(&query)
+            {
+                Some(4)
+            } else {
+                None
+            };
+
+            if let Some(rank_score) = score {
+                let replaces_text = if replaces_entry.is_empty() {
+                    app.category.replaces_label().to_owned()
+                } else {
+                    format!("Replaces {replaces_entry}")
+                };
+                ranked.push((
+                    rank_score,
+                    1,
+                    PaletteResult {
+                        target: PaletteTarget::App {
+                            id: app.id.clone(),
+                            category: app.category,
+                        },
+                        title: app.name.clone(),
+                        subtitle: format!("{}  |  {replaces_text}", app.category.title()),
+                        badge: "APP".to_owned(),
+                        id: app.id.clone(),
+                    },
+                ));
+            }
+        }
+
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.title.cmp(&b.2.title))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+
+        ranked.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    /// Jumps directly to a `PaletteTarget`, clearing conflicting filters, expanding its
+    /// optimization accordion if needed, and setting highlight/scroll targets.
+    pub fn jump_to_palette_target(&mut self, target: &PaletteTarget) {
+        match target {
+            PaletteTarget::Optimization { id, category } => {
+                self.active_tab = NavTab::Optimizations;
+                self.opt_search_query.clear();
+                self.opt_safety_filter = OptSafetyFilter::All;
+                self.expanded_opt_categories
+                    .insert(category.as_str().to_owned());
+                self.highlighted_opt_id = Some(id.clone());
+                self.scroll_to_opt_id = Some(id.clone());
+                self.highlighted_app_id = None;
+                self.scroll_to_app_id = None;
+            }
+            PaletteTarget::App { id, .. } => {
+                self.active_tab = NavTab::AppReplacements;
+                self.app_search_query.clear();
+                self.app_tier_filter = AppTierFilter::All;
+                self.selected_app_category = None;
+                self.highlighted_app_id = Some(id.clone());
+                self.scroll_to_app_id = Some(id.clone());
+                self.highlighted_opt_id = None;
+                self.scroll_to_opt_id = None;
+            }
+        }
+        self.close_palette();
     }
 
     /// Number of drifted items detected by the latest `Doctor` run.
@@ -647,6 +958,7 @@ impl GuiState {
             WorkerEvent::AllRefreshed {
                 system,
                 probes,
+                live_state,
                 plan,
                 preflight,
                 doctor,
@@ -654,6 +966,7 @@ impl GuiState {
             } => {
                 self.system = system;
                 self.store_probes(probes);
+                self.store_live_state(live_state);
                 self.store_plan(plan, preflight);
                 self.store_doctor(doctor);
                 self.store_status(status);
@@ -661,6 +974,27 @@ impl GuiState {
                     tone: Tone::Ok,
                     message: "System state refreshed.".to_owned(),
                 };
+                None
+            }
+
+            WorkerEvent::LiveStateRefreshed { result } => {
+                self.store_live_state(result);
+                if let Some(err) = &self.live_state_error {
+                    self.notice = StatusNotice {
+                        tone: Tone::Error,
+                        message: format!("Live state inspection failed: {err}"),
+                    };
+                } else if let Some(snap) = &self.live_state {
+                    self.notice = StatusNotice {
+                        tone: Tone::Ok,
+                        message: format!(
+                            "Live state refreshed ({} WinDust, {} custom, {} drifted).",
+                            snap.count_by_state(LiveItemState::WinDustApplied),
+                            snap.count_by_state(LiveItemState::UserCustom),
+                            snap.count_by_state(LiveItemState::Drifted),
+                        ),
+                    };
+                }
                 None
             }
 
@@ -702,10 +1036,12 @@ impl GuiState {
             WorkerEvent::ApplyFinished {
                 result,
                 probes,
+                live_state,
                 doctor,
                 status,
             } => {
                 self.store_probes(probes);
+                self.store_live_state(live_state);
                 self.store_doctor(doctor);
                 self.store_status(status);
                 match result {
@@ -739,7 +1075,8 @@ impl GuiState {
                 None
             }
 
-            WorkerEvent::DoctorRefreshed { result } => {
+            WorkerEvent::DoctorRefreshed { result, live_state } => {
+                self.store_live_state(live_state);
                 self.store_doctor(result);
                 if let Some(err) = &self.doctor_error {
                     self.notice = StatusNotice {
@@ -770,9 +1107,11 @@ impl GuiState {
 
             WorkerEvent::DoctorFixFinished {
                 result,
+                live_state,
                 doctor,
                 status,
             } => {
+                self.store_live_state(live_state);
                 self.store_doctor(doctor);
                 self.store_status(status);
                 match result {
@@ -826,10 +1165,12 @@ impl GuiState {
             WorkerEvent::RollbackFinished {
                 result,
                 probes,
+                live_state,
                 doctor,
                 status,
             } => {
                 self.store_probes(probes);
+                self.store_live_state(live_state);
                 self.store_doctor(doctor);
                 self.store_status(status);
                 match result {
@@ -908,6 +1249,54 @@ impl GuiState {
                 }
             },
 
+            WorkerEvent::PlanPs1Exported { path, result } => {
+                match result {
+                    Ok(()) => {
+                        self.profile_modal = None;
+                        self.notice = StatusNotice {
+                            tone: Tone::Ok,
+                            message: format!("Exported PowerShell script to '{}'.", path.display()),
+                        };
+                    }
+                    Err(err) => {
+                        self.notice = StatusNotice {
+                            tone: Tone::Error,
+                            message: format!("PowerShell export failed: {err}"),
+                        };
+                    }
+                }
+                None
+            }
+
+            WorkerEvent::CatalogSynced { result } => match result {
+                Ok((new_catalog, new_trust)) => {
+                    self.catalog = new_catalog;
+                    self.catalog_trust = new_trust.clone();
+                    let label = match &new_trust {
+                        CatalogTrustState::Embedded => "Embedded".to_owned(),
+                        CatalogTrustState::SignedCache { key_id, .. } => {
+                            format!("Signed ({key_id})")
+                        }
+                    };
+                    self.notice = StatusNotice {
+                        tone: Tone::Ok,
+                        message: format!(
+                            "Catalog synced and verified ({label}, {} apps).",
+                            self.catalog.apps.len()
+                        ),
+                    };
+                    self.set_busy("Refreshing plan...");
+                    Some(self.refresh_all_cmd())
+                }
+                Err(err) => {
+                    self.notice = StatusNotice {
+                        tone: Tone::Error,
+                        message: format!("Catalog sync failed (keeping current catalog): {err}"),
+                    };
+                    None
+                }
+            },
+
             WorkerEvent::DefaultAppsOpened { result } => {
                 self.notice = match result {
                     Ok(()) => StatusNotice {
@@ -928,6 +1317,22 @@ impl GuiState {
         self.app_probes.clear();
         for (id, probe) in probes {
             self.app_probes.insert(id, probe);
+        }
+    }
+
+    fn store_live_state(&mut self, result: Result<LiveStateSnapshot, String>) {
+        match result {
+            Ok(snapshot) => {
+                if !snapshot.app_probes.is_empty() {
+                    self.app_probes = snapshot.app_probes.clone();
+                }
+                self.catalog_trust = snapshot.catalog_trust.clone();
+                self.live_state = Some(snapshot);
+                self.live_state_error = None;
+            }
+            Err(err) => {
+                self.live_state_error = Some(err);
+            }
         }
     }
 

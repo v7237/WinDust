@@ -8,10 +8,11 @@
 4. Motor transaccional con pre-flight check, fase previa de prefetch + SHA-256, Write-Ahead Journal atómico (`tmp` + `rename`), auto-rollback LIFO (`--keep-partial` opcional), protección absoluta de apps preexistentes y subcomando `doctor` con detección y reparación de drift.
 
 ## Arquitectura obligatoria (Cargo Workspace)
-- `crates/catalog`: Contratos (`schema.rs`), parser y validador estricto de `catalog.toml` (embebido con `include_str!` + `--catalog <ruta>`) y soporte de `profile.toml` (`export` / `apply --profile-file`).
+- `crates/catalog`: Contratos (`schema.rs`, `trust.rs`), parser y validador estricto de `catalog.toml` (embebido con `include_str!`, caché firmado Ed25519 o `--catalog <ruta>`) y soporte de `profile.toml` (`export` / `apply --profile-file`).
 - `crates/winops`: Contratos (`traits.rs`) e implementaciones Win32/Registro/SCM/IFEO/Políticas/Proveedores (`WinGetProvider`, `GitHubReleaseProvider` sobre trait extensible `PackageProvider`) + `MockSystemBackend` completo para tests.
-- `crates/core`: Planificador, Pre-flight check, Prefetch + SHA-256, Write-Ahead Journal atómico (`SessionKind::Apply | Repair`), motor transaccional `apply`/`rollback` y `doctor`.
-- `crates/cli`: CLI pura en `clap` (`plan`, `apply`, `rollback`, `status`, `doctor`, `export`) + TUI interactiva en `ratatui` al ejecutar `windust` sin subcomando.
+- `crates/core`: Planificador, Pre-flight check, Prefetch + SHA-256, Write-Ahead Journal atómico (`SessionKind::Apply | Repair`), `LiveStateSnapshot` de solo lectura, `ExportFormat` (`toml` / `ps1`), motor transaccional `apply`/`rollback` y `doctor`.
+- `crates/cli`: CLI pura en `clap` (`plan`, `apply`, `rollback`, `status`, `doctor`, `export`, `catalog sync`) + TUI interactiva en `ratatui` al ejecutar `windust` sin subcomando.
+- `crates/gui`: Interfaz gráfica nativa oscura en `eframe`/`egui` (`windust-gui.exe`, `glow` por defecto + feature opcional `wgpu`), 0% CPU en reposo y cero emojis.
 
 ## Invariantes de seguridad y contratos (NO NEGOCIABLES)
 1. **Protecciones del SO intactas:** NUNCA desactivar Windows Defender, SmartScreen, Firewall base ni Windows Update.
@@ -36,6 +37,13 @@
    - No exigir Administrador para `plan`, `status`, `doctor` (solo lectura), `export` ni `--dry-run`. Exigir Admin solo cuando el plan real contenga pasos HKLM/SCM/IFEO/RestorePoint.
    - Pre-flight antes de `apply`: Windows 11 build `>= 22000`, disponibilidad de WinGet según plan, espacio libre en disco, detección de pending reboot de Windows Update (`--force-pending-reboot` para omitir).
 7. **Aislamiento de tests:** `cargo test` JAMÁS debe mutar el registro, servicios, WinGet ni el filesystem del host fuera de directorios temporales; toda interacción con Windows va detrás de `SystemBackend` y se prueba contra `MockSystemBackend`.
+8. **Sincronización firmada del catálogo (`catalog sync`, v0.2):**
+   - `catalog sync` SIEMPRE es explícito bajo acción del usuario: JAMÁS realizar tráfico de red silencioso al abrir `windust` o `windust-gui`.
+   - Restringir las descargas estrictamente a HTTPS en `github.com` / `raw.githubusercontent.com` (y validar límites de tamaño).
+   - Verificar la firma criptográfica **Ed25519** (`verify_strict` contra clave pública embebida o clave de test) ANTES de aceptar o escribir el catálogo en caché.
+   - Ante cualquier error de red, validación o firma inválida, hacer SIEMPRE fallback seguro al catálogo embebido (`CatalogTrustState::Embedded`) sin degradar el funcionamiento offline.
+9. **Exportación PowerShell auditable (`export --format ps1`, v0.2):**
+   - `export --format ps1` DEBE generar PowerShell plano, legible, comentado y determinista (nunca comandos ofuscados, `-EncodedCommand`, ni cargas en Base64).
 
 ## Verificación obligatoria antes de dar una tarea por terminada
 En este entorno Windows (`x86_64-pc-windows-gnu`), asegurar que MinGW64 (`%LOCALAPPDATA%\WinLibs\mingw64\bin`) esté en `PATH` si `dlltool.exe` no está en el `PATH` de la sesión:

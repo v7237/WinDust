@@ -15,7 +15,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use windust_catalog::Catalog;
+use windust_catalog::{Catalog, CatalogSyncConfig};
 use windust_core::WinDustPaths;
 use windust_winops::RealSystemBackend;
 
@@ -115,10 +115,10 @@ fn build_native_options(choice: RendererChoice) -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result {
-    let catalog = Arc::new(
-        Catalog::load_embedded().expect("embedded WinDust catalog.toml failed strict validation"),
-    );
     let paths = WinDustPaths::resolve().expect("failed to resolve WinDust runtime directories");
+    let loaded = Catalog::load_best(&paths.cache, &CatalogSyncConfig::default());
+    let catalog = Arc::new(loaded.catalog);
+    let catalog_trust = loaded.trust;
     let backend = Arc::new(
         RealSystemBackend::new().expect("failed to initialize WinDust Windows system backend"),
     );
@@ -139,6 +139,7 @@ fn main() -> eframe::Result {
             Ok(Box::new(WinDustGuiApp::new(
                 backend,
                 catalog,
+                catalog_trust,
                 paths,
                 renderer_label,
                 notifier,

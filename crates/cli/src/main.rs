@@ -6,7 +6,7 @@ use std::io;
 use std::process::ExitCode as ProcessExitCode;
 
 use clap::Parser;
-use windust_catalog::Catalog;
+use windust_catalog::{Catalog, CatalogSyncConfig};
 use windust_core::WinDustPaths;
 use windust_winops::RealSystemBackend;
 
@@ -31,8 +31,8 @@ fn run() -> Result<(), CliError> {
 
     match cli.command {
         None => {
-            let catalog = Catalog::load_embedded()?;
-            tui::run_tui(&backend, &catalog, paths)
+            let loaded = Catalog::load_best(&paths.cache, &CatalogSyncConfig::default());
+            tui::run_tui(&backend, &loaded.catalog, paths)
         }
         Some(ref command) => {
             let mut stdout = io::stdout().lock();

@@ -1,5 +1,7 @@
 pub mod profile_io;
 pub mod schema;
+pub mod sync;
+pub mod trust;
 pub mod validator;
 
 use std::fs;
@@ -9,6 +11,17 @@ pub use profile_io::{
     load_user_profile, load_user_profile_from_str, save_user_profile, user_profile_from_builtin,
 };
 pub use schema::*;
+pub use sync::{
+    CACHED_CATALOG_FILENAME, CACHED_SIGNATURE_FILENAME, CatalogSyncOutcome, LoadedCatalog,
+    cached_catalog_path, cached_signature_path, sync_catalog, sync_catalog_with_fetcher,
+};
+pub use trust::{
+    CATALOG_SIGNATURE_SCHEMA_VERSION, CatalogSignature, CatalogSyncConfig, CatalogTrustState,
+    DEFAULT_CATALOG_SIGNATURE_URL, DEFAULT_CATALOG_SYNC_URL, DEFAULT_MAX_CATALOG_BYTES,
+    DEFAULT_MAX_SIGNATURE_BYTES, DEFAULT_SYNC_ALLOWED_HOSTS, EMBEDDED_CATALOG_KEY_ID,
+    EMBEDDED_CATALOG_PUBLIC_KEY_B64, TrustedPublicKey, sign_catalog_bytes,
+    verify_catalog_signature,
+};
 pub use validator::{ALLOWED_IFEO_TARGETS, validate_catalog, validate_user_profile};
 
 /// Default catalog embedded directly into the WinDust binary at compile time.

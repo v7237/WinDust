@@ -1,13 +1,17 @@
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use windust_catalog::{Catalog, UserProfileFile, load_user_profile, save_user_profile};
+use windust_catalog::{
+    Catalog, CatalogSyncConfig, CatalogTrustState, UserProfileFile, load_user_profile,
+    save_user_profile, sync_catalog,
+};
 use windust_core::{
-    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, Engine, ExecutionPlan, PlanOptions,
-    PlanSource, PreflightOptions, PreflightReport, RollbackReport, RollbackTarget, StatusReport,
-    WinDustPaths,
+    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, Engine, ExecutionPlan,
+    LiveStateSnapshot, PlanOptions, PlanSource, PreflightOptions, PreflightReport, RollbackReport,
+    RollbackTarget, StatusReport, WinDustPaths, export_plan_to_powershell,
 };
 use windust_winops::{InstallProbe, SystemBackend};
 
@@ -30,6 +34,7 @@ pub enum WorkerCmd {
         plan_opts: PlanOptions,
         force_pending_reboot: bool,
     },
+    RefreshLiveState,
     ProbeAll,
     RefreshPlan {
         source: PlanSource,
@@ -56,6 +61,11 @@ pub enum WorkerCmd {
     ImportProfile {
         path: PathBuf,
     },
+    ExportPlanPs1 {
+        path: PathBuf,
+        plan: ExecutionPlan,
+    },
+    SyncCatalog,
     OpenDefaultApps,
     Shutdown,
 }
@@ -66,10 +76,14 @@ pub enum WorkerEvent {
     AllRefreshed {
         system: SystemSnapshot,
         probes: Vec<(String, InstallProbe)>,
+        live_state: Result<LiveStateSnapshot, String>,
         plan: Result<ExecutionPlan, String>,
         preflight: PreflightReport,
         doctor: Result<DoctorReport, String>,
         status: Result<StatusReport, String>,
+    },
+    LiveStateRefreshed {
+        result: Result<LiveStateSnapshot, String>,
     },
     ProbesRefreshed {
         probes: Vec<(String, InstallProbe)>,
@@ -82,14 +96,17 @@ pub enum WorkerEvent {
     ApplyFinished {
         result: Result<ApplyReport, String>,
         probes: Vec<(String, InstallProbe)>,
+        live_state: Result<LiveStateSnapshot, String>,
         doctor: Result<DoctorReport, String>,
         status: Result<StatusReport, String>,
     },
     DoctorRefreshed {
         result: Result<DoctorReport, String>,
+        live_state: Result<LiveStateSnapshot, String>,
     },
     DoctorFixFinished {
         result: Result<DoctorFixReport, String>,
+        live_state: Result<LiveStateSnapshot, String>,
         doctor: Result<DoctorReport, String>,
         status: Result<StatusReport, String>,
     },
@@ -100,6 +117,7 @@ pub enum WorkerEvent {
     RollbackFinished {
         result: Result<RollbackReport, String>,
         probes: Vec<(String, InstallProbe)>,
+        live_state: Result<LiveStateSnapshot, String>,
         doctor: Result<DoctorReport, String>,
         status: Result<StatusReport, String>,
     },
@@ -110,6 +128,13 @@ pub enum WorkerEvent {
     ProfileImported {
         path: PathBuf,
         result: Result<UserProfileFile, String>,
+    },
+    PlanPs1Exported {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    CatalogSynced {
+        result: Result<(Arc<Catalog>, CatalogTrustState), String>,
     },
     DefaultAppsOpened {
         result: Result<(), String>,
@@ -124,11 +149,33 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Spawns the background worker thread. All blocking Engine calls execute off the UI thread.
+    /// Spawns the background worker thread using the default [`CatalogSyncConfig`].
+    /// All blocking Engine and catalog sync calls execute strictly off the UI thread.
     #[must_use]
     pub fn spawn(
         backend: Arc<dyn SystemBackend>,
         catalog: Arc<Catalog>,
+        catalog_trust: CatalogTrustState,
+        paths: WinDustPaths,
+        notifier: RepaintNotifier,
+    ) -> Self {
+        Self::spawn_with_sync_config(
+            backend,
+            catalog,
+            catalog_trust,
+            CatalogSyncConfig::default(),
+            paths,
+            notifier,
+        )
+    }
+
+    /// Spawns the background worker thread with an explicit [`CatalogSyncConfig`].
+    #[must_use]
+    pub fn spawn_with_sync_config(
+        backend: Arc<dyn SystemBackend>,
+        catalog: Arc<Catalog>,
+        catalog_trust: CatalogTrustState,
+        sync_config: CatalogSyncConfig,
         paths: WinDustPaths,
         notifier: RepaintNotifier,
     ) -> Self {
@@ -138,7 +185,16 @@ impl WorkerHandle {
         let join = thread::Builder::new()
             .name("windust-gui-worker".to_owned())
             .spawn(move || {
-                worker_loop(backend, catalog, paths, cmd_rx, evt_tx, notifier);
+                worker_loop(
+                    backend,
+                    catalog,
+                    catalog_trust,
+                    sync_config,
+                    paths,
+                    cmd_rx,
+                    evt_tx,
+                    notifier,
+                );
             })
             .expect("failed to spawn windust-gui worker thread");
 
@@ -197,6 +253,35 @@ fn probe_all_apps(engine: &Engine<'_>, catalog: &Catalog) -> Vec<(String, Instal
         .collect()
 }
 
+fn probes_from_live_or_fallback(
+    live_state: &Result<LiveStateSnapshot, String>,
+    engine: &Engine<'_>,
+    catalog: &Catalog,
+) -> Vec<(String, InstallProbe)> {
+    match live_state {
+        Ok(snap) if !snap.app_probes.is_empty() => snap
+            .app_probes
+            .iter()
+            .map(|(id, probe)| (id.clone(), probe.clone()))
+            .collect(),
+        _ => probe_all_apps(engine, catalog),
+    }
+}
+
+fn write_ps1_script(path: &PathBuf, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(path, contents).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
 fn emit(tx: &Sender<WorkerEvent>, notifier: &RepaintNotifier, event: WorkerEvent) {
     if tx.send(event).is_ok() {
         // Wake the UI thread ONCE for this event (strict 0% idle CPU invariant).
@@ -204,17 +289,20 @@ fn emit(tx: &Sender<WorkerEvent>, notifier: &RepaintNotifier, event: WorkerEvent
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     backend: Arc<dyn SystemBackend>,
-    catalog: Arc<Catalog>,
+    mut catalog: Arc<Catalog>,
+    mut catalog_trust: CatalogTrustState,
+    sync_config: CatalogSyncConfig,
     paths: WinDustPaths,
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: Sender<WorkerEvent>,
     notifier: RepaintNotifier,
 ) {
-    let engine = Engine::new(backend.as_ref(), catalog.as_ref(), paths);
-
     while let Ok(cmd) = cmd_rx.recv() {
+        let engine = Engine::new(backend.as_ref(), catalog.as_ref(), paths.clone());
+
         match cmd {
             WorkerCmd::Shutdown => break,
 
@@ -224,7 +312,10 @@ fn worker_loop(
                 force_pending_reboot,
             } => {
                 let system = collect_system_snapshot(backend.as_ref());
-                let probes = probe_all_apps(&engine, catalog.as_ref());
+                let live_state = engine
+                    .inspect_live_state(catalog_trust.clone())
+                    .map_err(|e| e.to_string());
+                let probes = probes_from_live_or_fallback(&live_state, &engine, catalog.as_ref());
                 let plan_res = engine.plan(&source, &plan_opts);
                 let preflight = engine.preflight(
                     plan_res.as_ref().ok(),
@@ -243,11 +334,23 @@ fn worker_loop(
                     WorkerEvent::AllRefreshed {
                         system,
                         probes,
+                        live_state,
                         plan: plan_res.map_err(|e| e.to_string()),
                         preflight,
                         doctor,
                         status,
                     },
+                );
+            }
+
+            WorkerCmd::RefreshLiveState => {
+                let result = engine
+                    .inspect_live_state(catalog_trust.clone())
+                    .map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::LiveStateRefreshed { result },
                 );
             }
 
@@ -284,7 +387,10 @@ fn worker_loop(
 
             WorkerCmd::Apply { plan, opts } => {
                 let result = engine.apply(&plan, &opts).map_err(|e| e.to_string());
-                let probes = probe_all_apps(&engine, catalog.as_ref());
+                let live_state = engine
+                    .inspect_live_state(catalog_trust.clone())
+                    .map_err(|e| e.to_string());
+                let probes = probes_from_live_or_fallback(&live_state, &engine, catalog.as_ref());
                 let doctor = engine.doctor().map_err(|e| e.to_string());
                 let status = engine.status().map_err(|e| e.to_string());
                 emit(
@@ -293,6 +399,7 @@ fn worker_loop(
                     WorkerEvent::ApplyFinished {
                         result,
                         probes,
+                        live_state,
                         doctor,
                         status,
                     },
@@ -301,11 +408,21 @@ fn worker_loop(
 
             WorkerCmd::RefreshDoctor => {
                 let result = engine.doctor().map_err(|e| e.to_string());
-                emit(&evt_tx, &notifier, WorkerEvent::DoctorRefreshed { result });
+                let live_state = engine
+                    .inspect_live_state_with_probes(catalog_trust.clone(), false)
+                    .map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::DoctorRefreshed { result, live_state },
+                );
             }
 
             WorkerCmd::DoctorFix { dry_run } => {
                 let result = engine.doctor_fix(dry_run).map_err(|e| e.to_string());
+                let live_state = engine
+                    .inspect_live_state_with_probes(catalog_trust.clone(), false)
+                    .map_err(|e| e.to_string());
                 let doctor = engine.doctor().map_err(|e| e.to_string());
                 let status = engine.status().map_err(|e| e.to_string());
                 emit(
@@ -313,6 +430,7 @@ fn worker_loop(
                     &notifier,
                     WorkerEvent::DoctorFixFinished {
                         result,
+                        live_state,
                         doctor,
                         status,
                     },
@@ -331,7 +449,10 @@ fn worker_loop(
 
             WorkerCmd::Rollback { target, dry_run } => {
                 let result = engine.rollback(target, dry_run).map_err(|e| e.to_string());
-                let probes = probe_all_apps(&engine, catalog.as_ref());
+                let live_state = engine
+                    .inspect_live_state(catalog_trust.clone())
+                    .map_err(|e| e.to_string());
+                let probes = probes_from_live_or_fallback(&live_state, &engine, catalog.as_ref());
                 let doctor = engine.doctor().map_err(|e| e.to_string());
                 let status = engine.status().map_err(|e| e.to_string());
                 emit(
@@ -340,6 +461,7 @@ fn worker_loop(
                     WorkerEvent::RollbackFinished {
                         result,
                         probes,
+                        live_state,
                         doctor,
                         status,
                     },
@@ -363,6 +485,30 @@ fn worker_loop(
                     &notifier,
                     WorkerEvent::ProfileImported { path, result },
                 );
+            }
+
+            WorkerCmd::ExportPlanPs1 { path, plan } => {
+                let script = export_plan_to_powershell(&plan, catalog.as_ref());
+                let result = write_ps1_script(&path, &script);
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::PlanPs1Exported { path, result },
+                );
+            }
+
+            WorkerCmd::SyncCatalog => {
+                let result = match sync_catalog(&sync_config, &paths.cache) {
+                    Ok(outcome) => {
+                        let new_catalog = Arc::new(outcome.catalog);
+                        let new_trust = outcome.trust;
+                        catalog = Arc::clone(&new_catalog);
+                        catalog_trust = new_trust.clone();
+                        Ok((new_catalog, new_trust))
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                emit(&evt_tx, &notifier, WorkerEvent::CatalogSynced { result });
             }
 
             WorkerCmd::OpenDefaultApps => {

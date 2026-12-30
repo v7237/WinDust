@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use windust_catalog::{AppCategory, AppEntry, Catalog, Tier, WinGetSource};
+use windust_catalog::{AppCategory, AppEntry, Catalog, CatalogTrustState, Tier, WinGetSource};
 use windust_winops::{
     InstallProbe, InstalledArtifact, RegValue, RestorePointOutcome, SystemBackend,
     format_command_line,
@@ -13,6 +13,7 @@ use windust_winops::{
 use crate::doctor::{DoctorFixReport, DoctorReport};
 use crate::error::CoreError;
 use crate::journal::{JournalEntry, JournalSession, JournalStore};
+use crate::live_state::LiveStateSnapshot;
 use crate::paths::WinDustPaths;
 use crate::planner::{
     ExecutionPlan, PlanOptions, PlanSource, PlanStep, build_plan, probe_app_across_providers,
@@ -520,6 +521,43 @@ impl<'a> Engine<'a> {
             &self.journal,
             dry_run,
         )
+    }
+
+    /// Inspects live OS state for all granular optimizations and catalog applications
+    /// against active WinDust journal sessions (100% read-only: zero OS or journal mutations).
+    pub fn inspect_live_state(
+        &self,
+        catalog_trust: CatalogTrustState,
+    ) -> Result<LiveStateSnapshot, CoreError> {
+        crate::live_state::inspect_live_state(
+            self.backend,
+            self.catalog,
+            &self.paths,
+            &self.journal,
+            catalog_trust,
+        )
+    }
+
+    /// Inspects live OS state for all granular optimizations, optionally probing catalog applications.
+    pub fn inspect_live_state_with_probes(
+        &self,
+        catalog_trust: CatalogTrustState,
+        include_app_probes: bool,
+    ) -> Result<LiveStateSnapshot, CoreError> {
+        crate::live_state::inspect_live_state_with_probes(
+            self.backend,
+            self.catalog,
+            &self.paths,
+            &self.journal,
+            catalog_trust,
+            include_app_probes,
+        )
+    }
+
+    /// Exports a resolved [`ExecutionPlan`] as plain, auditable, deterministic PowerShell (`.ps1`).
+    #[must_use]
+    pub fn export_plan_ps1(&self, plan: &ExecutionPlan) -> String {
+        crate::ps1_export::export_plan_to_powershell(plan, self.catalog)
     }
 
     fn execute_step(

@@ -1,7 +1,8 @@
 use egui::{Align, Layout, RichText, ScrollArea, Ui};
+use windust_core::{LiveItemState, PlanStep};
 
 use crate::present::{describe_plan_step, format_severity, plan_step_group};
-use crate::state::{GuiState, PendingConfirm};
+use crate::state::{GuiState, PendingConfirm, ProfileIoMode};
 use crate::theme::{self, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone};
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
@@ -18,10 +19,12 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
     if theme::primary_button(ui, "Apply Plan", !busy && has_plan && !preflight_blocked).clicked()
         && let Some(plan) = &state.current_plan
     {
+        let custom_overrides = state.custom_override_optimizations_for_plan(plan);
         state.pending_confirm = Some(PendingConfirm::ApplyPlan {
             profile_name: plan.profile_name.clone(),
             step_count: plan.steps.len(),
             requires_admin: plan.requires_admin,
+            custom_overrides,
         });
     }
 
@@ -33,6 +36,10 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
             "Running dry-run...",
             WorkerCmd::Apply { plan, opts },
         ));
+    }
+
+    if theme::secondary_button(ui, "Export .ps1", !busy && has_plan).clicked() {
+        state.open_profile_modal(ProfileIoMode::ExportPs1);
     }
 
     if theme::secondary_button(ui, "Refresh Plan", !busy).clicked() {
@@ -306,6 +313,8 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
         theme::section_header(ui, "EXECUTION PLAN", Some(&meta));
         ui.add_space(6.0);
 
+        let custom_overrides = state.custom_override_optimizations_for_plan(&plan);
+
         ui.horizontal_wrapped(|ui| {
             theme::pill_badge(ui, &format!("PROFILE: {}", plan.profile_name), Tone::Accent);
             if plan.requires_admin {
@@ -313,7 +322,26 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
             } else {
                 theme::pill_badge(ui, "STANDARD USER OK", Tone::Ok);
             }
+            if !custom_overrides.is_empty() {
+                theme::pill_badge(
+                    ui,
+                    &format!("{} CUSTOM OVERRIDE(S)", custom_overrides.len()),
+                    Tone::Warn,
+                );
+            }
         });
+
+        if !custom_overrides.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Custom setting notice: {} planned optimization(s) will override user-customized settings (100% reversible via Rollback).",
+                    custom_overrides.len()
+                ))
+                .size(11.5)
+                .color(Tone::Warn.fg()),
+            );
+        }
 
         if !plan.warnings.is_empty() {
             ui.add_space(6.0);
@@ -358,6 +386,18 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                 }
 
                 let (title, detail) = describe_plan_step(step);
+                let step_opt_id = match step {
+                    PlanStep::ApplyOptimization {
+                        optimization_id, ..
+                    }
+                    | PlanStep::ConfigureService {
+                        optimization_id, ..
+                    } => Some(optimization_id.as_str()),
+                    _ => None,
+                };
+                let step_is_custom = step_opt_id.is_some_and(|id| {
+                    state.live_optimization_state(id) == Some(LiveItemState::UserCustom)
+                });
                 theme::row_frame(false).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -372,6 +412,9 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                                 ui.label(
                                     RichText::new(title).size(12.5).color(TEXT_PRIMARY).strong(),
                                 );
+                                if step_is_custom {
+                                    theme::pill_badge(ui, "CUSTOM", Tone::Warn);
+                                }
                                 if step.requires_admin() {
                                     theme::pill_badge(ui, "ADMIN", Tone::Warn);
                                 }
@@ -411,6 +454,7 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                         profile_name: plan.profile_name.clone(),
                         step_count: plan.steps.len(),
                         requires_admin: plan.requires_admin,
+                        custom_overrides: custom_overrides.clone(),
                     });
                 }
                 if theme::secondary_button(ui, "Dry Run", !busy).clicked() {
@@ -419,6 +463,9 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                         "Running dry-run...",
                         WorkerCmd::Apply { plan, opts },
                     ));
+                }
+                if theme::secondary_button(ui, "Export .ps1", !busy).clicked() {
+                    state.open_profile_modal(ProfileIoMode::ExportPs1);
                 }
             });
         });

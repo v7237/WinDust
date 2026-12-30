@@ -6,10 +6,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use tempfile::tempdir;
-use windust_catalog::{AppCategory, Catalog, Tier};
+use windust_catalog::{AppCategory, Catalog, CatalogSyncConfig, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftItem, PlanStep, ResolvedProvider, RollbackTarget, SessionKind,
-    SessionStatus, WinDustPaths,
+    CheckSeverity, DriftItem, LiveItemState, PlanStep, ResolvedProvider, RollbackTarget,
+    SessionKind, SessionStatus, WinDustPaths,
 };
 use windust_winops::{
     InstallProbe, MockSystemBackend, OptimizationCategory, OptimizationSafety, RegHive, RegValue,
@@ -19,11 +19,15 @@ use windust_winops::{
 
 use crate::present::{
     contains_emoji, describe_drift_item, describe_optimization_details, describe_plan_step,
-    format_app_sources, format_preset_title, format_probe, format_provider, format_rank_badge,
-    format_reg_value, format_safety, format_service_start, format_session_kind,
-    format_session_status, format_severity, format_stars, format_tier, plan_step_group,
+    format_app_sources, format_catalog_trust, format_live_state, format_preset_title, format_probe,
+    format_provider, format_rank_badge, format_reg_value, format_safety, format_service_start,
+    format_session_kind, format_session_status, format_severity, format_stars, format_tier,
+    plan_step_group,
 };
-use crate::state::{AppTierFilter, GuiState, NavTab, OptSafetyFilter};
+use crate::state::{
+    AppTierFilter, GuiState, NavTab, OptSafetyFilter, PaletteTarget, ProfileIoMode,
+};
+use crate::theme::Tone;
 use crate::worker::{RepaintNotifier, WorkerCmd, WorkerEvent, WorkerHandle};
 use crate::{INITIAL_WINDOW_SIZE, MIN_WINDOW_SIZE};
 
@@ -39,10 +43,16 @@ struct TestHarness {
 
 impl TestHarness {
     fn new() -> Self {
+        Self::with_sync_config(CatalogSyncConfig::default())
+    }
+
+    fn with_sync_config(sync_config: CatalogSyncConfig) -> Self {
         let dir = tempdir().expect("create tempdir");
         let dir_path = dir.path().to_path_buf();
         let paths = WinDustPaths::from_home(dir_path.join("windust_home"));
-        let catalog = Arc::new(Catalog::load_embedded().expect("embedded catalog"));
+        let loaded = Catalog::load_best(&paths.cache, &sync_config);
+        let catalog = Arc::new(loaded.catalog);
+        let catalog_trust = loaded.trust;
         let backend = Arc::new(MockSystemBackend::new());
         let repaints = Arc::new(AtomicUsize::new(0));
         let (repaint_tx, repaint_rx) = mpsc::channel();
@@ -52,13 +62,15 @@ impl TestHarness {
             let _ = repaint_tx.send(());
         });
 
-        let worker = WorkerHandle::spawn(
+        let worker = WorkerHandle::spawn_with_sync_config(
             Arc::clone(&backend) as Arc<dyn windust_winops::SystemBackend>,
             Arc::clone(&catalog),
+            catalog_trust.clone(),
+            sync_config,
             paths.clone(),
             notifier,
         );
-        let state = GuiState::new(catalog, paths, "glow");
+        let state = GuiState::new(catalog, catalog_trust, paths, "glow");
         Self {
             _dir: dir,
             dir_path,
@@ -364,7 +376,12 @@ fn ranked_apps_and_optimization_accordions_filter_deterministically() {
     let dir = tempdir().expect("create tempdir");
     let paths = WinDustPaths::from_home(dir.path().join("home"));
     let catalog = Arc::new(Catalog::load_embedded().expect("embedded catalog"));
-    let mut state = GuiState::new(Arc::clone(&catalog), paths, "glow");
+    let mut state = GuiState::new(
+        Arc::clone(&catalog),
+        CatalogTrustState::Embedded,
+        paths,
+        "glow",
+    );
 
     // Verify all 4 built-in presets load cleanly.
     for preset in ["safe-debloat", "stable", "performance", "rust-edge"] {
@@ -484,6 +501,32 @@ fn presentation_strings_and_gui_sources_contain_zero_emojis() {
     for safety in [OptimizationSafety::Safe, OptimizationSafety::OptIn] {
         assert!(!contains_emoji(format_safety(safety).0));
     }
+    for live in [
+        LiveItemState::WindowsDefault,
+        LiveItemState::WinDustApplied,
+        LiveItemState::UserCustom,
+        LiveItemState::Drifted,
+    ] {
+        assert!(!contains_emoji(format_live_state(live).0));
+    }
+    let parsed_sig = windust_catalog::CatalogSignature::from_toml_str(
+        r#"
+schema_version = 1
+key_id = "windust-test-v1"
+signed_at = "2026-12-29T00:00:00Z"
+signature_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+"#,
+    )
+    .expect("parse sample signature");
+    for trust in [
+        CatalogTrustState::Embedded,
+        CatalogTrustState::SignedCache {
+            synced_at: parsed_sig.signed_at,
+            key_id: parsed_sig.key_id,
+        },
+    ] {
+        assert!(!contains_emoji(&format_catalog_trust(&trust).0));
+    }
     for tier in [Tier::Stable, Tier::Experimental] {
         assert!(!contains_emoji(format_tier(tier).0));
     }
@@ -564,6 +607,312 @@ fn presentation_strings_and_gui_sources_contain_zero_emojis() {
             file.display()
         );
     }
+}
+
+#[test]
+fn quick_search_palette_filters_all_items_and_jumps_cleanly() {
+    let dir = tempdir().expect("create tempdir");
+    let paths = WinDustPaths::from_home(dir.path().join("home"));
+    let catalog = Arc::new(Catalog::load_embedded().expect("embedded catalog"));
+    let mut state = GuiState::new(
+        Arc::clone(&catalog),
+        CatalogTrustState::Embedded,
+        paths,
+        "glow",
+    );
+
+    // Empty query returns all 49 optimizations + all 39 catalog apps.
+    state.open_palette();
+    assert!(state.palette.open);
+    let all_results = state.quick_search_results();
+    assert_eq!(
+        all_results.len(),
+        all_optimizations().len() + catalog.apps.len()
+    );
+
+    // Filter optimization by title.
+    state.palette.query = "Recall".to_owned();
+    let recall_hits = state.quick_search_results();
+    assert!(
+        recall_hits.iter().any(|r| r.id == "ai_windows_recall"),
+        "palette must find optimization by title"
+    );
+
+    // Filter optimization by ID.
+    state.palette.query = "privacy_telemetry_basic".to_owned();
+    let id_hits = state.quick_search_results();
+    assert_eq!(
+        id_hits.first().map(|r| r.id.as_str()),
+        Some("privacy_telemetry_basic")
+    );
+
+    // Filter optimization by category title.
+    state.palette.query = "Browser Hardening".to_owned();
+    let cat_hits = state.quick_search_results();
+    assert!(cat_hits.iter().any(|r| matches!(
+        r.target,
+        PaletteTarget::Optimization {
+            category: OptimizationCategory::BrowserHardening,
+            ..
+        }
+    )));
+
+    // Filter app by name, ID, category title, and replaced Windows component.
+    state.palette.query = "Everything".to_owned();
+    assert!(
+        state
+            .quick_search_results()
+            .iter()
+            .any(|r| r.id == "everything")
+    );
+
+    state.palette.query = "sumatrapdf".to_owned();
+    assert_eq!(
+        state.quick_search_results().first().map(|r| r.id.as_str()),
+        Some("sumatrapdf")
+    );
+
+    state.palette.query = "Archive Manager".to_owned();
+    assert!(
+        state
+            .quick_search_results()
+            .iter()
+            .any(|r| r.id == "nanazip")
+    );
+
+    state.palette.query = "Snipping Tool".to_owned();
+    let snip_hits = state.quick_search_results();
+    assert!(
+        snip_hits.iter().any(|r| matches!(
+            r.target,
+            PaletteTarget::App {
+                category: AppCategory::Screenshot,
+                ..
+            }
+        )),
+        "palette must match apps by replaced Windows component"
+    );
+
+    // Keyboard selection navigation wraps cleanly.
+    state.palette.selected_index = 0;
+    state.palette_move_selection(-1, 5);
+    assert_eq!(state.palette.selected_index, 4);
+    state.palette_move_selection(1, 5);
+    assert_eq!(state.palette.selected_index, 0);
+
+    // Jump to an optimization clears conflicting filters, expands its accordion, and sets highlight/scroll.
+    state.active_tab = NavTab::Rollback;
+    state.opt_search_query = "unrelated".to_owned();
+    state.opt_safety_filter = OptSafetyFilter::OptIn;
+    state.expanded_opt_categories.clear();
+    state.jump_to_palette_target(&PaletteTarget::Optimization {
+        id: "net_disable_throttling".to_owned(),
+        category: OptimizationCategory::Network,
+    });
+    assert!(!state.palette.open);
+    assert_eq!(state.active_tab, NavTab::Optimizations);
+    assert!(state.opt_search_query.is_empty());
+    assert_eq!(state.opt_safety_filter, OptSafetyFilter::All);
+    assert!(state.is_category_expanded(OptimizationCategory::Network));
+    assert_eq!(
+        state.highlighted_opt_id.as_deref(),
+        Some("net_disable_throttling")
+    );
+    assert_eq!(
+        state.scroll_to_opt_id.as_deref(),
+        Some("net_disable_throttling")
+    );
+
+    // Jump to an app clears conflicting filters and sets highlight/scroll.
+    state.open_palette();
+    state.active_tab = NavTab::Optimizations;
+    state.app_search_query = "unrelated".to_owned();
+    state.app_tier_filter = AppTierFilter::RustEdge;
+    state.selected_app_category = Some(AppCategory::Editor);
+    state.jump_to_palette_target(&PaletteTarget::App {
+        id: "irfanview".to_owned(),
+        category: AppCategory::PhotoViewer,
+    });
+    assert!(!state.palette.open);
+    assert_eq!(state.active_tab, NavTab::AppReplacements);
+    assert!(state.app_search_query.is_empty());
+    assert_eq!(state.app_tier_filter, AppTierFilter::All);
+    assert!(state.selected_app_category.is_none());
+    assert_eq!(state.highlighted_app_id.as_deref(), Some("irfanview"));
+    assert_eq!(state.scroll_to_app_id.as_deref(), Some("irfanview"));
+}
+
+#[test]
+fn live_state_classification_and_custom_override_warning_against_mock_backend() {
+    let mut h = TestHarness::new();
+
+    // 1. Pre-populate `privacy_advertising_id` outside WinDust journal -> UserCustom.
+    let custom_opt = find_optimization("privacy_advertising_id").expect("opt exists");
+    let custom_entries = match custom_opt.action {
+        windust_winops::OptimizationAction::Registry(entries) => entries,
+        windust_winops::OptimizationAction::Service { .. } => unreachable!(),
+    };
+    for entry in custom_entries {
+        h.backend.seed_registry(&entry.key, entry.desired.clone());
+    }
+
+    // 2. Apply ONLY `privacy_telemetry_basic` and `ai_windows_copilot` through WinDust.
+    h.state.selected_apps.clear();
+    h.state.selected_optimizations.clear();
+    h.state
+        .set_optimization_selected("privacy_telemetry_basic", true);
+    h.state
+        .set_optimization_selected("ai_windows_copilot", true);
+    h.state.skip_restore_point = true;
+
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("plan");
+
+    assert!(h.worker.send(WorkerCmd::Apply {
+        plan,
+        opts: h.state.apply_options(false),
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    // 3. Simulate Windows Update drift on `ai_windows_copilot`.
+    let copilot_opt = find_optimization("ai_windows_copilot").expect("opt exists");
+    let copilot_key = match copilot_opt.action {
+        windust_winops::OptimizationAction::Registry(entries) => entries[0].key.clone(),
+        windust_winops::OptimizationAction::Service { .. } => unreachable!(),
+    };
+    h.backend.remove_registry_directly(&copilot_key);
+
+    // 4. Trigger manual RefreshLiveState (single event, single repaint).
+    assert!(h.worker.send(WorkerCmd::RefreshLiveState));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::LiveStateRefreshed { .. }));
+    assert!(h.state.apply_event(ev).is_none());
+
+    // Verify all 4 LiveItemState classifications and badge labels simultaneously.
+    assert_eq!(
+        h.state
+            .live_optimization_state("privacy_tailored_experiences"),
+        Some(LiveItemState::WindowsDefault)
+    );
+    assert_eq!(
+        h.state.live_optimization_state("privacy_telemetry_basic"),
+        Some(LiveItemState::WinDustApplied)
+    );
+    assert_eq!(
+        h.state.live_optimization_state("privacy_advertising_id"),
+        Some(LiveItemState::UserCustom)
+    );
+    assert_eq!(
+        h.state.live_optimization_state("ai_windows_copilot"),
+        Some(LiveItemState::Drifted)
+    );
+
+    assert_eq!(
+        format_live_state(LiveItemState::WindowsDefault),
+        ("DEFAULT", Tone::Neutral)
+    );
+    assert_eq!(
+        format_live_state(LiveItemState::WinDustApplied),
+        ("WINDUST", Tone::Ok)
+    );
+    assert_eq!(
+        format_live_state(LiveItemState::UserCustom),
+        ("CUSTOM", Tone::Warn)
+    );
+    assert_eq!(
+        format_live_state(LiveItemState::Drifted),
+        ("DRIFTED", Tone::Error)
+    );
+
+    // 5. Verify custom-override warning detection when selecting a CUSTOM optimization.
+    assert!(
+        !h.state
+            .is_selected_custom_override("privacy_advertising_id")
+    );
+    assert!(h.state.selected_custom_override_ids().is_empty());
+
+    h.state
+        .set_optimization_selected("privacy_advertising_id", true);
+    assert!(
+        h.state
+            .is_selected_custom_override("privacy_advertising_id")
+    );
+    assert_eq!(
+        h.state.selected_custom_override_ids(),
+        vec!["privacy_advertising_id".to_owned()]
+    );
+
+    // Refresh plan and verify pre-apply confirmation detects the CUSTOM override.
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("updated plan");
+    assert_eq!(
+        h.state.custom_override_optimizations_for_plan(&plan),
+        vec!["privacy_advertising_id".to_owned()]
+    );
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn export_plan_ps1_worker_roundtrip_writes_plain_auditable_script() {
+    let mut h = TestHarness::new();
+    assert!(h.state.select_builtin_preset("safe-debloat"));
+
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("safe-debloat plan");
+
+    h.state.open_profile_modal(ProfileIoMode::ExportPs1);
+    assert!(h.state.profile_modal.is_some());
+
+    let ps1_path = h.dir_path.join("exports").join("safe-debloat.ps1");
+    assert!(h.worker.send(WorkerCmd::ExportPlanPs1 {
+        path: ps1_path.clone(),
+        plan,
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::PlanPs1Exported { .. }));
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(h.state.profile_modal.is_none());
+    assert_eq!(h.state.notice.tone, Tone::Ok);
+    assert!(ps1_path.is_file());
+
+    let script = fs::read_to_string(&ps1_path).expect("read exported ps1");
+    assert!(script.contains("#Requires -Version 5.1"));
+    assert!(script.contains("Set-ItemProperty"));
+    assert!(!script.contains("-EncodedCommand"));
+    assert!(!script.contains("FromBase64String"));
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 2);
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn sync_catalog_failure_preserves_embedded_catalog_offline() {
+    let bad_sync_config = CatalogSyncConfig {
+        catalog_url: "https://untrusted.example/catalog.toml".to_owned(),
+        signature_url: "https://untrusted.example/catalog.toml.sig".to_owned(),
+        ..CatalogSyncConfig::default()
+    };
+    let mut h = TestHarness::with_sync_config(bad_sync_config);
+    assert_eq!(h.state.catalog_trust, CatalogTrustState::Embedded);
+    assert_eq!(h.state.catalog.apps.len(), 39);
+
+    assert!(h.worker.send(WorkerCmd::SyncCatalog));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::CatalogSynced { result: Err(_) }));
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(h.state.catalog_trust, CatalogTrustState::Embedded);
+    assert_eq!(h.state.catalog.apps.len(), 39);
+    assert_eq!(h.state.notice.tone, Tone::Error);
+
+    h.worker.shutdown();
 }
 
 #[test]

@@ -2,22 +2,32 @@ use egui::{
     Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
     TextEdit, Ui,
 };
+use windust_core::LiveItemState;
 use windust_winops::{
     InstallProbe, OptimizationAction, OptimizationCategory, all_optimizations,
     optimizations_by_category,
 };
 
-use crate::present::{describe_optimization_details, format_preset_title, format_safety};
+use crate::present::{
+    describe_optimization_details, format_live_state, format_preset_title, format_safety,
+};
 use crate::state::{GuiState, OptSafetyFilter, ProfileIoMode};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_SUBTLE,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
+use crate::worker::WorkerCmd;
 
-/// Header actions for the `Optimizations` view (`Import` / `Export` `profile.toml`).
-pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
+/// Header actions for the `Optimizations` view (`Refresh` live state, `Import` / `Export` `profile.toml`).
+pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let enabled = !state.is_busy();
+    if theme::secondary_button(ui, "Refresh", enabled).clicked() {
+        queue.push(QueuedCmd::new(
+            "Inspecting live state...",
+            WorkerCmd::RefreshLiveState,
+        ));
+    }
     if theme::secondary_button(ui, "Export profile.toml", enabled).clicked() {
         state.open_profile_modal(ProfileIoMode::Export);
     }
@@ -32,6 +42,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let total_opts = all_optimizations().len();
     let selected_opts = state.selected_optimizations.len();
     let admin_opts = state.selected_admin_optimization_count();
+    let custom_overrides = state.selected_custom_override_ids();
 
     ScrollArea::vertical()
         .id_salt("optimizations_scroll")
@@ -128,6 +139,34 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         },
                     );
                     theme::metric_tile(ui, "SAFETY", "100% Reversible", Tone::Ok);
+                    if let Some(snap) = &state.live_state {
+                        let applied = snap.count_by_state(LiveItemState::WinDustApplied);
+                        let custom = snap.count_by_state(LiveItemState::UserCustom);
+                        let drifted = snap.count_by_state(LiveItemState::Drifted);
+                        let live_tone = if drifted > 0 {
+                            Tone::Error
+                        } else if custom > 0 {
+                            Tone::Warn
+                        } else if applied > 0 {
+                            Tone::Ok
+                        } else {
+                            Tone::Neutral
+                        };
+                        theme::metric_tile(
+                            ui,
+                            "LIVE STATE",
+                            &format!("{applied} WinDust | {custom} custom | {drifted} drifted"),
+                            live_tone,
+                        );
+                    }
+                    if !custom_overrides.is_empty() {
+                        theme::metric_tile(
+                            ui,
+                            "CUSTOM OVERRIDES",
+                            &format!("{} selected", custom_overrides.len()),
+                            Tone::Warn,
+                        );
+                    }
                     if state.active_preset_id.is_none() {
                         theme::metric_tile(
                             ui,
@@ -279,6 +318,11 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                             let mut checked = state.is_optimization_selected(item.id);
                             let details_open = state.is_opt_details_expanded(item.id);
                             let (safety_label, safety_tone) = format_safety(item.safety);
+                            let live_status = state.live_optimization_status(item.id).cloned();
+                            let live_state = live_status.as_ref().map(|s| s.state);
+                            let is_custom_override = state.is_selected_custom_override(item.id);
+                            let is_highlighted =
+                                state.highlighted_opt_id.as_deref() == Some(item.id);
                             let needs_everything = matches!(
                                 item.action,
                                 OptimizationAction::Service {
@@ -287,105 +331,149 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                                 }
                             );
 
-                            theme::row_frame(checked).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if theme::toggle_switch(ui, &mut checked, !state.is_busy())
-                                        .changed()
-                                    {
-                                        state.set_optimization_selected(item.id, checked);
-                                        selection_changed = true;
-                                    }
+                            let row_resp = theme::highlighted_row_frame(checked, is_highlighted)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if theme::toggle_switch(ui, &mut checked, !state.is_busy())
+                                            .changed()
+                                        {
+                                            state.set_optimization_selected(item.id, checked);
+                                            selection_changed = true;
+                                        }
 
-                                    ui.add_space(4.0);
+                                        ui.add_space(4.0);
 
-                                    ui.vertical(|ui| {
-                                        ui.horizontal_wrapped(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(item.title)
+                                                        .size(13.0)
+                                                        .color(TEXT_PRIMARY)
+                                                        .strong(),
+                                                );
+                                                if let Some(live) = live_state {
+                                                    let (live_label, live_tone) =
+                                                        format_live_state(live);
+                                                    theme::pill_badge(ui, live_label, live_tone);
+                                                }
+                                                theme::pill_badge(ui, safety_label, safety_tone);
+                                                if item.requires_admin() {
+                                                    theme::pill_badge(ui, "ADMIN", Tone::Warn);
+                                                }
+                                                if needs_everything
+                                                    && checked
+                                                    && !everything_available
+                                                {
+                                                    theme::pill_badge(
+                                                        ui,
+                                                        "REQUIRES EVERYTHING",
+                                                        Tone::Error,
+                                                    );
+                                                }
+
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if theme::micro_button(
+                                                            ui,
+                                                            if details_open {
+                                                                "Hide Details"
+                                                            } else {
+                                                                "Details"
+                                                            },
+                                                            details_open,
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            state.toggle_opt_details(item.id);
+                                                        }
+                                                    },
+                                                );
+                                            });
+
                                             ui.label(
-                                                RichText::new(item.title)
-                                                    .size(13.0)
-                                                    .color(TEXT_PRIMARY)
-                                                    .strong(),
+                                                RichText::new(item.description)
+                                                    .size(11.5)
+                                                    .color(TEXT_SECONDARY),
                                             );
-                                            theme::pill_badge(ui, safety_label, safety_tone);
-                                            if item.requires_admin() {
-                                                theme::pill_badge(ui, "ADMIN", Tone::Warn);
-                                            }
-                                            if needs_everything && checked && !everything_available
-                                            {
-                                                theme::pill_badge(
-                                                    ui,
-                                                    "REQUIRES EVERYTHING",
-                                                    Tone::Error,
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Impact: {}",
+                                                        item.impact
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            });
+
+                                            if is_custom_override {
+                                                ui.add_space(3.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Custom setting notice: this option overrides a user-customized setting (100% reversible via Rollback).",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(Tone::Warn.fg()),
                                                 );
                                             }
 
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if theme::micro_button(
-                                                        ui,
-                                                        if details_open {
-                                                            "Hide Details"
-                                                        } else {
-                                                            "Details"
-                                                        },
-                                                        details_open,
-                                                        true,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        state.toggle_opt_details(item.id);
-                                                    }
-                                                },
-                                            );
-                                        });
-
-                                        ui.label(
-                                            RichText::new(item.description)
-                                                .size(11.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("Impact: {}", item.impact))
-                                                    .size(11.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-
-                                        if details_open {
-                                            ui.add_space(5.0);
-                                            Frame::new()
-                                                .fill(theme::BG_BASE)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .corner_radius(CornerRadius::same(5))
-                                                .inner_margin(Margin::symmetric(10, 7))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "ID: {} (exact prior values saved to WAL journal before apply)",
-                                                            item.id
-                                                        ))
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(TEXT_MUTED),
-                                                    );
-                                                    ui.add_space(3.0);
-                                                    for line in describe_optimization_details(&item) {
+                                            if details_open {
+                                                ui.add_space(5.0);
+                                                Frame::new()
+                                                    .fill(theme::BG_BASE)
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .inner_margin(Margin::symmetric(10, 7))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
                                                         ui.label(
-                                                            RichText::new(line)
-                                                                .monospace()
-                                                                .size(10.8)
-                                                                .color(TEXT_PRIMARY),
+                                                            RichText::new(format!(
+                                                                "ID: {} (exact prior values saved to WAL journal before apply)",
+                                                                item.id
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(TEXT_MUTED),
                                                         );
-                                                    }
-                                                });
-                                        }
+                                                        if let Some(status) = &live_status {
+                                                            let (lbl, tone) =
+                                                                format_live_state(status.state);
+                                                            ui.add_space(2.0);
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Live state: {lbl} -- {}",
+                                                                    status.detail
+                                                                ))
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(tone.fg()),
+                                                            );
+                                                        }
+                                                        ui.add_space(3.0);
+                                                        for line in
+                                                            describe_optimization_details(&item)
+                                                        {
+                                                            ui.label(
+                                                                RichText::new(line)
+                                                                    .monospace()
+                                                                    .size(10.8)
+                                                                    .color(TEXT_PRIMARY),
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        });
                                     });
-                                });
-                            });
+                                })
+                                .response;
+
+                            if state.scroll_to_opt_id.as_deref() == Some(item.id) {
+                                row_resp.scroll_to_me(Some(Align::Center));
+                                state.scroll_to_opt_id = None;
+                            }
                             ui.add_space(4.0);
                         }
                     }

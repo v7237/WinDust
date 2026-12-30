@@ -223,73 +223,81 @@ fn draw_app_card(ui: &mut Ui, state: &mut GuiState, app: &AppEntry) -> bool {
     let (rank_label, rank_tone) = format_rank_badge(app.rank);
     let (tier_label, tier_tone) = format_tier(app.tier);
     let (probe_label, probe_tone) = format_probe(state.app_probes.get(&app.id));
+    let is_highlighted = state.highlighted_app_id.as_deref() == Some(app.id.as_str());
 
-    theme::selectable_card_frame(selected).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    let card_resp = theme::highlighted_selectable_card_frame(selected, is_highlighted)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
 
-        // Row 1: Rank badge + App Name + Author on left; Probe dot + Toggle switch on right.
-        ui.horizontal(|ui| {
-            theme::pill_badge(ui, &rank_label, rank_tone);
-            ui.label(
-                RichText::new(&app.name)
-                    .size(13.5)
-                    .color(TEXT_PRIMARY)
-                    .strong(),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::toggle_switch(ui, &mut selected, !state.is_busy()).changed() {
-                    state.set_app_selected(&app.id, selected);
-                    toggled = true;
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new(probe_label).size(10.8).color(probe_tone.fg()));
-                theme::status_dot(ui, probe_tone.fg());
-            });
-        });
-
-        // Author line
-        if !app.author.is_empty() {
-            ui.label(
-                RichText::new(format!("by {}", app.author))
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
-        }
-
-        ui.add_space(4.0);
-
-        // Row 2: GitHub Stars (5-point vector star) | Stack pill | Tier pill | Source pill.
-        ui.horizontal_wrapped(|ui| {
-            if let Some(stars) = app.github_stars {
-                theme::draw_star_icon(ui, GOLD);
+            // Row 1: Rank badge + App Name + Author on left; Probe dot + Toggle switch on right.
+            ui.horizontal(|ui| {
+                theme::pill_badge(ui, &rank_label, rank_tone);
                 ui.label(
-                    RichText::new(format_stars(stars))
-                        .monospace()
-                        .size(11.0)
-                        .color(GOLD),
+                    RichText::new(&app.name)
+                        .size(13.5)
+                        .color(TEXT_PRIMARY)
+                        .strong(),
                 );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::toggle_switch(ui, &mut selected, !state.is_busy()).changed() {
+                        state.set_app_selected(&app.id, selected);
+                        toggled = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(probe_label).size(10.8).color(probe_tone.fg()));
+                    theme::status_dot(ui, probe_tone.fg());
+                });
+            });
+
+            // Author line
+            if !app.author.is_empty() {
+                ui.label(
+                    RichText::new(format!("by {}", app.author))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+            }
+
+            ui.add_space(4.0);
+
+            // Row 2: GitHub Stars (5-point vector star) | Stack pill | Tier pill | Source pill.
+            ui.horizontal_wrapped(|ui| {
+                if let Some(stars) = app.github_stars {
+                    theme::draw_star_icon(ui, GOLD);
+                    ui.label(
+                        RichText::new(format_stars(stars))
+                            .monospace()
+                            .size(11.0)
+                            .color(GOLD),
+                    );
+                } else {
+                    theme::pill_badge(ui, "Classic Win32", Tone::Neutral);
+                }
+
+                if !app.stack.is_empty() {
+                    theme::pill_badge(ui, &app.stack, Tone::Neutral);
+                }
+                theme::pill_badge(ui, tier_label, tier_tone);
+                theme::pill_badge(ui, format_app_sources(app), Tone::Neutral);
+            });
+
+            ui.add_space(5.0);
+
+            // Row 3: Concise impact note explaining why it outperforms the Windows default.
+            let note = if app.impact_note.is_empty() {
+                app.description.as_str()
             } else {
-                theme::pill_badge(ui, "Classic Win32", Tone::Neutral);
-            }
+                app.impact_note.as_str()
+            };
+            ui.label(RichText::new(note).size(11.8).color(TEXT_SECONDARY));
+        })
+        .response;
 
-            if !app.stack.is_empty() {
-                theme::pill_badge(ui, &app.stack, Tone::Neutral);
-            }
-            theme::pill_badge(ui, tier_label, tier_tone);
-            theme::pill_badge(ui, format_app_sources(app), Tone::Neutral);
-        });
-
-        ui.add_space(5.0);
-
-        // Row 3: Concise impact note explaining why it outperforms the Windows default.
-        let note = if app.impact_note.is_empty() {
-            app.description.as_str()
-        } else {
-            app.impact_note.as_str()
-        };
-        ui.label(RichText::new(note).size(11.8).color(TEXT_SECONDARY));
-    });
+    if state.scroll_to_app_id.as_deref() == Some(app.id.as_str()) {
+        card_resp.scroll_to_me(Some(Align::Center));
+        state.scroll_to_app_id = None;
+    }
 
     toggled
 }

@@ -9,12 +9,14 @@ use windust_catalog::{
     UserProfileFile, cached_catalog_path, cached_signature_path, load_user_profile,
     save_user_profile, sync_catalog, user_profile_from_builtin, validate_user_profile,
 };
+use windust_core::i18n::{self, Lang};
 use windust_core::{
     ApplyOptions, ApplyReport, CheckSeverity, CoreError, DoctorFixReport, DoctorReport,
     DriftGuardConfig, DriftGuardStatus, DriftItem, Engine, ExecutionPlan, ExportFormat,
     LiveItemState, LiveStateSnapshot, MaintenanceTaskInfo, PlanOptions, PlanSource, PlanStep,
     PreflightOptions, PreflightReport, RollbackReport, SessionKind, SessionStatus, StatusReport,
-    UpgradeOptions, UpgradeReport, UpgradeStatus, WinDustPaths, export_plan_to_powershell,
+    UnattendConfig, UnattendWindustSource, UpgradeOptions, UpgradeReport, UpgradeStatus,
+    WinDustPaths, export_plan_to_powershell, generate_autounattend_xml, write_autounattend_xml,
 };
 use windust_winops::{
     InstallProbe, MaintenanceLogEvent, MaintenanceResult, RegValue, SystemBackend, WinOpsError,
@@ -24,7 +26,7 @@ use crate::cli::{
     ApplyArgs, CatalogArgs, CatalogCommands, CatalogStatusArgs, CatalogSyncArgs, Commands,
     DEFAULT_PROFILE, DoctorArgs, DriftGuardArgs, DriftGuardCommands, DriftGuardInstallArgs,
     DriftGuardRemoveArgs, DriftGuardStatusArgs, ExportArgs, MaintainAction, MaintainArgs, PlanArgs,
-    RollbackArgs, StatusArgs, UpgradeArgs,
+    RollbackArgs, StatusArgs, UnattendArgs, UnattendCommands, UnattendGenerateArgs, UpgradeArgs,
 };
 
 /// Process exit codes for clear CLI automation and scripting.
@@ -348,6 +350,15 @@ pub struct CatalogSyncOutput {
     pub profile_count: usize,
 }
 
+/// JSON envelope returned by `windust unattend generate --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnattendGenerateOutput {
+    pub output_path: Option<PathBuf>,
+    pub bytes: usize,
+    pub config: UnattendConfig,
+    pub xml: String,
+}
+
 /// Loads either an external validated `catalog.toml` or the best locally verified catalog
 /// (`SignedCache` when valid, otherwise automatic fallback to `Embedded` — ZERO network).
 pub fn load_catalog(
@@ -368,7 +379,8 @@ pub fn load_catalog(
     }
 }
 
-/// Dispatches any CLI subcommand against the given `SystemBackend` and `WinDustPaths`.
+/// Dispatches any CLI subcommand in English (`Lang::En`) against the given backend and paths.
+#[cfg(test)]
 pub fn execute_command(
     command: &Commands,
     backend: &dyn SystemBackend,
@@ -376,17 +388,30 @@ pub fn execute_command(
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<(), CliError> {
+    execute_command_with_lang(command, Lang::En, backend, paths, out, input)
+}
+
+/// Dispatches any CLI subcommand with explicit language localization (`Lang::En` or `Lang::Es`).
+pub fn execute_command_with_lang(
+    command: &Commands,
+    lang: Lang,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+    input: &mut dyn BufRead,
+) -> Result<(), CliError> {
     match command {
-        Commands::Plan(args) => run_plan(args, backend, paths, out),
-        Commands::Apply(args) => run_apply(args, backend, paths, out, input),
-        Commands::Rollback(args) => run_rollback(args, backend, paths, out, input),
-        Commands::Status(args) => run_status(args, backend, paths, out),
-        Commands::Doctor(args) => run_doctor(args, backend, paths, out),
+        Commands::Plan(args) => run_plan(args, lang, backend, paths, out),
+        Commands::Apply(args) => run_apply(args, lang, backend, paths, out, input),
+        Commands::Rollback(args) => run_rollback(args, lang, backend, paths, out, input),
+        Commands::Status(args) => run_status(args, lang, backend, paths, out),
+        Commands::Doctor(args) => run_doctor(args, lang, backend, paths, out),
         Commands::Export(args) => run_export(args, backend, paths, out),
-        Commands::Catalog(args) => run_catalog(args, paths, out),
-        Commands::Upgrade(args) => run_upgrade(args, backend, paths, out),
-        Commands::DriftGuard(args) => run_drift_guard(args, backend, paths, out),
-        Commands::Maintain(args) => run_maintain(args, backend, paths, out),
+        Commands::Catalog(args) => run_catalog(args, lang, paths, out),
+        Commands::Upgrade(args) => run_upgrade(args, lang, backend, paths, out),
+        Commands::DriftGuard(args) => run_drift_guard(args, lang, backend, paths, out),
+        Commands::Maintain(args) => run_maintain(args, lang, backend, paths, out),
+        Commands::Unattend(args) => run_unattend(args, lang, out),
     }
 }
 
@@ -406,6 +431,7 @@ fn resolve_plan_source(
 
 pub fn run_plan(
     args: &PlanArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
@@ -422,6 +448,9 @@ pub fn run_plan(
         &PlanOptions {
             skip_restore_point: false,
             allow_tier1: args.allow_tier1,
+            power_scheme: args.power_scheme,
+            dns_preset: args.dns,
+            app_presets: args.presets.clone(),
         },
     )?;
     let preflight = engine.preflight(
@@ -437,17 +466,19 @@ pub fn run_plan(
         return Ok(());
     }
 
-    render_plan_text(&plan, &preflight, out)?;
+    render_plan_text(&plan, &preflight, lang, out)?;
     Ok(())
 }
 
 pub fn run_apply(
     args: &ApplyArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let loaded = load_catalog(args.catalog.as_deref(), &paths)?;
     let engine = Engine::new(backend, &loaded.catalog, paths);
     let source = resolve_plan_source(
@@ -460,6 +491,9 @@ pub fn run_apply(
         &PlanOptions {
             skip_restore_point: args.skip_restore_point,
             allow_tier1: args.allow_tier1,
+            power_scheme: args.power_scheme,
+            dns_preset: args.dns,
+            app_presets: args.presets.clone(),
         },
     )?;
 
@@ -472,7 +506,7 @@ pub fn run_apply(
                 ..PreflightOptions::default()
             },
         );
-        render_plan_text(&plan, &preview_preflight, out)?;
+        render_plan_text(&plan, &preview_preflight, lang, out)?;
         if preview_preflight.has_blocking() {
             return Err(CoreError::PreflightBlocked(Box::new(preview_preflight)).into());
         }
@@ -482,7 +516,7 @@ pub fn run_apply(
             plan.steps.len()
         );
         if !prompt_yes_no(&prompt, out, input)? {
-            write_line(out, "Apply cancelled by user (0 changes made).")?;
+            write_line(out, s.cli_apply_cancelled)?;
             return Ok(());
         }
     }
@@ -495,7 +529,7 @@ pub fn run_apply(
     };
 
     let report = engine.apply(&plan, &options)?;
-    render_apply_report(&report, out)?;
+    render_apply_report(&report, lang, out)?;
 
     // Post-apply interactive prompt for default apps:
     // NEVER auto-open, NEVER prompt in --dry-run or --non-interactive.
@@ -523,36 +557,39 @@ pub fn run_apply(
 
 pub fn run_rollback(
     args: &RollbackArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let loaded = load_catalog(None, &paths)?;
     let engine = Engine::new(backend, &loaded.catalog, paths);
     let target = args.target();
 
     if !args.dry_run && !args.yes {
         let preview = engine.rollback(target.clone(), true)?;
-        render_rollback_report(&preview, out)?;
+        render_rollback_report(&preview, lang, out)?;
         let prompt = format!(
             "Proceed to roll back {} session(s) ({} action(s))? [y/N]: ",
             preview.reverted_sessions.len(),
             preview.actions.len()
         );
         if !prompt_yes_no(&prompt, out, input)? {
-            write_line(out, "Rollback cancelled by user (0 changes made).")?;
+            write_line(out, s.cli_rollback_cancelled)?;
             return Ok(());
         }
     }
 
     let report = engine.rollback(target, args.dry_run)?;
-    render_rollback_report(&report, out)?;
+    render_rollback_report(&report, lang, out)?;
     Ok(())
 }
 
 pub fn run_status(
     args: &StatusArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
@@ -584,6 +621,7 @@ pub fn run_status(
         loaded.fallback_reason.as_deref(),
         &live_state_summary,
         &drift_guard,
+        lang,
         out,
     )?;
     Ok(())
@@ -591,6 +629,7 @@ pub fn run_status(
 
 pub fn run_doctor(
     args: &DoctorArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
@@ -604,14 +643,14 @@ pub fn run_doctor(
             write_json(out, &fix_report)?;
             return Ok(());
         }
-        render_doctor_fix_report(&fix_report, out)?;
+        render_doctor_fix_report(&fix_report, lang, out)?;
     } else {
         let report = engine.doctor()?;
         if args.json {
             write_json(out, &report)?;
             return Ok(());
         }
-        render_doctor_report(&report, out)?;
+        render_doctor_report(&report, lang, out)?;
     }
 
     Ok(())
@@ -667,6 +706,9 @@ pub fn run_export(
                 &PlanOptions {
                     skip_restore_point: true,
                     allow_tier1: args.allow_tier1,
+                    power_scheme: args.power_scheme,
+                    dns_preset: args.dns,
+                    app_presets: args.presets.clone(),
                 },
             )?;
             let plan = if base_plan.requires_admin {
@@ -675,6 +717,9 @@ pub fn run_export(
                     &PlanOptions {
                         skip_restore_point: false,
                         allow_tier1: args.allow_tier1,
+                        power_scheme: args.power_scheme,
+                        dns_preset: args.dns,
+                        app_presets: args.presets.clone(),
                     },
                 )?
             } else {
@@ -710,17 +755,19 @@ pub fn run_export(
 
 pub fn run_catalog(
     args: &CatalogArgs,
+    lang: Lang,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     match &args.command {
-        CatalogCommands::Status(status_args) => run_catalog_status(status_args, &paths, out),
-        CatalogCommands::Sync(sync_args) => run_catalog_sync(sync_args, &paths, out),
+        CatalogCommands::Status(status_args) => run_catalog_status(status_args, lang, &paths, out),
+        CatalogCommands::Sync(sync_args) => run_catalog_sync(sync_args, lang, &paths, out),
     }
 }
 
 pub fn run_catalog_status(
     args: &CatalogStatusArgs,
+    lang: Lang,
     paths: &WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -745,15 +792,17 @@ pub fn run_catalog_status(
         return Ok(());
     }
 
-    render_catalog_status(&output, out)?;
+    render_catalog_status(&output, lang, out)?;
     Ok(())
 }
 
 pub fn run_catalog_sync(
     args: &CatalogSyncArgs,
+    lang: Lang,
     paths: &WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let mut config = CatalogSyncConfig::default();
     if let Some(url) = &args.url {
         config.catalog_url = url.clone();
@@ -779,7 +828,7 @@ pub fn run_catalog_sync(
         return Ok(());
     }
 
-    write_line(out, "WinDust Catalog Sync Succeeded")?;
+    write_line(out, s.header_catalog_sync)?;
     write_line(out, "==================================================")?;
     write_line(
         out,
@@ -805,6 +854,7 @@ pub fn run_catalog_sync(
 
 pub fn run_upgrade(
     args: &UpgradeArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
@@ -822,35 +872,38 @@ pub fn run_upgrade(
         return Ok(());
     }
 
-    render_upgrade_report(&report, out)?;
+    render_upgrade_report(&report, lang, out)?;
     Ok(())
 }
 
 pub fn run_drift_guard(
     args: &DriftGuardArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     match &args.command {
         DriftGuardCommands::Install(install_args) => {
-            run_drift_guard_install(install_args, backend, paths, out)
+            run_drift_guard_install(install_args, lang, backend, paths, out)
         }
         DriftGuardCommands::Remove(remove_args) => {
-            run_drift_guard_remove(remove_args, backend, paths, out)
+            run_drift_guard_remove(remove_args, lang, backend, paths, out)
         }
         DriftGuardCommands::Status(status_args) => {
-            run_drift_guard_status(status_args, backend, paths, out)
+            run_drift_guard_status(status_args, lang, backend, paths, out)
         }
     }
 }
 
 fn run_drift_guard_install(
     args: &DriftGuardInstallArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let loaded = load_catalog(None, &paths)?;
     let engine = Engine::new(backend, &loaded.catalog, paths);
     let windust_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("windust.exe"));
@@ -865,7 +918,7 @@ fn run_drift_guard_install(
         return Ok(());
     }
 
-    write_line(out, "WinDust Drift Guard Installed")?;
+    write_line(out, s.cli_drift_guard_installed)?;
     write_line(out, "==================================================")?;
     render_drift_guard_status_fields(&status, Some(config.trigger.as_str()), out)?;
     Ok(())
@@ -873,10 +926,12 @@ fn run_drift_guard_install(
 
 fn run_drift_guard_remove(
     args: &DriftGuardRemoveArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let loaded = load_catalog(None, &paths)?;
     let engine = Engine::new(backend, &loaded.catalog, paths);
     let status = engine.disable_drift_guard()?;
@@ -886,7 +941,7 @@ fn run_drift_guard_remove(
         return Ok(());
     }
 
-    write_line(out, "WinDust Drift Guard Removed")?;
+    write_line(out, s.cli_drift_guard_removed)?;
     write_line(out, "==================================================")?;
     render_drift_guard_status_fields(&status, None, out)?;
     Ok(())
@@ -894,10 +949,12 @@ fn run_drift_guard_remove(
 
 fn run_drift_guard_status(
     args: &DriftGuardStatusArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     let loaded = load_catalog(None, &paths)?;
     let engine = Engine::new(backend, &loaded.catalog, paths);
     let status = engine.drift_guard_status()?;
@@ -907,7 +964,7 @@ fn run_drift_guard_status(
         return Ok(());
     }
 
-    write_line(out, "WinDust Drift Guard Status")?;
+    write_line(out, s.cli_drift_guard_status)?;
     write_line(out, "==================================================")?;
     render_drift_guard_status_fields(&status, None, out)?;
     Ok(())
@@ -915,17 +972,19 @@ fn run_drift_guard_status(
 
 pub fn run_maintain(
     args: &MaintainArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     if args.action == MaintainAction::List {
         let tasks = Engine::maintenance_tasks();
         if args.json {
             write_json(out, &MaintainListOutput { tasks })?;
             return Ok(());
         }
-        render_maintenance_list(&tasks, out)?;
+        render_maintenance_list(&tasks, lang, out)?;
         return Ok(());
     }
 
@@ -953,10 +1012,14 @@ pub fn run_maintain(
         return Ok(());
     }
 
-    let dry_tag = if args.dry_run { " [DRY-RUN]" } else { "" };
+    let dry_tag = if args.dry_run {
+        format!(" {}", s.cli_dry_run_tag)
+    } else {
+        String::new()
+    };
     write_line(
         out,
-        &format!("WinDust Maintain — {}{dry_tag}", task.title()),
+        &format!("WinDust {} — {}{dry_tag}", s.nav_maintenance, task.title()),
     )?;
     write_line(out, "==================================================")?;
     let result = engine.run_maintenance_task(task, args.dry_run, &cancel, &mut |ev| {
@@ -977,12 +1040,116 @@ pub fn run_maintain(
                 .exit_code
                 .map_or_else(|| "<none>".to_owned(), |c| c.to_string()),
             if result.reboot_recommended {
-                "yes"
+                s.cli_yes
             } else {
-                "no"
+                s.cli_no
             }
         ),
     )?;
+    Ok(())
+}
+
+pub fn run_unattend(args: &UnattendArgs, lang: Lang, out: &mut dyn Write) -> Result<(), CliError> {
+    match &args.command {
+        UnattendCommands::Generate(gen_args) => run_unattend_generate(gen_args, lang, out),
+    }
+}
+
+pub fn run_unattend_generate(
+    args: &UnattendGenerateArgs,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
+    let config = args
+        .to_config()
+        .map_err(|msg| CliError::new(ExitCode::ValidationOrPlanError, msg))?;
+    let to_stdout = args.output == Path::new("-");
+
+    let xml = if to_stdout {
+        generate_autounattend_xml(&config)?
+    } else {
+        write_autounattend_xml(&config, &args.output)?
+    };
+
+    if args.json {
+        write_json(
+            out,
+            &UnattendGenerateOutput {
+                output_path: if to_stdout {
+                    None
+                } else {
+                    Some(args.output.clone())
+                },
+                bytes: xml.len(),
+                config,
+                xml,
+            },
+        )?;
+        return Ok(());
+    }
+
+    if to_stdout {
+        write!(out, "{xml}").map_err(io_err)?;
+        return Ok(());
+    }
+
+    write_line(out, s.cli_unattend_header)?;
+    write_line(out, "==================================================")?;
+    write_line(out, s.unattend_generated_ok)?;
+    write_line(
+        out,
+        &format!("  {}: {}", s.unattend_output_path, args.output.display()),
+    )?;
+    write_line(
+        out,
+        &format!("  {}: {}", s.unattend_username, config.username),
+    )?;
+    write_line(
+        out,
+        &format!("  {}: {}", s.unattend_computer_name, config.computer_name),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "  {}: {} | {}: {} | {}: {}",
+            s.unattend_ui_language,
+            config.ui_language,
+            s.unattend_input_locale,
+            config.input_locale,
+            s.unattend_time_zone,
+            config.time_zone
+        ),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "  LabConfig bypass: {}",
+            if config.bypass_hw_checks {
+                s.cli_yes
+            } else {
+                s.cli_no
+            }
+        ),
+    )?;
+    let source_summary = match &config.windust_source {
+        UnattendWindustSource::EmbeddedProfile { profile_id } => {
+            format!("{} ({profile_id})", s.unattend_source_usb)
+        }
+        UnattendWindustSource::Sha256Url {
+            url, profile_id, ..
+        } => format!(
+            "{} ({url}, profile={})",
+            s.unattend_source_url,
+            profile_id.as_deref().unwrap_or("safe-debloat")
+        ),
+        UnattendWindustSource::None => s.unattend_source_none.to_owned(),
+    };
+    write_line(
+        out,
+        &format!("  {}: {source_summary}", s.unattend_source_label),
+    )?;
+    write_line(out, &format!("  Bytes: {}", xml.len()))?;
     Ok(())
 }
 
@@ -1020,40 +1187,51 @@ fn io_err(err: std::io::Error) -> CliError {
 fn render_plan_text(
     plan: &ExecutionPlan,
     preflight: &PreflightReport,
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     write_line(
         out,
-        &format!("WinDust Execution Plan — {}", plan.profile_name),
+        &format!("{} — {}", s.cli_plan_header, plan.profile_name),
     )?;
     write_line(out, "==================================================")?;
     write_line(
         out,
         &format!(
-            "Apps: {} | Optimizations: {} | Steps: {} | Requires Admin: {} | Tier 1: {} | Suggests Default Apps: {}",
+            "Apps: {} | {}: {} | Steps: {} | Requires Admin: {} | Tier 1: {} | Suggests Default Apps: {}",
             plan.apps.len(),
+            s.header_optimizations,
             plan.optimizations.len(),
             plan.steps.len(),
-            if plan.requires_admin { "yes" } else { "no" },
-            if plan.has_tier1_steps { "yes" } else { "no" },
-            if plan.suggests_default_apps {
-                "yes"
+            if plan.requires_admin {
+                s.cli_yes
             } else {
-                "no"
+                s.cli_no
+            },
+            if plan.has_tier1_steps {
+                s.cli_yes
+            } else {
+                s.cli_no
+            },
+            if plan.suggests_default_apps {
+                s.cli_yes
+            } else {
+                s.cli_no
             },
         ),
     )?;
 
     if !plan.warnings.is_empty() {
-        write_line(out, "\nWarnings:")?;
+        write_line(out, &format!("\n{}", s.cli_warnings))?;
         for w in &plan.warnings {
             write_line(out, &format!("  [WARN] {w}"))?;
         }
     }
 
-    write_line(out, "\nPlanned Steps:")?;
+    write_line(out, &format!("\n{}", s.cli_planned_steps))?;
     if plan.steps.is_empty() {
-        write_line(out, "  (none)")?;
+        write_line(out, &format!("  {}", s.cli_none))?;
     } else {
         for (idx, step) in plan.steps.iter().enumerate() {
             let tier1_tag = if step.is_tier1() { " [TIER 1]" } else { "" };
@@ -1075,15 +1253,17 @@ fn render_plan_text(
         }
     }
 
-    render_preflight_section(preflight, out)?;
+    render_preflight_section(preflight, lang, out)?;
     Ok(())
 }
 
 fn render_preflight_section(
     preflight: &PreflightReport,
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    write_line(out, "\nPre-Flight Checks:")?;
+    let s = i18n::strings(lang);
+    write_line(out, &format!("\n{}", s.cli_preflight_checks))?;
     for check in &preflight.checks {
         let badge = match check.severity {
             CheckSeverity::Ok => "[OK]   ",
@@ -1098,16 +1278,21 @@ fn render_preflight_section(
     Ok(())
 }
 
-fn render_apply_report(report: &ApplyReport, out: &mut dyn Write) -> Result<(), CliError> {
+fn render_apply_report(
+    report: &ApplyReport,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     if report.dry_run {
         write_line(
             out,
             &format!(
-                "[DRY-RUN] Preview for profile '{}' (0 OS mutations, 0 journal files written)",
-                report.plan.profile_name
+                "{} Preview for profile '{}' (0 OS mutations, 0 journal files written)",
+                s.cli_dry_run_tag, report.plan.profile_name
             ),
         )?;
-        render_plan_text(&report.plan, &report.preflight, out)?;
+        render_plan_text(&report.plan, &report.preflight, lang, out)?;
         return Ok(());
     }
 
@@ -1149,7 +1334,7 @@ fn render_apply_report(report: &ApplyReport, out: &mut dyn Write) -> Result<(), 
         )?;
     }
     if !report.warnings.is_empty() {
-        write_line(out, "  Warnings:")?;
+        write_line(out, &format!("  {}", s.cli_warnings))?;
         for w in &report.warnings {
             write_line(out, &format!("    - {w}"))?;
         }
@@ -1157,12 +1342,22 @@ fn render_apply_report(report: &ApplyReport, out: &mut dyn Write) -> Result<(), 
     Ok(())
 }
 
-fn render_rollback_report(report: &RollbackReport, out: &mut dyn Write) -> Result<(), CliError> {
-    let prefix = if report.dry_run { "[DRY-RUN] " } else { "" };
+fn render_rollback_report(
+    report: &RollbackReport,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
+    let prefix = if report.dry_run {
+        format!("{} ", s.cli_dry_run_tag)
+    } else {
+        String::new()
+    };
     write_line(
         out,
         &format!(
-            "{prefix}Rollback summary — {} session(s), {} action(s)",
+            "{prefix}{} — {} session(s), {} action(s)",
+            s.cli_rollback_summary,
             report.reverted_sessions.len(),
             report.actions.len()
         ),
@@ -1198,9 +1393,11 @@ fn render_status_report(
     catalog_fallback_reason: Option<&str>,
     live_state: &LiveStateSummary,
     drift_guard: &DriftGuardStatus,
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    write_line(out, "WinDust Status")?;
+    let s = i18n::strings(lang);
+    write_line(out, s.header_status)?;
     write_line(out, "==================================================")?;
     write_line(out, &format!("Home:    {}", report.paths.home.display()))?;
     write_line(out, &format!("Apps:    {}", report.paths.apps.display()))?;
@@ -1225,26 +1422,35 @@ fn render_status_report(
     write_line(
         out,
         &format!(
-            "\nLive State ({} optimizations): DEFAULT={} | WINDUST={} | CUSTOM={} | DRIFTED={}",
+            "\n{} ({} optimizations): {}={} | {}={} | {}={} | {}={}",
+            s.cli_live_state,
             live_state.total,
+            s.live_default,
             live_state.windows_default,
+            s.live_windust,
             live_state.windust_applied,
+            s.live_custom,
             live_state.user_custom,
+            s.live_drifted,
             live_state.drifted
         ),
     )?;
 
-    render_preflight_section(&report.preflight, out)?;
+    render_preflight_section(&report.preflight, lang, out)?;
 
     write_line(
         out,
-        &format!("\nActive Sessions ({}):", report.active_sessions.len()),
+        &format!(
+            "\n{} ({}):",
+            s.cli_active_sessions,
+            report.active_sessions.len()
+        ),
     )?;
     if report.active_sessions.is_empty() {
-        write_line(out, "  (none)")?;
+        write_line(out, &format!("  {}", s.cli_none))?;
     } else {
-        for s in &report.active_sessions {
-            let parent = s
+        for sess in &report.active_sessions {
+            let parent = sess
                 .parent_apply_session_id
                 .as_deref()
                 .map(|p| format!(" (parent: {p})"))
@@ -1253,11 +1459,11 @@ fn render_status_report(
                 out,
                 &format!(
                     "  - [{}] {} | {} | {} | {} entries{}",
-                    format_session_kind(s.session_kind),
-                    s.id,
-                    s.profile_name,
-                    format_session_status(s.status),
-                    s.entry_count,
+                    format_session_kind(sess.session_kind),
+                    sess.id,
+                    sess.profile_name,
+                    format_session_status(sess.status),
+                    sess.entry_count,
                     parent
                 ),
             )?;
@@ -1266,10 +1472,10 @@ fn render_status_report(
 
     write_line(
         out,
-        &format!("\nManaged Applications ({}):", report.managed_apps.len()),
+        &format!("\n{} ({}):", s.cli_managed_apps, report.managed_apps.len()),
     )?;
     if report.managed_apps.is_empty() {
-        write_line(out, "  (none)")?;
+        write_line(out, &format!("  {}", s.cli_none))?;
     } else {
         for app in &report.managed_apps {
             let pre = if app.preexisting {
@@ -1292,18 +1498,22 @@ fn render_status_report(
 
     write_line(
         out,
-        &format!("\nJournal History ({} total):", report.history.len()),
+        &format!(
+            "\n{} ({} total):",
+            s.cli_journal_history,
+            report.history.len()
+        ),
     )?;
-    for s in report.history.iter().rev().take(10) {
+    for sess in report.history.iter().rev().take(10) {
         write_line(
             out,
             &format!(
                 "  - [{}] {} | {} | {} | {}",
-                format_session_kind(s.session_kind),
-                s.created_at.format("%Y-%m-%d %H:%M UTC"),
-                s.profile_name,
-                format_session_status(s.status),
-                s.id
+                format_session_kind(sess.session_kind),
+                sess.created_at.format("%Y-%m-%d %H:%M UTC"),
+                sess.profile_name,
+                format_session_status(sess.status),
+                sess.id
             ),
         )?;
     }
@@ -1312,9 +1522,11 @@ fn render_status_report(
 
 fn render_catalog_status(
     status: &CatalogStatusOutput,
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    write_line(out, "WinDust Catalog Status (offline, zero network)")?;
+    let s = i18n::strings(lang);
+    write_line(out, s.header_catalog_status)?;
     write_line(out, "==================================================")?;
     write_line(
         out,
@@ -1378,49 +1590,63 @@ pub fn format_trust_state(trust: &CatalogTrustState) -> String {
     }
 }
 
-fn render_doctor_report(report: &DoctorReport, out: &mut dyn Write) -> Result<(), CliError> {
+fn render_doctor_report(
+    report: &DoctorReport,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     write_line(
         out,
         &format!(
-            "WinDust Doctor — checked {} active session(s)",
-            report.checked_sessions
+            "WinDust {} — checked {} active session(s)",
+            s.nav_doctor, report.checked_sessions
         ),
     )?;
     write_line(out, "==================================================")?;
     if report.is_clean() {
-        write_line(out, "Status: CLEAN (0 drift items detected)")?;
+        write_line(out, s.cli_doctor_clean)?;
         return Ok(());
     }
     write_line(
         out,
         &format!(
-            "Status: DRIFT DETECTED ({} item(s), requires Admin to fix: {})",
+            "{} ({} item(s), requires Admin to fix: {})",
+            s.cli_doctor_drift,
             report.drift_count(),
             if report.requires_admin_to_fix {
-                "yes"
+                s.cli_yes
             } else {
-                "no"
+                s.cli_no
             }
         ),
     )?;
     for item in &report.items {
         write_line(out, &format!("  - {}", describe_drift_item(item)))?;
     }
-    write_line(
-        out,
-        "\nRun `windust doctor --fix` to repair drifted items transactionally.",
-    )?;
+    write_line(out, &format!("\n{}", s.cli_doctor_fix_hint))?;
     Ok(())
 }
 
-fn render_doctor_fix_report(fix: &DoctorFixReport, out: &mut dyn Write) -> Result<(), CliError> {
+fn render_doctor_fix_report(
+    fix: &DoctorFixReport,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
     if fix.dry_run {
-        write_line(out, "[DRY-RUN] Doctor repair preview (0 OS mutations):")?;
-        render_doctor_report(&fix.report, out)?;
+        write_line(
+            out,
+            &format!(
+                "{} Doctor repair preview (0 OS mutations):",
+                s.cli_dry_run_tag
+            ),
+        )?;
+        render_doctor_report(&fix.report, lang, out)?;
         return Ok(());
     }
     if fix.report.is_clean() {
-        write_line(out, "Doctor: system is already clean (0 repairs needed).")?;
+        write_line(out, s.cli_doctor_already_clean)?;
         return Ok(());
     }
     write_line(
@@ -1440,9 +1666,18 @@ fn render_doctor_fix_report(fix: &DoctorFixReport, out: &mut dyn Write) -> Resul
     Ok(())
 }
 
-fn render_upgrade_report(report: &UpgradeReport, out: &mut dyn Write) -> Result<(), CliError> {
-    let prefix = if report.dry_run { "[DRY-RUN] " } else { "" };
-    write_line(out, &format!("{prefix}WinDust Managed App Upgrade"))?;
+fn render_upgrade_report(
+    report: &UpgradeReport,
+    lang: Lang,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let s = i18n::strings(lang);
+    let prefix = if report.dry_run {
+        format!("{} ", s.cli_dry_run_tag)
+    } else {
+        String::new()
+    };
+    write_line(out, &format!("{prefix}{}", s.header_upgrade))?;
     write_line(out, "==================================================")?;
     write_line(
         out,
@@ -1525,9 +1760,11 @@ fn render_drift_guard_status_fields(
 
 fn render_maintenance_list(
     tasks: &[MaintenanceTaskInfo],
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    write_line(out, "WinDust Maintenance Tasks")?;
+    let s = i18n::strings(lang);
+    write_line(out, s.cli_maintain_tasks)?;
     write_line(out, "==================================================")?;
     for task in tasks {
         let admin = if task.requires_admin { " [ADMIN]" } else { "" };
@@ -1542,10 +1779,7 @@ fn render_maintenance_list(
         )?;
         write_line(out, &format!("    {}", task.description))?;
     }
-    write_line(
-        out,
-        "\nRun `windust maintain <action> [--dry-run] [--json]` to execute a task.",
-    )?;
+    write_line(out, &format!("\n{}", s.cli_maintain_hint))?;
     Ok(())
 }
 
@@ -1649,6 +1883,25 @@ pub fn describe_plan_step(step: &PlanStep) -> String {
             run_value_name,
             ..
         } => format!("Autostart HKCU\\Run\\{run_value_name} ({app_id})"),
+        PlanStep::SetPowerScheme { preset } => {
+            format!("[Power Scheme] {} ({})", preset.title(), preset.guid())
+        }
+        PlanStep::SetDns { preset } => {
+            let detail = if preset.ipv4_servers().is_empty() {
+                "DHCP".to_owned()
+            } else {
+                preset.ipv4_servers().join(", ")
+            };
+            format!("[DNS] {} ({detail})", preset.title())
+        }
+        PlanStep::ApplyAppPreset {
+            preset,
+            config_path,
+        } => format!(
+            "[App Preset] {} -> {}",
+            preset.title(),
+            config_path.display()
+        ),
     }
 }
 
@@ -1732,6 +1985,45 @@ pub fn describe_drift_item(item: &DriftItem) -> String {
         } => format!(
             "[Optional Feature] {feature_name} ({optimization_id}) — expected enabled={expected_enabled}, actual enabled={actual_enabled} [TIER 1]{admin}"
         ),
+        DriftItem::PowerScheme {
+            expected_guid,
+            actual_guid,
+            optimization_id,
+            ..
+        } => format!(
+            "[Power Scheme] ({optimization_id}) — expected {expected_guid}, actual {actual_guid}{admin}"
+        ),
+        DriftItem::Dns {
+            interface_name,
+            expected_preset,
+            actual,
+            optimization_id,
+            ..
+        } => {
+            let actual_desc = if actual.is_dhcp {
+                "dhcp".to_owned()
+            } else {
+                actual.servers.join(", ")
+            };
+            format!(
+                "[DNS] {interface_name} ({optimization_id}) — expected {}, actual {actual_desc}{admin}",
+                expected_preset.as_str()
+            )
+        }
+        DriftItem::AppPreset {
+            app_id,
+            config_path,
+            missing,
+            ..
+        } => format!(
+            "[App Preset] {app_id} ({}) — {}{admin}",
+            config_path.display(),
+            if *missing {
+                "config file missing"
+            } else {
+                "config file modified"
+            }
+        ),
     }
 }
 
@@ -1804,6 +2096,9 @@ mod tests {
             profile_file: None,
             catalog: None,
             allow_tier1: false,
+            power_scheme: None,
+            dns: None,
+            presets: vec![],
             json: true,
         });
 
@@ -1901,6 +2196,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -1927,6 +2225,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: false,
                 yes: true,
             }),
@@ -1953,6 +2254,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: false,
                 yes: true,
             }),
@@ -1983,6 +2287,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2013,6 +2320,9 @@ mod tests {
                 format: ExportFormat::Toml,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             test_paths(&tmp),
@@ -2034,6 +2344,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2116,6 +2429,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2148,6 +2464,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2204,6 +2523,9 @@ mod tests {
                 format: ExportFormat::Toml,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             test_paths(&tmp),
@@ -2234,6 +2556,9 @@ mod tests {
                 profile_file: Some(exported),
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 json: false,
             }),
             &backend,
@@ -2295,6 +2620,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2472,6 +2800,9 @@ mod tests {
                 format: ExportFormat::PowerShell,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             paths.clone(),
@@ -2506,6 +2837,9 @@ mod tests {
                 format: ExportFormat::PowerShell,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             paths.clone(),
@@ -2539,6 +2873,9 @@ mod tests {
                 format: ExportFormat::PowerShell,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             paths,
@@ -2587,6 +2924,9 @@ mod tests {
                 profile_file: Some(profile_path.clone()),
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 json: false,
             }),
             &backend,
@@ -2615,6 +2955,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2635,6 +2978,9 @@ mod tests {
                 format: ExportFormat::PowerShell,
                 catalog: None,
                 allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             paths.clone(),
@@ -2652,6 +2998,9 @@ mod tests {
                 profile_file: Some(profile_path.clone()),
                 catalog: None,
                 allow_tier1: true,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 json: false,
             }),
             &backend,
@@ -2678,6 +3027,9 @@ mod tests {
                 format: ExportFormat::PowerShell,
                 catalog: None,
                 allow_tier1: true,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
             }),
             &backend,
             paths,
@@ -2727,6 +3079,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: true,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -2767,6 +3122,9 @@ mod tests {
                 skip_restore_point: true,
                 force_pending_reboot: false,
                 allow_tier1: true,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
                 non_interactive: true,
                 yes: true,
             }),
@@ -3043,5 +3401,372 @@ mod tests {
                 .unwrap_or("")
                 .contains("Administrator")
         );
+    }
+
+    #[test]
+    fn lang_en_and_lang_es_localize_cli_headers_and_summaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Status in EN vs ES
+        let mut status_en = Vec::new();
+        execute_command_with_lang(
+            &Commands::Status(StatusArgs { json: false }),
+            Lang::En,
+            &backend,
+            paths.clone(),
+            &mut status_en,
+            &mut input,
+        )
+        .expect("status en");
+        let en_text = String::from_utf8(status_en).unwrap();
+        assert!(en_text.contains("WinDust Status"));
+        assert!(en_text.contains("Active Sessions"));
+        assert!(en_text.contains("Live State"));
+
+        let mut status_es = Vec::new();
+        execute_command_with_lang(
+            &Commands::Status(StatusArgs { json: false }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut status_es,
+            &mut input,
+        )
+        .expect("status es");
+        let es_text = String::from_utf8(status_es).unwrap();
+        assert!(es_text.contains("Estado de WinDust"));
+        assert!(es_text.contains("Sesiones activas"));
+        assert!(es_text.contains("Estado en vivo"));
+        assert!(es_text.contains("PREDET.="));
+
+        // 2. Plan & Doctor & Maintain list in ES
+        let mut plan_es = Vec::new();
+        execute_command_with_lang(
+            &Commands::Plan(PlanArgs {
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                catalog: None,
+                allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
+                json: false,
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut plan_es,
+            &mut input,
+        )
+        .expect("plan es");
+        let plan_es_text = String::from_utf8(plan_es).unwrap();
+        assert!(plan_es_text.contains("Plan de ejecucion de WinDust"));
+        assert!(plan_es_text.contains("Pasos planificados:"));
+        assert!(plan_es_text.contains("Verificaciones previas:"));
+
+        let mut doctor_es = Vec::new();
+        execute_command_with_lang(
+            &Commands::Doctor(DoctorArgs {
+                fix: false,
+                dry_run: false,
+                json: false,
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut doctor_es,
+            &mut input,
+        )
+        .expect("doctor es");
+        let doctor_es_text = String::from_utf8(doctor_es).unwrap();
+        assert!(doctor_es_text.contains("Estado: LIMPIO"));
+
+        let mut maint_es = Vec::new();
+        execute_command_with_lang(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::List,
+                dry_run: false,
+                json: false,
+            }),
+            Lang::Es,
+            &backend,
+            paths,
+            &mut maint_es,
+            &mut input,
+        )
+        .expect("maintain list es");
+        let maint_es_text = String::from_utf8(maint_es).unwrap();
+        assert!(maint_es_text.contains("Tareas de mantenimiento de WinDust"));
+    }
+
+    #[test]
+    fn unattend_generate_supports_file_stdout_json_es_and_rejects_invalid_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Default offline USB mode written to file in Spanish
+        let xml_path = tmp.path().join("autounattend.xml");
+        let mut es_out = Vec::new();
+        execute_command_with_lang(
+            &Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(UnattendGenerateArgs {
+                    profile: "safe-debloat".to_owned(),
+                    output: xml_path.clone(),
+                    username: "Alex".to_owned(),
+                    computer_name: "WINDUST-LAB".to_owned(),
+                    ui_language: "es-ES".to_owned(),
+                    input_locale: "es-ES".to_owned(),
+                    time_zone: "Romance Standard Time".to_owned(),
+                    bypass_hw_checks: true,
+                    windust_url: None,
+                    windust_sha256: None,
+                    no_windust: false,
+                    json: false,
+                }),
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut es_out,
+            &mut input,
+        )
+        .expect("unattend generate to file should succeed");
+        assert!(xml_path.is_file());
+        let summary_es = String::from_utf8(es_out).unwrap();
+        assert!(summary_es.contains("Generador Unattend de WinDust"));
+        assert!(summary_es.contains("autounattend.xml generado correctamente"));
+        let disk_xml = fs::read_to_string(&xml_path).unwrap();
+        assert!(disk_xml.contains("<unattend"));
+        assert!(disk_xml.contains("windowsPE"));
+        assert!(disk_xml.contains("specialize"));
+        assert!(disk_xml.contains("oobeSystem"));
+        assert!(disk_xml.contains("BypassTPMCheck"));
+        assert!(disk_xml.contains("safe-debloat"));
+
+        // 2. Online SHA-256 mode with `--output -` and `--json`
+        let sha = "a".repeat(64);
+        let mut json_out = Vec::new();
+        execute_command_with_lang(
+            &Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(UnattendGenerateArgs {
+                    profile: "stable".to_owned(),
+                    output: PathBuf::from("-"),
+                    username: "User".to_owned(),
+                    computer_name: "WINDUST-PC".to_owned(),
+                    ui_language: "en-US".to_owned(),
+                    input_locale: "en-US".to_owned(),
+                    time_zone: "UTC".to_owned(),
+                    bypass_hw_checks: false,
+                    windust_url: Some(
+                        "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe"
+                            .to_owned(),
+                    ),
+                    windust_sha256: Some(sha.clone()),
+                    no_windust: false,
+                    json: true,
+                }),
+            }),
+            Lang::En,
+            &backend,
+            paths.clone(),
+            &mut json_out,
+            &mut input,
+        )
+        .expect("unattend generate --json should succeed");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out).expect("valid unattend json");
+        assert!(parsed["output_path"].is_null());
+        assert!(parsed["bytes"].as_u64().unwrap() > 100);
+        let xml_str = parsed["xml"].as_str().unwrap();
+        assert!(xml_str.contains(&sha));
+        assert!(xml_str.contains("Get-FileHash"));
+        assert!(!xml_str.contains("BypassTPMCheck"));
+
+        // 3. Invalid username or non-GitHub URL must be rejected cleanly
+        let mut bad_out = Vec::new();
+        let err = execute_command(
+            &Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(UnattendGenerateArgs {
+                    profile: "safe-debloat".to_owned(),
+                    output: PathBuf::from("-"),
+                    username: "bad<user>".to_owned(),
+                    computer_name: "WINDUST-PC".to_owned(),
+                    ui_language: "en-US".to_owned(),
+                    input_locale: "en-US".to_owned(),
+                    time_zone: "UTC".to_owned(),
+                    bypass_hw_checks: false,
+                    windust_url: None,
+                    windust_sha256: None,
+                    no_windust: true,
+                    json: false,
+                }),
+            }),
+            &backend,
+            paths,
+            &mut bad_out,
+            &mut input,
+        )
+        .expect_err("invalid username must be rejected");
+        assert_eq!(err.code, ExitCode::ValidationOrPlanError);
+    }
+
+    #[test]
+    fn plan_apply_and_export_wire_power_scheme_dns_and_app_presets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_on_battery_device(true);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. `plan --json` includes SetPowerScheme, SetDns, ApplyAppPreset + battery warning
+        let mut plan_json_out = Vec::new();
+        execute_command(
+            &Commands::Plan(PlanArgs {
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                catalog: None,
+                allow_tier1: false,
+                power_scheme: Some(windust_winops::PowerSchemePreset::UltimatePerformance),
+                dns: Some(windust_winops::DnsPreset::Cloudflare),
+                presets: vec![
+                    windust_core::AppPresetId::SumatraPdf,
+                    windust_core::AppPresetId::Mpv,
+                ],
+                json: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut plan_json_out,
+            &mut input,
+        )
+        .expect("plan with power/dns/presets should succeed");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&plan_json_out).unwrap();
+        let steps = parsed["plan"]["steps"].as_array().unwrap();
+        assert!(steps.iter().any(|st| st["kind"] == "set_power_scheme"));
+        assert!(steps.iter().any(|st| st["kind"] == "set_dns"));
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|st| st["kind"] == "apply_app_preset")
+                .count(),
+            2
+        );
+        let checks = parsed["preflight"]["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["id"] == "power_battery" && c["severity"] == "warn")
+        );
+
+        // 2. Text plan describes the new steps cleanly
+        let mut plan_text_out = Vec::new();
+        execute_command(
+            &Commands::Plan(PlanArgs {
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                catalog: None,
+                allow_tier1: false,
+                power_scheme: Some(windust_winops::PowerSchemePreset::HighPerformance),
+                dns: Some(windust_winops::DnsPreset::Quad9),
+                presets: vec![windust_core::AppPresetId::WindowsTerminal],
+                json: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut plan_text_out,
+            &mut input,
+        )
+        .expect("text plan with power/dns/presets should succeed");
+        let plan_text = String::from_utf8(plan_text_out).unwrap();
+        assert!(plan_text.contains("[Power Scheme]"));
+        assert!(plan_text.contains("[DNS]"));
+        assert!(plan_text.contains("[App Preset]"));
+
+        // 3. `apply` + `rollback` with power scheme and DNS against MockSystemBackend
+        let mut apply_out = Vec::new();
+        execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: false,
+                power_scheme: Some(windust_winops::PowerSchemePreset::HighPerformance),
+                dns: Some(windust_winops::DnsPreset::Quad9),
+                presets: vec![],
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut apply_out,
+            &mut input,
+        )
+        .expect("apply with power+dns should succeed");
+        assert_eq!(
+            backend.power().active_power_scheme().unwrap(),
+            windust_winops::POWER_SCHEME_HIGH_PERFORMANCE_GUID
+        );
+        assert_eq!(
+            backend.dns().query_active_dns().unwrap().servers,
+            vec!["9.9.9.9".to_owned(), "149.112.112.112".to_owned()]
+        );
+
+        let mut rb_out = Vec::new();
+        execute_command(
+            &Commands::Rollback(RollbackArgs {
+                last: true,
+                session: None,
+                all: false,
+                dry_run: false,
+                yes: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut rb_out,
+            &mut input,
+        )
+        .expect("rollback should restore power and dns");
+        assert_eq!(
+            backend.power().active_power_scheme().unwrap(),
+            windust_winops::POWER_SCHEME_BALANCED_GUID
+        );
+        assert!(backend.dns().query_active_dns().unwrap().is_dhcp);
+
+        // 4. `export --format ps1` emits plain PowerShell for power, DNS, and presets
+        let mut ps1_out = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: PathBuf::from("-"),
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                format: ExportFormat::PowerShell,
+                catalog: None,
+                allow_tier1: false,
+                power_scheme: Some(windust_winops::PowerSchemePreset::HighPerformance),
+                dns: Some(windust_winops::DnsPreset::Cloudflare),
+                presets: vec![windust_core::AppPresetId::Mpv],
+            }),
+            &backend,
+            paths,
+            &mut ps1_out,
+            &mut input,
+        )
+        .expect("export ps1 with power/dns/presets should succeed");
+        let ps1 = String::from_utf8(ps1_out).unwrap();
+        assert!(ps1.contains("powercfg /setactive"));
+        assert!(ps1.contains("netsh interface ipv4"));
+        assert!(ps1.contains("mpv"));
     }
 }

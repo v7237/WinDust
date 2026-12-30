@@ -12,8 +12,8 @@ use windust_catalog::{
 use windust_core::{
     ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, DriftGuardConfig, DriftGuardStatus,
     Engine, ExecutionPlan, LiveStateSnapshot, PlanOptions, PlanSource, PreflightOptions,
-    PreflightReport, RollbackReport, RollbackTarget, StatusReport, UpgradeOptions, UpgradeReport,
-    WinDustPaths, export_plan_to_powershell,
+    PreflightReport, RollbackReport, RollbackTarget, StatusReport, UnattendConfig, UpgradeOptions,
+    UpgradeReport, WinDustPaths, export_plan_to_powershell, write_autounattend_xml,
 };
 use windust_winops::{
     InstallProbe, MaintenanceResult, MaintenanceTaskId, SystemBackend, WindowsEdition,
@@ -30,6 +30,7 @@ pub struct SystemSnapshot {
     pub windows_edition: Option<WindowsEdition>,
     pub elevated: Option<bool>,
     pub winget_available: bool,
+    pub is_battery_device: Option<bool>,
 }
 
 /// Commands dispatched from the UI thread to the background worker thread.
@@ -84,6 +85,10 @@ pub enum WorkerCmd {
         task: MaintenanceTaskId,
         dry_run: bool,
         cancel: Arc<AtomicBool>,
+    },
+    SaveAutounattendXml {
+        path: PathBuf,
+        config: UnattendConfig,
     },
     OpenDefaultApps,
     Shutdown,
@@ -175,6 +180,10 @@ pub enum WorkerEvent {
     MaintenanceFinished {
         task: MaintenanceTaskId,
         result: Result<MaintenanceResult, String>,
+    },
+    AutounattendXmlSaved {
+        path: PathBuf,
+        result: Result<(), String>,
     },
     DefaultAppsOpened {
         result: Result<(), String>,
@@ -284,6 +293,7 @@ fn collect_system_snapshot(backend: &dyn SystemBackend) -> SystemSnapshot {
         windows_edition: inspector.windows_edition().ok(),
         elevated: inspector.is_elevated().ok(),
         winget_available: inspector.winget_available(),
+        is_battery_device: backend.power().is_on_battery_device().ok(),
     }
 }
 
@@ -638,6 +648,17 @@ fn worker_loop(
                     &evt_tx,
                     &notifier,
                     WorkerEvent::MaintenanceFinished { task, result },
+                );
+            }
+
+            WorkerCmd::SaveAutounattendXml { path, config } => {
+                let result = write_autounattend_xml(&config, &path)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::AutounattendXmlSaved { path, result },
                 );
             }
 

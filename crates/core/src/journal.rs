@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use windust_winops::{InstalledArtifact, RegValue, RegistryKeySpec, ServiceStartType};
+use windust_winops::{
+    DnsConfig, DnsPreset, InstalledArtifact, RegValue, RegistryKeySpec, ServiceStartType,
+};
 
 use crate::error::CoreError;
 use crate::{SessionKind, SessionStatus};
@@ -142,6 +144,25 @@ pub enum JournalEntry {
         applied_enabled: bool,
         reboot_required: bool,
     },
+    PowerSchemeChange {
+        prior_guid: String,
+        applied_guid: String,
+        #[serde(default)]
+        optimization_id: String,
+    },
+    DnsChange {
+        prior: DnsConfig,
+        applied_preset: DnsPreset,
+        #[serde(default)]
+        optimization_id: String,
+    },
+    AppPresetChange {
+        app_id: String,
+        config_path: PathBuf,
+        #[serde(default)]
+        backup_path: Option<PathBuf>,
+        existed_before: bool,
+    },
 }
 
 impl JournalEntry {
@@ -153,13 +174,16 @@ impl JournalEntry {
             Self::ServiceChange { .. }
             | Self::IfeoChange { .. }
             | Self::ScheduledTaskChange { .. }
-            | Self::OptionalFeatureChange { .. } => true,
+            | Self::OptionalFeatureChange { .. }
+            | Self::DnsChange { .. } => true,
             Self::AppxRemoval {
                 prior_provisioned, ..
             } => *prior_provisioned,
             Self::PackageInstall { .. }
             | Self::AutostartChange { .. }
-            | Self::RestorePoint { .. } => false,
+            | Self::RestorePoint { .. }
+            | Self::PowerSchemeChange { .. }
+            | Self::AppPresetChange { .. } => false,
         }
     }
 }
@@ -345,5 +369,64 @@ mod tests {
         assert!(JournalStore::validate_session_id("../evil").is_err());
         assert!(JournalStore::validate_session_id("a\\b").is_err());
         assert!(JournalStore::validate_session_id("").is_err());
+    }
+
+    #[test]
+    fn v04_journal_entries_round_trip_and_stay_compatible_with_legacy_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(tmp.path().join("journal"));
+
+        // Legacy v0.1/v0.3 JSON without v0.4 variants still loads cleanly.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "id": "20260101T000000.000Z-legacy01",
+            "created_at": "2026-01-01T00:00:00Z",
+            "profile_name": "safe-debloat",
+            "session_kind": "apply",
+            "status": "applied",
+            "entries": [
+                {
+                    "kind": "restore_point",
+                    "description": "WinDust",
+                    "created": false,
+                    "reason": "cooldown"
+                }
+            ]
+        }"#;
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(
+            store.dir().join("20260101T000000.000Z-legacy01.json"),
+            legacy_json,
+        )
+        .unwrap();
+        let legacy = store.load_session("20260101T000000.000Z-legacy01").unwrap();
+        assert_eq!(legacy.schema_version, JOURNAL_SCHEMA_VERSION);
+        assert_eq!(legacy.entries.len(), 1);
+
+        // v0.4 entries serialize/deserialize losslessly under schema_version = 1.
+        let mut s = JournalSession::new("ecosystem-v04", SessionKind::Apply, None);
+        s.entries.push(JournalEntry::PowerSchemeChange {
+            prior_guid: windust_winops::POWER_SCHEME_BALANCED_GUID.to_owned(),
+            applied_guid: windust_winops::POWER_SCHEME_HIGH_PERFORMANCE_GUID.to_owned(),
+            optimization_id: "power-high-performance".to_owned(),
+        });
+        s.entries.push(JournalEntry::DnsChange {
+            prior: DnsConfig::dhcp("Ethernet"),
+            applied_preset: DnsPreset::Cloudflare,
+            optimization_id: "dns-cloudflare".to_owned(),
+        });
+        s.entries.push(JournalEntry::AppPresetChange {
+            app_id: "mpv".to_owned(),
+            config_path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\mpv\mpv.conf"),
+            backup_path: Some(PathBuf::from(
+                r"C:\Users\Demo\AppData\Local\WinDust\journal\backups\s1-mpv.conf",
+            )),
+            existed_before: true,
+        });
+        assert!(s.rollback_requires_admin());
+        store.save_atomic(&s).unwrap();
+
+        let reloaded = store.load_session(&s.id).unwrap();
+        assert_eq!(reloaded.entries, s.entries);
     }
 }

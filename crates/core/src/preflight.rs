@@ -389,6 +389,44 @@ pub fn run_preflight(
         },
     });
 
+    // 7. Battery check when applying high-draw power schemes (High Performance / Ultimate Performance).
+    if let Some(plan) = plan
+        && let Some(preset) = plan.steps.iter().find_map(|step| match step {
+            PlanStep::SetPowerScheme { preset } if preset.warns_on_battery() => Some(*preset),
+            _ => None,
+        })
+    {
+        checks.push(match backend.power().is_on_battery_device() {
+            Ok(true) => PreflightCheck {
+                id: "power_battery".to_owned(),
+                title: "Power Scheme Battery Check".to_owned(),
+                severity: CheckSeverity::Warn,
+                message: format!(
+                    "Battery-powered device (laptop/tablet) detected: power scheme '{}' may significantly increase power draw and accelerate battery drain",
+                    preset.title()
+                ),
+            },
+            Ok(false) => PreflightCheck {
+                id: "power_battery".to_owned(),
+                title: "Power Scheme Battery Check".to_owned(),
+                severity: CheckSeverity::Ok,
+                message: format!(
+                    "AC-only desktop system detected; power scheme '{}' does not impact battery life",
+                    preset.title()
+                ),
+            },
+            Err(err) => PreflightCheck {
+                id: "power_battery".to_owned(),
+                title: "Power Scheme Battery Check".to_owned(),
+                severity: CheckSeverity::Warn,
+                message: format!(
+                    "Could not detect battery presence before applying '{}': {err}",
+                    preset.title()
+                ),
+            },
+        });
+    }
+
     PreflightReport { checks }
 }
 

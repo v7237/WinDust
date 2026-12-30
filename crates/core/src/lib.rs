@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod drift_guard;
 pub mod engine;
 pub mod error;
+pub mod i18n;
 pub mod journal;
 pub mod live_state;
 pub mod maintenance;
@@ -16,9 +17,12 @@ pub mod paths;
 pub mod planner;
 pub mod prefetch;
 pub mod preflight;
+pub mod presets;
 pub mod ps1_export;
+pub mod unattend;
 pub mod upgrade;
 pub mod v03_contracts;
+pub mod v04_contracts;
 
 pub use doctor::{DoctorFixReport, DoctorReport, DriftItem, fix_drift, run_doctor};
 pub use drift_guard::{
@@ -44,11 +48,19 @@ pub use preflight::{
     CheckSeverity, DEFAULT_MIN_FREE_DISK_BYTES, MIN_WINDOWS_BUILD, PreflightCheck,
     PreflightOptions, PreflightReport, run_preflight, uac_blocking_report,
 };
+pub use presets::{
+    AppPresetSpec, PresetBaseDir, apply_app_preset, preset_spec, resolve_preset_path,
+};
 pub use ps1_export::export_plan_to_powershell;
+pub use unattend::{generate_autounattend_xml, write_autounattend_xml};
 pub use upgrade::upgrade_managed_apps;
 pub use v03_contracts::{
     DRIFT_GUARD_TASK_PATH, DriftGuardConfig, DriftGuardStatus, MaintenanceTaskInfo, UpgradeAppItem,
     UpgradeOptions, UpgradeReport, UpgradeStatus,
+};
+pub use v04_contracts::{
+    AppPresetApplyResult, AppPresetId, Lang, UnattendConfig, UnattendWindustSource,
+    escape_xml_text, validate_unattend_config,
 };
 
 /// Output format for `windust export`.

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,15 @@ pub enum WinOpsError {
 
     #[error("file is locked by a running process: {0}")]
     FileLocked(String),
+
+    #[error("power scheme operation failed: {0}")]
+    Power(String),
+
+    #[error("DNS configuration operation failed: {0}")]
+    Dns(String),
+
+    #[error("file backup/restore operation failed: {0}")]
+    FileBackup(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -617,6 +627,265 @@ pub trait MaintenanceRunner: Send + Sync {
     ) -> Result<MaintenanceResult, WinOpsError>;
 }
 
+/// Standard Windows Balanced power scheme GUID.
+pub const POWER_SCHEME_BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+/// Standard Windows High Performance power scheme GUID.
+pub const POWER_SCHEME_HIGH_PERFORMANCE_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+/// Standard Windows Power Saver power scheme GUID.
+pub const POWER_SCHEME_POWER_SAVER_GUID: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+/// Standard Windows Ultimate Performance power scheme GUID.
+pub const POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+
+/// Built-in Windows power plan presets supported by WinDust (v0.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PowerSchemePreset {
+    Balanced,
+    HighPerformance,
+    UltimatePerformance,
+    PowerSaver,
+}
+
+impl PowerSchemePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Balanced,
+        Self::HighPerformance,
+        Self::UltimatePerformance,
+        Self::PowerSaver,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::HighPerformance => "high-performance",
+            Self::UltimatePerformance => "ultimate-performance",
+            Self::PowerSaver => "power-saver",
+        }
+    }
+
+    #[must_use]
+    pub const fn guid(self) -> &'static str {
+        match self {
+            Self::Balanced => POWER_SCHEME_BALANCED_GUID,
+            Self::HighPerformance => POWER_SCHEME_HIGH_PERFORMANCE_GUID,
+            Self::UltimatePerformance => POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID,
+            Self::PowerSaver => POWER_SCHEME_POWER_SAVER_GUID,
+        }
+    }
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::HighPerformance => "High Performance",
+            Self::UltimatePerformance => "Ultimate Performance",
+            Self::PowerSaver => "Power Saver",
+        }
+    }
+
+    /// Returns `true` when this preset may increase power draw / reduce battery life on laptops.
+    #[must_use]
+    pub const fn warns_on_battery(self) -> bool {
+        matches!(self, Self::HighPerformance | Self::UltimatePerformance)
+    }
+}
+
+impl FromStr for PowerSchemePreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "balanced" | POWER_SCHEME_BALANCED_GUID => Ok(Self::Balanced),
+            "high-performance"
+            | "high_performance"
+            | "high"
+            | POWER_SCHEME_HIGH_PERFORMANCE_GUID => Ok(Self::HighPerformance),
+            "ultimate-performance"
+            | "ultimate_performance"
+            | "ultimate"
+            | POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID => Ok(Self::UltimatePerformance),
+            "power-saver" | "power_saver" | "saver" | POWER_SCHEME_POWER_SAVER_GUID => {
+                Ok(Self::PowerSaver)
+            }
+            other => Err(format!("unsupported power scheme preset '{other}'")),
+        }
+    }
+}
+
+/// Abstraction over Windows Power Schemes (`powercfg`) and battery presence (`GetSystemPowerStatus`).
+pub trait PowerOps: Send + Sync {
+    /// Returns the currently active Windows power scheme GUID (lowercase canonical format).
+    fn active_power_scheme(&self) -> Result<String, WinOpsError>;
+    /// Activates the power scheme identified by `guid`.
+    fn set_power_scheme(&self, guid: &str) -> Result<(), WinOpsError>;
+    /// Returns `true` if the host has a system battery (laptop/tablet) via `GetSystemPowerStatus`.
+    fn is_on_battery_device(&self) -> Result<bool, WinOpsError>;
+}
+
+/// Preserved or active DNS configuration for a Windows network interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    pub interface_name: String,
+    /// `true` when the interface obtains DNS servers automatically via DHCP.
+    pub is_dhcp: bool,
+    /// Ordered static DNS server addresses when `is_dhcp == false` (empty when DHCP).
+    #[serde(default)]
+    pub servers: Vec<String>,
+}
+
+impl DnsConfig {
+    #[must_use]
+    pub fn dhcp(interface_name: impl Into<String>) -> Self {
+        Self {
+            interface_name: interface_name.into(),
+            is_dhcp: true,
+            servers: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn static_servers(interface_name: impl Into<String>, servers: Vec<String>) -> Self {
+        Self {
+            interface_name: interface_name.into(),
+            is_dhcp: false,
+            servers,
+        }
+    }
+}
+
+/// Curated DNS presets supported by WinDust (v0.4), always reversible via saved [`DnsConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnsPreset {
+    Cloudflare,
+    CloudflareSecurity,
+    Quad9,
+    Mullvad,
+    NextDns,
+    AdGuard,
+    Google,
+    Dhcp,
+}
+
+impl DnsPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Cloudflare,
+        Self::CloudflareSecurity,
+        Self::Quad9,
+        Self::Mullvad,
+        Self::NextDns,
+        Self::AdGuard,
+        Self::Google,
+        Self::Dhcp,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::CloudflareSecurity => "cloudflare-security",
+            Self::Quad9 => "quad9",
+            Self::Mullvad => "mullvad",
+            Self::NextDns => "nextdns",
+            Self::AdGuard => "adguard",
+            Self::Google => "google",
+            Self::Dhcp => "dhcp",
+        }
+    }
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "Cloudflare (1.1.1.1)",
+            Self::CloudflareSecurity => "Cloudflare Malware Blocking (1.1.1.2)",
+            Self::Quad9 => "Quad9 Security (9.9.9.9)",
+            Self::Mullvad => "Mullvad DNS (194.242.2.2)",
+            Self::NextDns => "NextDNS (45.90.28.0)",
+            Self::AdGuard => "AdGuard DNS (94.140.14.14)",
+            Self::Google => "Google Public DNS (8.8.8.8)",
+            Self::Dhcp => "Automatic (DHCP)",
+        }
+    }
+
+    #[must_use]
+    pub const fn ipv4_servers(self) -> &'static [&'static str] {
+        match self {
+            Self::Cloudflare => &["1.1.1.1", "1.0.0.1"],
+            Self::CloudflareSecurity => &["1.1.1.2", "1.0.0.2"],
+            Self::Quad9 => &["9.9.9.9", "149.112.112.112"],
+            Self::Mullvad => &["194.242.2.2", "194.242.2.3"],
+            Self::NextDns => &["45.90.28.0", "45.90.30.0"],
+            Self::AdGuard => &["94.140.14.14", "94.140.15.15"],
+            Self::Google => &["8.8.8.8", "8.8.4.4"],
+            Self::Dhcp => &[],
+        }
+    }
+}
+
+impl FromStr for DnsPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cloudflare" | "1.1.1.1" => Ok(Self::Cloudflare),
+            "cloudflare-security" | "cloudflare_security" | "1.1.1.2" => {
+                Ok(Self::CloudflareSecurity)
+            }
+            "quad9" | "9.9.9.9" => Ok(Self::Quad9),
+            "mullvad" | "194.242.2.2" => Ok(Self::Mullvad),
+            "nextdns" | "next-dns" | "45.90.28.0" => Ok(Self::NextDns),
+            "adguard" | "94.140.14.14" => Ok(Self::AdGuard),
+            "google" | "8.8.8.8" => Ok(Self::Google),
+            "dhcp" | "auto" | "automatic" => Ok(Self::Dhcp),
+            other => Err(format!("unsupported DNS preset '{other}'")),
+        }
+    }
+}
+
+/// Abstraction over active Windows interface DNS inspection, preset application, and rollback.
+pub trait DnsOps: Send + Sync {
+    /// Queries the primary active network interface and whether it uses DHCP or static DNS servers.
+    fn query_active_dns(&self) -> Result<DnsConfig, WinOpsError>;
+    /// Applies a [`DnsPreset`] to `interface`.
+    fn set_dns(&self, interface: &str, preset: DnsPreset) -> Result<(), WinOpsError>;
+    /// Restores the exact prior [`DnsConfig`] (either DHCP or original static DNS server list).
+    fn restore_dns(&self, prior: &DnsConfig) -> Result<(), WinOpsError>;
+}
+
+/// Result of backing up an existing user configuration file prior to applying an app preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBackupOutcome {
+    pub existed_before: bool,
+    #[serde(default)]
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Safe, reversible user configuration file backup and write abstraction for app presets (v0.4).
+///
+/// Invariant: Existing user configuration files MUST NEVER be overwritten without creating an
+/// exact backup copy under `%LOCALAPPDATA%\WinDust\journal\backups\` first.
+pub trait FileBackupOps: Send + Sync {
+    fn file_exists(&self, path: &Path) -> Result<bool, WinOpsError>;
+    fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, WinOpsError>;
+    /// Copies `target_path` verbatim to `backup_path` when `target_path` exists.
+    fn backup_file(
+        &self,
+        target_path: &Path,
+        backup_path: &Path,
+    ) -> Result<FileBackupOutcome, WinOpsError>;
+    /// Writes `contents` atomically to `target_path`, creating parent directories as needed.
+    fn write_file_bytes(&self, target_path: &Path, contents: &[u8]) -> Result<(), WinOpsError>;
+    /// Restores `target_path` from `backup_path` when `existed_before == true`,
+    /// or deletes `target_path` when `existed_before == false`.
+    fn restore_file(
+        &self,
+        target_path: &Path,
+        backup_path: Option<&Path>,
+        existed_before: bool,
+    ) -> Result<(), WinOpsError>;
+}
+
 /// Outcome of upgrading a WinDust-managed package via `PackageProvider::upgrade`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -734,6 +1003,9 @@ pub trait SystemBackend: Send + Sync {
     fn appx(&self) -> &dyn AppxOps;
     fn optional_features(&self) -> &dyn OptionalFeatureOps;
     fn maintenance(&self) -> &dyn MaintenanceRunner;
+    fn power(&self) -> &dyn PowerOps;
+    fn dns(&self) -> &dyn DnsOps;
+    fn file_backup(&self) -> &dyn FileBackupOps;
     fn downloader(&self) -> &dyn Downloader;
     fn inspector(&self) -> &dyn SystemInspector;
     fn provider(&self, name: &str) -> Option<&dyn PackageProvider>;
@@ -815,5 +1087,34 @@ mod tests {
         assert!(ent.supports_wufb());
         assert!(ent.supports_sandbox_and_hyperv());
         assert!(ent.supports_wsl2());
+    }
+
+    #[test]
+    fn power_and_dns_presets_parse_and_expose_expected_metadata() {
+        for preset in PowerSchemePreset::ALL {
+            assert_eq!(
+                preset.as_str().parse::<PowerSchemePreset>().unwrap(),
+                *preset
+            );
+            assert_eq!(preset.guid().parse::<PowerSchemePreset>().unwrap(), *preset);
+        }
+        assert!(PowerSchemePreset::HighPerformance.warns_on_battery());
+        assert!(PowerSchemePreset::UltimatePerformance.warns_on_battery());
+        assert!(!PowerSchemePreset::Balanced.warns_on_battery());
+        assert!("invalid".parse::<PowerSchemePreset>().is_err());
+
+        for preset in DnsPreset::ALL {
+            assert_eq!(preset.as_str().parse::<DnsPreset>().unwrap(), *preset);
+        }
+        assert_eq!(
+            DnsPreset::Cloudflare.ipv4_servers(),
+            &["1.1.1.1", "1.0.0.1"]
+        );
+        assert!(DnsPreset::Dhcp.ipv4_servers().is_empty());
+        assert!("invalid".parse::<DnsPreset>().is_err());
+
+        let dhcp = DnsConfig::dhcp("Wi-Fi");
+        assert!(dhcp.is_dhcp);
+        assert!(dhcp.servers.is_empty());
     }
 }

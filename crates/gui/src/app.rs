@@ -6,10 +6,10 @@ use egui::{
     SidePanel, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Window,
 };
 use windust_catalog::{Catalog, CatalogTrustState};
-use windust_core::WinDustPaths;
+use windust_core::{Lang, WinDustPaths, i18n};
 use windust_winops::SystemBackend;
 
-use crate::present::format_catalog_trust;
+use crate::present::{format_catalog_trust, tr};
 use crate::state::{GuiState, NavTab, PendingConfirm, ProfileIoMode};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SURFACE,
@@ -88,7 +88,9 @@ impl WinDustGuiApp {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
-                // Wordmark & version tag
+                // Wordmark & version tag + discrete EN | ES language switcher
+                let lang = self.state.lang;
+                let s = i18n::strings(lang);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("WinDust")
@@ -98,23 +100,33 @@ impl WinDustGuiApp {
                     );
                     theme::pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), Tone::Neutral);
                 });
-                ui.label(
-                    RichText::new("Windows 11 Optimizer")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "Windows 11 Optimizer", "Optimizador Windows 11"))
+                            .size(10.8)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(pick_es) = theme::segmented_lang_selector(ui, lang == Lang::Es)
+                        {
+                            self.state
+                                .set_lang(if pick_es { Lang::Es } else { Lang::En });
+                        }
+                    });
+                });
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 theme::hairline_divider(ui);
                 ui.add_space(10.0);
 
-                // 6 Dedicated Navigation Sections with 14px geometric icons + counters.
+                // 7 Dedicated Navigation Sections with 14px geometric icons + counters.
                 let opt_count = self.state.selected_optimizations.len();
                 let app_count = self.state.selected_apps.len();
                 let step_count = self.state.planned_step_count();
                 let drift_count = self.state.drift_count();
                 let active_sessions = self.state.active_session_count();
                 let maint_running = self.state.maintenance_running.is_some();
+                let unattend_invalid = self.state.unattend.validation_error.is_some();
 
                 self.nav_item(
                     ui,
@@ -145,6 +157,11 @@ impl WinDustGuiApp {
                     ui,
                     NavTab::Maintenance,
                     maint_running.then_some(("RUN".to_owned(), Tone::Warn)),
+                );
+                self.nav_item(
+                    ui,
+                    NavTab::UnattendBuilder,
+                    unattend_invalid.then_some(("ERR".to_owned(), Tone::Error)),
                 );
 
                 // Bottom static telemetry snapshot
@@ -201,11 +218,20 @@ impl WinDustGuiApp {
                                 format_catalog_trust(&self.state.catalog_trust);
                             theme::pill_badge(ui, &trust_label, trust_tone);
                             ui.add_space(5.0);
-                            if theme::micro_button(ui, "Sync Catalog", false, !self.state.is_busy())
-                                .clicked()
+                            if theme::micro_button(
+                                ui,
+                                s.action_sync_catalog,
+                                false,
+                                !self.state.is_busy(),
+                            )
+                            .clicked()
                             {
                                 queue.push(QueuedCmd::new(
-                                    "Syncing signed catalog...",
+                                    tr(
+                                        lang,
+                                        "Syncing signed catalog...",
+                                        "Sincronizando catalogo firmado...",
+                                    ),
                                     WorkerCmd::SyncCatalog,
                                 ));
                             }
@@ -241,7 +267,11 @@ impl WinDustGuiApp {
                             .rect_filled(bar_rect, CornerRadius::same(2), ACCENT);
                     }
                     theme::draw_nav_icon(ui, tab.icon(), icon_color);
-                    ui.label(RichText::new(tab.title()).size(12.8).color(text_color));
+                    ui.label(
+                        RichText::new(tab.title_for(self.state.lang))
+                            .size(12.8)
+                            .color(text_color),
+                    );
                     if let Some((count, tone)) = badge {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             theme::pill_badge(ui, &count, tone);
@@ -277,23 +307,25 @@ impl WinDustGuiApp {
                     .inner_margin(Margin::symmetric(18, 9)),
             )
             .show(ctx, |ui| {
+                let lang = self.state.lang;
+                let s = i18n::strings(lang);
                 ui.horizontal_centered(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(self.state.active_tab.title())
+                            RichText::new(self.state.active_tab.title_for(lang))
                                 .size(15.5)
                                 .color(TEXT_PRIMARY)
                                 .strong(),
                         );
                         ui.label(
-                            RichText::new(self.state.active_tab.subtitle())
+                            RichText::new(self.state.active_tab.subtitle_for(lang))
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::search_pill_button(ui).clicked() {
+                        if theme::search_pill_button(ui, s.action_quick_search).clicked() {
                             self.state.open_palette();
                         }
                         ui.add_space(4.0);
@@ -320,6 +352,9 @@ impl WinDustGuiApp {
                             }
                             NavTab::Maintenance => {
                                 views::maintenance::draw_header_actions(ui, &mut self.state, queue);
+                            }
+                            NavTab::UnattendBuilder => {
+                                views::unattend::draw_header_actions(ui, &mut self.state, queue);
                             }
                         }
                     });
@@ -572,7 +607,7 @@ impl WinDustGuiApp {
                         close_modal = true;
                     }
 
-                    if theme::secondary_button(ui, "Cancel", true).clicked() {
+                    if theme::secondary_button(ui, i18n::strings(self.state.lang).action_cancel, true).clicked() {
                         close_modal = true;
                     }
                 });
@@ -665,7 +700,7 @@ impl WinDustGuiApp {
                         }
                     }
 
-                    if theme::secondary_button(ui, "Cancel", true).clicked() {
+                    if theme::secondary_button(ui, i18n::strings(self.state.lang).action_cancel, true).clicked() {
                         close_modal = true;
                     }
                 });
@@ -719,6 +754,9 @@ impl eframe::App for WinDustGuiApp {
                 }
                 NavTab::Maintenance => {
                     views::maintenance::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::UnattendBuilder => {
+                    views::unattend::draw(ui, &mut self.state, &mut queue);
                 }
             });
 

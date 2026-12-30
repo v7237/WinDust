@@ -35,6 +35,8 @@ jobs:
       - name: Verify formatting, clippy, and full test suite
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
@@ -42,6 +44,8 @@ jobs:
       - name: Build release binaries (CLI + GUI glow + GUI wgpu)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
           cargo build --release -p windust-cli
@@ -61,6 +65,8 @@ jobs:
       - name: Generate SHA-256 checksums (.sha256 + SHA256SUMS.txt)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $binaries = @("windust.exe", "windust-gui.exe", "windust-gui-wgpu.exe")
           $allLines = New-Object System.Collections.Generic.List[string]
 
@@ -89,6 +95,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = "${{ github.ref_name }}"
           $notes = @(
             "## WinDust $tag",

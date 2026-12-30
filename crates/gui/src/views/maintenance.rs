@@ -2,8 +2,9 @@ use egui::{
     Align, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
     Ui,
 };
-use windust_core::{Engine, MaintenanceTaskInfo};
+use windust_core::{Engine, MaintenanceTaskInfo, i18n};
 
+use crate::present::tr;
 use crate::state::GuiState;
 use crate::theme::{
     self, BG_BASE, BORDER_SUBTLE, STATUS_ERR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
@@ -14,13 +15,20 @@ use crate::views::QueuedCmd;
 ///
 /// Strict 0% idle CPU invariant: zero `request_repaint`, zero `Spinner`, zero polling timers.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
+    let s = i18n::strings(state.lang);
     if state.maintenance_running.is_some()
-        && theme::danger_button(ui, "Cancel Active Task", true).clicked()
+        && theme::danger_button(ui, s.action_cancel, true).clicked()
     {
         state.cancel_maintenance();
     }
 
-    if theme::secondary_button(ui, "Clear Log", !state.maintenance_logs.is_empty()).clicked() {
+    if theme::secondary_button(
+        ui,
+        tr(state.lang, "Clear Log", "Limpiar Log"),
+        !state.maintenance_logs.is_empty(),
+    )
+    .clicked()
+    {
         state.clear_maintenance_logs();
     }
 }
@@ -106,7 +114,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
 
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("LIVE LOG CONSOLE")
+                RichText::new(i18n::strings(state.lang).header_live_log)
                     .font(FontId::new(11.0, FontFamily::Monospace))
                     .color(TEXT_SECONDARY)
                     .strong(),
@@ -246,16 +254,17 @@ fn draw_task_card(
             ui.add_space(7.0);
 
             ui.horizontal(|ui| {
+                let s = i18n::strings(state.lang);
                 if is_running {
-                    if theme::danger_button(ui, "Cancel", true).clicked() {
+                    if theme::danger_button(ui, s.action_cancel, true).clicked() {
                         state.cancel_maintenance();
                     }
                 } else {
-                    if theme::primary_button(ui, "Run", can_start).clicked() {
+                    if theme::primary_button(ui, s.action_run, can_start).clicked() {
                         let cmd = state.start_maintenance_cmd(task.id, false);
                         queue.push(QueuedCmd::new(format!("Running {}...", task.title), cmd));
                     }
-                    if theme::secondary_button(ui, "Dry Run", can_start).clicked() {
+                    if theme::secondary_button(ui, s.action_dry_run, can_start).clicked() {
                         let cmd = state.start_maintenance_cmd(task.id, true);
                         queue.push(QueuedCmd::new(format!("Previewing {}...", task.title), cmd));
                     }

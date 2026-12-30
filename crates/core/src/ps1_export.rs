@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use windust_catalog::{Catalog, InstallKind};
 use windust_winops::{
-    IFEO_BASE_PATH, IFEO_DEBUGGER_VALUE_NAME, RegHive, RegValue, ServiceStartType,
-    WINGET_EXIT_ALREADY_INSTALLED_OR_NO_UPGRADE,
+    DnsPreset, IFEO_BASE_PATH, IFEO_DEBUGGER_VALUE_NAME, PowerSchemePreset, RegHive, RegValue,
+    ServiceStartType, WINGET_EXIT_ALREADY_INSTALLED_OR_NO_UPGRADE,
 };
 
 use crate::planner::{ExecutionPlan, PlanStep, ResolvedProvider};
@@ -137,6 +137,21 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
         .steps
         .iter()
         .filter(|s| matches!(s, PlanStep::ConfigureAutostart { .. }))
+        .collect();
+    let power_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::SetPowerScheme { .. }))
+        .collect();
+    let dns_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::SetDns { .. }))
+        .collect();
+    let preset_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::ApplyAppPreset { .. }))
         .collect();
 
     if !restore_steps.is_empty() {
@@ -673,6 +688,113 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
                     out,
                     "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '{}' -Value $autostartCmd -Type String",
                     escape_ps_single_quoted(run_value_name)
+                );
+            }
+        }
+    }
+
+    if !power_steps.is_empty() {
+        emit_section_header(&mut out, "Phase 7: Windows Power Scheme");
+        for step in power_steps {
+            if let PlanStep::SetPowerScheme { preset } = step {
+                let _ = writeln!(
+                    out,
+                    "\n# Power Scheme: {} ({})",
+                    sanitize_comment(preset.title()),
+                    preset.guid()
+                );
+                if preset.warns_on_battery() {
+                    out.push_str(
+                        "# Note: High-performance power schemes may increase power draw on battery-powered laptops.\n",
+                    );
+                }
+                if *preset == PowerSchemePreset::UltimatePerformance {
+                    let _ = writeln!(
+                        out,
+                        "# Tip: If Ultimate Performance is hidden on this edition, duplicate it first via: powercfg -duplicatescheme {}",
+                        preset.guid()
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "Write-Host '[Power] Activating {}...'",
+                    escape_ps_single_quoted(preset.title())
+                );
+                let _ = writeln!(out, "powercfg /setactive {}", preset.guid());
+            }
+        }
+    }
+
+    if !dns_steps.is_empty() {
+        emit_section_header(&mut out, "Phase 8: Reversible Network DNS Preset");
+        out.push_str(
+            "$dnsInterface = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty InterfaceAlias)\n",
+        );
+        out.push_str("if (-not $dnsInterface) {\n");
+        out.push_str(
+            "    throw 'No active default-route network interface found for DNS configuration.'\n",
+        );
+        out.push_str("}\n");
+        for step in dns_steps {
+            if let PlanStep::SetDns { preset } = step {
+                let _ = writeln!(
+                    out,
+                    "\n# DNS Preset: {} ({})",
+                    sanitize_comment(preset.title()),
+                    preset.as_str()
+                );
+                let _ = writeln!(
+                    out,
+                    "Write-Host \"[DNS] Applying {} on $dnsInterface...\"",
+                    escape_ps_double_quoted(preset.title())
+                );
+                if *preset == DnsPreset::Dhcp {
+                    out.push_str(
+                        "netsh interface ipv4 set dnsservers name=\"$dnsInterface\" source=dhcp\n",
+                    );
+                } else {
+                    let servers = preset.ipv4_servers();
+                    if let Some((primary, rest)) = servers.split_first() {
+                        let _ = writeln!(
+                            out,
+                            "netsh interface ipv4 set dnsservers name=\"$dnsInterface\" source=static address={primary} validate=no"
+                        );
+                        for (idx, secondary) in rest.iter().enumerate() {
+                            let _ = writeln!(
+                                out,
+                                "netsh interface ipv4 add dnsservers name=\"$dnsInterface\" address={secondary} index={} validate=no",
+                                idx + 2
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !preset_steps.is_empty() {
+        emit_section_header(
+            &mut out,
+            "Phase 9: Application Cohesion Presets (Manual / WinDust-Managed Notes)",
+        );
+        out.push_str(
+            "# Note: Standalone .ps1 exports intentionally do NOT overwrite existing user app config files.\n",
+        );
+        out.push_str(
+            "# Run `windust apply --preset <id>` so WinDust creates a mandatory backup in %LOCALAPPDATA%\\WinDust\\journal\\backups\\ first.\n",
+        );
+        for step in preset_steps {
+            if let PlanStep::ApplyAppPreset {
+                preset,
+                config_path,
+            } = step
+            {
+                let _ = writeln!(
+                    out,
+                    "# - Preset '{}' ({}): target config '{}'",
+                    sanitize_comment(preset.as_str()),
+                    sanitize_comment(preset.title()),
+                    sanitize_comment(&config_path.display().to_string())
                 );
             }
         }

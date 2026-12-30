@@ -2,17 +2,19 @@ use egui::{
     Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
     TextEdit, Ui,
 };
-use windust_core::LiveItemState;
+use windust_core::{AppPresetId, LiveItemState, i18n};
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationTier, all_optimizations,
-    optimizations_by_category,
+    DnsPreset, InstallProbe, OptimizationAction, OptimizationCategory, OptimizationTier,
+    PowerSchemePreset, all_optimizations, optimizations_by_category,
 };
 
 use crate::present::{
-    describe_optimization_details, format_live_state, format_optimization_tier,
-    format_preset_title, format_safety, is_home_gated_optimization,
+    describe_optimization_details, format_app_preset_desc, format_app_preset_title,
+    format_dns_preset, format_live_state_for, format_optimization_tier,
+    format_optimization_tooltip, format_power_scheme, format_preset_title, format_safety,
+    is_home_gated_optimization, tr,
 };
-use crate::state::{GuiState, OptSafetyFilter, ProfileIoMode};
+use crate::state::{GuiState, OptLiveStateFilter, OptSafetyFilter, ProfileIoMode};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_SUBTLE,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
@@ -23,16 +25,22 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `Optimizations` view (`Refresh` live state, `Import` / `Export` `profile.toml`).
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let enabled = !state.is_busy();
-    if theme::secondary_button(ui, "Refresh", enabled).clicked() {
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    if theme::secondary_button(ui, s.action_refresh, enabled).clicked() {
         queue.push(QueuedCmd::new(
-            "Inspecting live state...",
+            tr(
+                lang,
+                "Inspecting live state...",
+                "Inspeccionando estado en vivo...",
+            ),
             WorkerCmd::RefreshLiveState,
         ));
     }
-    if theme::secondary_button(ui, "Export profile.toml", enabled).clicked() {
+    if theme::secondary_button(ui, s.action_export, enabled).clicked() {
         state.open_profile_modal(ProfileIoMode::Export);
     }
-    if theme::secondary_button(ui, "Import profile.toml", enabled).clicked() {
+    if theme::secondary_button(ui, s.action_import, enabled).clicked() {
         state.open_profile_modal(ProfileIoMode::Import);
     }
 }
@@ -182,7 +190,12 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                 theme::hairline_divider(ui);
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(state.lang, "Safety:", "Seguridad:"))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                     for filter in [
                         OptSafetyFilter::All,
                         OptSafetyFilter::Safe,
@@ -192,9 +205,10 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         let fill = if active { ACCENT_TINT } else { BG_SURFACE };
                         let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
                         let text = if active { ACCENT } else { TEXT_SECONDARY };
+                        let label = filter.label_for(state.lang);
                         if ui
                             .add(
-                                Button::new(RichText::new(filter.label()).size(11.5).color(text))
+                                Button::new(RichText::new(label).size(11.5).color(text))
                                     .fill(fill)
                                     .stroke(Stroke::new(1.0_f32, border))
                                     .corner_radius(CornerRadius::same(5)),
@@ -205,11 +219,72 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         }
                     }
 
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(state.lang, "Live State:", "Estado:"))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    for live_filter in OptLiveStateFilter::ALL {
+                        let active = state.opt_live_state_filter == *live_filter;
+                        let (fill, border, text) = if active {
+                            match live_filter {
+                                OptLiveStateFilter::Drifted => (
+                                    Tone::Error.bg(),
+                                    Tone::Error.border(),
+                                    Tone::Error.fg(),
+                                ),
+                                OptLiveStateFilter::Custom => (
+                                    Tone::Warn.bg(),
+                                    Tone::Warn.border(),
+                                    Tone::Warn.fg(),
+                                ),
+                                OptLiveStateFilter::WinDust => {
+                                    (Tone::Ok.bg(), Tone::Ok.border(), Tone::Ok.fg())
+                                }
+                                OptLiveStateFilter::All => (ACCENT_TINT, ACCENT_BORDER, ACCENT),
+                            }
+                        } else {
+                            (BG_SURFACE, BORDER_SUBTLE, TEXT_SECONDARY)
+                        };
+                        let count_suffix = state.live_state.as_ref().and_then(|snap| match live_filter {
+                            OptLiveStateFilter::All => None,
+                            OptLiveStateFilter::Drifted => {
+                                Some(snap.count_by_state(LiveItemState::Drifted))
+                            }
+                            OptLiveStateFilter::Custom => {
+                                Some(snap.count_by_state(LiveItemState::UserCustom))
+                            }
+                            OptLiveStateFilter::WinDust => {
+                                Some(snap.count_by_state(LiveItemState::WinDustApplied))
+                            }
+                        });
+                        let chip_label = match count_suffix {
+                            Some(n) => format!("{} ({n})", live_filter.label(state.lang)),
+                            None => live_filter.label(state.lang).to_owned(),
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(chip_label).size(11.5).color(text))
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0_f32, border))
+                                    .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            state.opt_live_state_filter = *live_filter;
+                        }
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(
                             TextEdit::singleline(&mut state.opt_search_query)
-                                .desired_width(240.0)
-                                .hint_text("Search optimizations, keys, services..."),
+                                .desired_width(220.0)
+                                .hint_text(tr(
+                                    state.lang,
+                                    "Search optimizations, keys, services...",
+                                    "Buscar optimizaciones, claves, servicios...",
+                                )),
                         );
                     });
                 });
@@ -217,8 +292,14 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
 
             ui.add_space(12.0);
 
+            // 2b. Cohesion Presets, Power Scheme & DNS Presets (v0.4 Ecosystem Controls).
+            draw_ecosystem_controls(ui, state, &mut selection_changed);
+
+            ui.add_space(12.0);
+
             // 3. Collapsible Category Accordions split cleanly into Tier 0 (Safe/Offline) and Tier 1 (Opt-in).
-            let search_active = !state.opt_search_query.trim().is_empty();
+            let search_active = !state.opt_search_query.trim().is_empty()
+                || state.opt_live_state_filter != OptLiveStateFilter::All;
             let everything_available = state.is_app_selected("everything")
                 || matches!(
                     state.app_probes.get("everything"),
@@ -353,9 +434,11 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
             if !any_visible {
                 theme::card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new(
-                            "No optimizations match the active safety filter and search query.",
-                        )
+                        RichText::new(tr(
+                            state.lang,
+                            "No optimizations match the active safety, live-state, and search filters.",
+                            "Ninguna optimizacion coincide con los filtros activos de seguridad, estado en vivo y busqueda.",
+                        ))
                         .color(TEXT_SECONDARY),
                     );
                 });
@@ -363,8 +446,222 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
         });
 
     if selection_changed {
-        queue.push(QueuedCmd::new("Updating plan...", state.refresh_plan_cmd()));
+        queue.push(QueuedCmd::new(
+            tr(state.lang, "Updating plan...", "Actualizando plan..."),
+            state.refresh_plan_cmd(),
+        ));
     }
+}
+
+/// Renders the v0.4 Cohesion Presets (4 star combos), optional Power Scheme, and optional DNS preset selectors.
+fn draw_ecosystem_controls(ui: &mut Ui, state: &mut GuiState, selection_changed: &mut bool) {
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    let enabled = !state.is_busy();
+
+    theme::section_header(ui, s.header_power_dns_presets, Some(s.presets_backup_hint));
+    ui.add_space(5.0);
+
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        // 1. Curated Cohesion Presets (4 flagship combos).
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(s.presets_label)
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            theme::pill_badge(
+                ui,
+                &format!(
+                    "{} / {}",
+                    state.selected_app_presets.len(),
+                    AppPresetId::STAR_COMBOS.len()
+                ),
+                if state.selected_app_presets.is_empty() {
+                    Tone::Neutral
+                } else {
+                    Tone::Accent
+                },
+            );
+            ui.label(
+                RichText::new(s.presets_backup_hint)
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(6.0);
+
+        let star_combos = AppPresetId::STAR_COMBOS;
+        ui.columns(2, |cols| {
+            for (idx, &preset) in star_combos.iter().enumerate() {
+                let col = &mut cols[idx % 2];
+                let mut selected = state.is_app_preset_selected(preset);
+                let tooltip = format!(
+                    "{}\n{}",
+                    format_app_preset_desc(preset, lang),
+                    s.presets_backup_hint
+                );
+                let resp = theme::row_frame(selected)
+                    .show(col, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if theme::toggle_switch(ui, &mut selected, enabled).changed() {
+                                state.set_app_preset_selected(preset, selected);
+                                *selection_changed = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format_app_preset_title(preset, lang))
+                                        .size(12.2)
+                                        .color(TEXT_PRIMARY)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format_app_preset_desc(preset, lang))
+                                        .size(10.8)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                    })
+                    .response;
+                resp.on_hover_text(tooltip);
+                col.add_space(4.0);
+            }
+        });
+
+        ui.add_space(6.0);
+        theme::hairline_divider(ui);
+        ui.add_space(8.0);
+
+        // 2. Optional Power Scheme selector with battery laptop hint.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(s.power_label)
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            if state.system.is_battery_device == Some(true) {
+                theme::pill_badge(
+                    ui,
+                    tr(lang, "BATTERY / LAPTOP", "BATERIA / PORTATIL"),
+                    Tone::Warn,
+                );
+            }
+            for option in [
+                None,
+                Some(PowerSchemePreset::Balanced),
+                Some(PowerSchemePreset::HighPerformance),
+                Some(PowerSchemePreset::UltimatePerformance),
+            ] {
+                let active = state.selected_power_scheme == option;
+                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
+                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
+                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let btn = ui.add_enabled(
+                    enabled,
+                    Button::new(
+                        RichText::new(format_power_scheme(option, lang))
+                            .size(11.3)
+                            .color(text),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(5)),
+                );
+                if btn.clicked() && !active {
+                    state.set_power_scheme(option);
+                    *selection_changed = true;
+                }
+            }
+        });
+
+        if let Some(scheme) = state.selected_power_scheme {
+            ui.add_space(3.0);
+            if scheme.warns_on_battery() {
+                ui.label(
+                    RichText::new(s.power_battery_hint)
+                        .size(11.0)
+                        .color(Tone::Warn.fg()),
+                );
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Reversible: active power scheme GUID is recorded in the WAL journal before switching.",
+                        "Reversible: el GUID del plan de energia actual se guarda en el diario WAL antes de cambiar.",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+        }
+
+        ui.add_space(8.0);
+        theme::hairline_divider(ui);
+        ui.add_space(8.0);
+
+        // 3. Optional DNS preset selector (Cloudflare, Quad9, Mullvad, NextDNS, DHCP).
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(s.dns_label)
+                    .monospace()
+                    .size(10.5)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            for option in [
+                None,
+                Some(DnsPreset::Cloudflare),
+                Some(DnsPreset::Quad9),
+                Some(DnsPreset::Mullvad),
+                Some(DnsPreset::NextDns),
+                Some(DnsPreset::Dhcp),
+            ] {
+                let active = state.selected_dns_preset == option;
+                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
+                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
+                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let btn = ui.add_enabled(
+                    enabled,
+                    Button::new(
+                        RichText::new(format_dns_preset(option, lang))
+                            .size(11.3)
+                            .color(text),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(5)),
+                );
+                if btn.clicked() && !active {
+                    state.set_dns_preset(option);
+                    *selection_changed = true;
+                }
+            }
+        });
+
+        if let Some(dns) = state.selected_dns_preset {
+            ui.add_space(3.0);
+            let servers_note = if dns.ipv4_servers().is_empty() {
+                s.dns_admin_hint.to_owned()
+            } else {
+                format!(
+                    "{}: {} -- {}",
+                    format_dns_preset(Some(dns), lang),
+                    dns.ipv4_servers().join(", "),
+                    s.dns_admin_hint
+                )
+            };
+            ui.label(RichText::new(servers_note).size(11.0).color(TEXT_MUTED));
+        }
+    });
 }
 
 fn draw_category_accordion(
@@ -517,6 +814,7 @@ fn draw_category_accordion(
                     && (!item_is_tier1 || state.allow_tier1)
                     && (home_warning.is_none() || checked);
 
+                let tooltip = format_optimization_tooltip(&item, state.lang);
                 let row_resp = theme::highlighted_row_frame(checked, is_highlighted)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -534,12 +832,14 @@ fn draw_category_accordion(
                                             .size(13.0)
                                             .color(TEXT_PRIMARY)
                                             .strong(),
-                                    );
+                                    )
+                                    .on_hover_text(&tooltip);
                                     if item_is_tier1 {
                                         theme::pill_badge(ui, tier_label, tier_tone);
                                     }
                                     if let Some(live) = live_state {
-                                        let (live_label, live_tone) = format_live_state(live);
+                                        let (live_label, live_tone) =
+                                            format_live_state_for(live, state.lang);
                                         theme::pill_badge(ui, live_label, live_tone);
                                     }
                                     theme::pill_badge(ui, safety_label, safety_tone);
@@ -613,10 +913,15 @@ fn draw_category_accordion(
 
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(format!("Impact: {}", item.impact))
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            tr(state.lang, "Impact", "Impacto"),
+                                            item.impact
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    )
+                                    .on_hover_text(&tooltip);
                                 });
 
                                 if let Some(warning) = home_warning {
@@ -658,7 +963,8 @@ fn draw_category_accordion(
                                                 .color(TEXT_MUTED),
                                             );
                                             if let Some(status) = &live_status {
-                                                let (lbl, tone) = format_live_state(status.state);
+                                                let (lbl, tone) =
+                                                    format_live_state_for(status.state, state.lang);
                                                 ui.add_space(2.0);
                                                 ui.label(
                                                     RichText::new(format!(

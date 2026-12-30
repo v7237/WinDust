@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 pub use crate::maintenance::RealMaintenanceRunner;
 use crate::providers::{GitHubReleaseProvider, WinGetProvider};
 use crate::traits::{
-    AppxOps, AppxPackageState, AutostartOps, DownloadedFile, Downloader, DriftGuardTrigger,
-    MAX_DOWNLOAD_BYTES, MaintenanceRunner, OptionalFeatureOps, OptionalFeatureState,
-    PackageProvider, RegHive, RegValue, RegistryKeySpec, RegistryOps, ScheduledTaskSpec,
-    ServiceOps, SystemBackend, SystemInspector, TaskSchedulerOps, WinOpsError, format_command_line,
-    is_allowed_download_url, is_windust_owned_task, quote_windows_path,
+    AppxOps, AppxPackageState, AutostartOps, DnsConfig, DownloadedFile, Downloader,
+    DriftGuardTrigger, MAX_DOWNLOAD_BYTES, MaintenanceRunner, OptionalFeatureOps,
+    OptionalFeatureState, PackageProvider, RegHive, RegValue, RegistryKeySpec, RegistryOps,
+    ScheduledTaskSpec, ServiceOps, SystemBackend, SystemInspector, TaskSchedulerOps, WinOpsError,
+    format_command_line, is_allowed_download_url, is_windust_owned_task, quote_windows_path,
 };
 
 /// HKCU Registry path for per-user Run autostart entries.
@@ -624,6 +624,163 @@ pub fn parse_dism_feature_state(stdout: &str) -> OptionalFeatureState {
     OptionalFeatureState::NotAvailable
 }
 
+/// Validates that `guid` is a canonical 36-character hex-and-hyphens GUID
+/// (`8-4-4-4-12`, e.g. `381b4222-f694-41f0-9685-ff5bb260df2e`), rejecting
+/// whitespace padding, braces, control characters, or injection payloads.
+///
+/// Returns the canonical lowercase GUID string.
+pub fn validate_power_scheme_guid(guid: &str) -> Result<String, WinOpsError> {
+    if is_guid_bytes(guid.as_bytes()) {
+        Ok(guid.to_ascii_lowercase())
+    } else {
+        Err(WinOpsError::Power(format!(
+            "invalid power scheme GUID '{guid}': expected 36-char 8-4-4-4-12 hex GUID"
+        )))
+    }
+}
+
+fn is_guid_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Locale-independent parser for `powercfg /getactivescheme` and `powercfg /duplicatescheme`.
+///
+/// Extracts the first canonical `8-4-4-4-12` hexadecimal GUID bounded by non-hex characters
+/// and normalizes it to lowercase, working identically across English, Spanish, German, and
+/// any other Windows UI locale.
+pub fn parse_powercfg_active_scheme_guid(output: &str) -> Result<String, WinOpsError> {
+    let bytes = output.as_bytes();
+    if bytes.len() >= 36 {
+        for start in 0..=bytes.len() - 36 {
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_hexdigit();
+            let right_ok = start + 36 == bytes.len() || !bytes[start + 36].is_ascii_hexdigit();
+            if left_ok && right_ok && is_guid_bytes(&bytes[start..start + 36]) {
+                let guid = std::str::from_utf8(&bytes[start..start + 36])
+                    .expect("ASCII GUID bytes are valid UTF-8");
+                return Ok(guid.to_ascii_lowercase());
+            }
+        }
+    }
+    Err(WinOpsError::Power(format!(
+        "could not extract power scheme GUID from powercfg output: '{}'",
+        output.trim()
+    )))
+}
+
+/// Interprets Win32 `SYSTEM_POWER_STATUS::BatteryFlag`.
+///
+/// Returns `true` when the device has a system battery (`BatteryFlag != 128` "No system battery"
+/// and `BatteryFlag != 255` "Unknown status").
+#[must_use]
+pub const fn battery_flag_indicates_battery(battery_flag: u8) -> bool {
+    battery_flag != 128 && battery_flag != 255
+}
+
+/// Validates a Windows network interface alias against empty values, control characters,
+/// and shell/`netsh` injection metacharacters.
+pub fn validate_interface_name(interface: &str) -> Result<String, WinOpsError> {
+    let trimmed = interface.trim();
+    if trimmed.is_empty() {
+        return Err(WinOpsError::Dns(
+            "network interface name cannot be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > 256 {
+        return Err(WinOpsError::Dns(format!(
+            "network interface name exceeds 256 bytes: '{trimmed}'"
+        )));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>' | '$' | '\\' | '%' | '='
+            )
+    }) {
+        return Err(WinOpsError::Dns(format!(
+            "network interface name contains forbidden characters: '{interface}'"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a canonical IPv4 DNS server address string.
+pub fn validate_ipv4_address(addr: &str) -> Result<String, WinOpsError> {
+    let trimmed = addr.trim();
+    let parsed: std::net::Ipv4Addr = trimmed
+        .parse()
+        .map_err(|_| WinOpsError::Dns(format!("invalid IPv4 DNS server address '{addr}'")))?;
+    Ok(parsed.to_string())
+}
+
+/// Parses structured `<interface>|<dhcp|static>|<servers>` output emitted by
+/// `RealDnsOps::query_active_dns`.
+///
+/// - When mode is `dhcp`, returns [`DnsConfig::dhcp`] with an empty `servers` list.
+/// - When mode is `static`, parses and validates 1 or more comma/semicolon/whitespace-separated
+///   IPv4 server addresses in order and returns [`DnsConfig::static_servers`].
+/// - Strictly validates the interface name against control and injection characters.
+pub fn parse_dns_query_output(output: &str) -> Result<DnsConfig, WinOpsError> {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '|');
+        let Some(raw_iface) = parts.next() else {
+            continue;
+        };
+        let Some(raw_mode) = parts.next() else {
+            continue;
+        };
+        let raw_servers = parts.next().unwrap_or_default().trim();
+
+        let iface = validate_interface_name(raw_iface)?;
+        match raw_mode.trim().to_ascii_lowercase().as_str() {
+            "dhcp" => return Ok(DnsConfig::dhcp(iface)),
+            "static" => {
+                let mut servers = Vec::new();
+                for token in raw_servers.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                {
+                    let t = token.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    servers.push(validate_ipv4_address(t)?);
+                }
+                if servers.is_empty() {
+                    return Err(WinOpsError::Dns(format!(
+                        "static DNS output for interface '{iface}' contained no valid IPv4 servers"
+                    )));
+                }
+                return Ok(DnsConfig::static_servers(iface, servers));
+            }
+            other => {
+                return Err(WinOpsError::Dns(format!(
+                    "unrecognized DNS mode '{other}' for interface '{iface}'"
+                )));
+            }
+        }
+    }
+
+    Err(WinOpsError::Dns(format!(
+        "could not parse active DNS configuration from output: '{}'",
+        output.trim()
+    )))
+}
+
 /// Real Windows Task Scheduler operations (`schtasks.exe` with `CREATE_NO_WINDOW`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealTaskSchedulerOps;
@@ -636,6 +793,142 @@ pub struct RealAppxOps;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealOptionalFeatureOps;
 
+/// Real Windows Power Scheme and battery inspection operations (`powercfg` + `GetSystemPowerStatus`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealPowerOps;
+
+/// Real Windows network interface DNS operations (`netsh` / PowerShell, `CREATE_NO_WINDOW`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealDnsOps;
+
+/// Real filesystem backup/restore implementation for reversible app configuration presets.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealFileBackupOps;
+
+impl crate::traits::FileBackupOps for RealFileBackupOps {
+    fn file_exists(&self, path: &Path) -> Result<bool, WinOpsError> {
+        Ok(path.is_file())
+    }
+
+    fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, WinOpsError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        fs::read(path).map(Some).map_err(|err| {
+            WinOpsError::FileBackup(format!("failed to read '{}': {err}", path.display()))
+        })
+    }
+
+    fn backup_file(
+        &self,
+        target_path: &Path,
+        backup_path: &Path,
+    ) -> Result<crate::traits::FileBackupOutcome, WinOpsError> {
+        if !target_path.is_file() {
+            return Ok(crate::traits::FileBackupOutcome {
+                existed_before: false,
+                backup_path: None,
+            });
+        }
+        if let Some(parent) = backup_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to create backup directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::copy(target_path, backup_path).map_err(|err| {
+            WinOpsError::FileBackup(format!(
+                "failed to back up '{}' to '{}': {err}",
+                target_path.display(),
+                backup_path.display()
+            ))
+        })?;
+        Ok(crate::traits::FileBackupOutcome {
+            existed_before: true,
+            backup_path: Some(backup_path.to_path_buf()),
+        })
+    }
+
+    fn write_file_bytes(&self, target_path: &Path, contents: &[u8]) -> Result<(), WinOpsError> {
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to create parent directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let tmp_path = part_path_for(target_path);
+        let write_res: Result<(), WinOpsError> = (|| {
+            let mut file = File::create(&tmp_path).map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to create temp file '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            file.write_all(contents).map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to write temp file '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            file.sync_all().map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to flush temp file '{}': {err}",
+                    tmp_path.display()
+                ))
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        fs::rename(&tmp_path, target_path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            WinOpsError::FileBackup(format!(
+                "failed to commit '{}': {err}",
+                target_path.display()
+            ))
+        })
+    }
+
+    fn restore_file(
+        &self,
+        target_path: &Path,
+        backup_path: Option<&Path>,
+        existed_before: bool,
+    ) -> Result<(), WinOpsError> {
+        if existed_before {
+            let src = backup_path.ok_or_else(|| {
+                WinOpsError::FileBackup(format!(
+                    "missing backup_path for preexisting file '{}'",
+                    target_path.display()
+                ))
+            })?;
+            let bytes = fs::read(src).map_err(|err| {
+                WinOpsError::FileBackup(format!("failed to read backup '{}': {err}", src.display()))
+            })?;
+            self.write_file_bytes(target_path, &bytes)
+        } else if target_path.exists() {
+            fs::remove_file(target_path).map_err(|err| {
+                WinOpsError::FileBackup(format!(
+                    "failed to remove created preset file '{}': {err}",
+                    target_path.display()
+                ))
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Production Windows 11 `SystemBackend` combining real OS operations and package providers.
 #[derive(Debug)]
 pub struct RealSystemBackend {
@@ -646,6 +939,9 @@ pub struct RealSystemBackend {
     appx: RealAppxOps,
     optional_features: RealOptionalFeatureOps,
     maintenance: RealMaintenanceRunner,
+    power: RealPowerOps,
+    dns: RealDnsOps,
+    file_backup: RealFileBackupOps,
     downloader: RealDownloader,
     inspector: RealSystemInspector,
     winget: WinGetProvider,
@@ -662,6 +958,9 @@ impl RealSystemBackend {
             appx: RealAppxOps,
             optional_features: RealOptionalFeatureOps,
             maintenance: RealMaintenanceRunner,
+            power: RealPowerOps,
+            dns: RealDnsOps,
+            file_backup: RealFileBackupOps,
             downloader: RealDownloader::new()?,
             inspector: RealSystemInspector::new(),
             winget: WinGetProvider::new(),
@@ -697,6 +996,18 @@ impl SystemBackend for RealSystemBackend {
 
     fn maintenance(&self) -> &dyn MaintenanceRunner {
         &self.maintenance
+    }
+
+    fn power(&self) -> &dyn crate::traits::PowerOps {
+        &self.power
+    }
+
+    fn dns(&self) -> &dyn crate::traits::DnsOps {
+        &self.dns
+    }
+
+    fn file_backup(&self) -> &dyn crate::traits::FileBackupOps {
+        &self.file_backup
     }
 
     fn downloader(&self) -> &dyn Downloader {
@@ -740,6 +1051,7 @@ mod win32_impl {
         AllocateAndInitializeSid, CheckTokenMembership, FreeSid, PSID, SECURITY_NT_AUTHORITY,
     };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
         QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus, SC_HANDLE,
@@ -756,17 +1068,21 @@ mod win32_impl {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegType};
 
     use super::{
-        RealAppxOps, RealOptionalFeatureOps, RealRegistryOps, RealServiceOps, RealSystemInspector,
-        RealTaskSchedulerOps, decode_schtasks_xml_bytes, parse_appx_query_output,
-        parse_dism_feature_state, parse_task_enabled_from_xml, render_windust_task_xml,
+        RealAppxOps, RealDnsOps, RealOptionalFeatureOps, RealPowerOps, RealRegistryOps,
+        RealServiceOps, RealSystemInspector, RealTaskSchedulerOps, battery_flag_indicates_battery,
+        decode_schtasks_xml_bytes, parse_appx_query_output, parse_dism_feature_state,
+        parse_dns_query_output, parse_powercfg_active_scheme_guid, parse_task_enabled_from_xml,
+        render_windust_task_xml, validate_interface_name, validate_ipv4_address,
+        validate_power_scheme_guid,
     };
     use crate::providers::{WinGetProvider, is_winget_already_installed_exit};
     use crate::traits::{
-        AppxOps, AppxPackageState, OptionalFeatureOps, OptionalFeatureOutcome,
-        OptionalFeatureState, PackageProvider, PendingRebootStatus, RegHive, RegValue,
-        RegistryKeySpec, RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps,
-        ServiceStartType, ServiceState, SystemInspector, TaskSchedulerOps, TaskState, WinOpsError,
-        WindowsEdition, is_windust_owned_task,
+        AppxOps, AppxPackageState, DnsConfig, DnsOps, DnsPreset, OptionalFeatureOps,
+        OptionalFeatureOutcome, OptionalFeatureState, POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID,
+        PackageProvider, PendingRebootStatus, PowerOps, RegHive, RegValue, RegistryKeySpec,
+        RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps, ServiceStartType,
+        ServiceState, SystemInspector, TaskSchedulerOps, TaskState, WinOpsError, WindowsEdition,
+        is_windust_owned_task,
     };
 
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
@@ -1483,6 +1799,10 @@ mod win32_impl {
             || lower.contains("0x80070005")
             || lower.contains("elevated permissions")
             || lower.contains("requires elevation")
+            || lower.contains("requiere elevaci")
+            || lower.contains("run as administrator")
+            || lower.contains("ejecutar como administrador")
+            || lower.contains("erfordert erh")
     }
 
     fn validate_safe_identifier(value: &str, kind: &str) -> Result<String, WinOpsError> {
@@ -1874,6 +2194,306 @@ mod win32_impl {
             }
         }
     }
+
+    impl PowerOps for RealPowerOps {
+        fn active_power_scheme(&self) -> Result<String, WinOpsError> {
+            let output = Command::new("powercfg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/getactivescheme"])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::Power(format!("failed to execute powercfg.exe: {err}"))
+                })?;
+
+            if !output.status.success() {
+                let detail = output_detail(&output);
+                if looks_like_access_denied(&detail, output.status.code()) {
+                    return Err(WinOpsError::AccessDenied(format!(
+                        "query active power scheme: {detail}"
+                    )));
+                }
+                return Err(WinOpsError::Power(format!(
+                    "powercfg /getactivescheme failed: {detail}"
+                )));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_powercfg_active_scheme_guid(&stdout)
+        }
+
+        fn set_power_scheme(&self, guid: &str) -> Result<(), WinOpsError> {
+            let canonical = validate_power_scheme_guid(guid)?;
+            let output = Command::new("powercfg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/setactive", &canonical])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::Power(format!("failed to execute powercfg.exe: {err}"))
+                })?;
+
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "set active power scheme '{canonical}': {detail}"
+                )));
+            }
+
+            if canonical == POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID {
+                let dup_output = Command::new("powercfg.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/duplicatescheme", POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID])
+                    .output()
+                    .map_err(|err| {
+                        WinOpsError::Power(format!(
+                            "failed to execute powercfg.exe /duplicatescheme: {err}"
+                        ))
+                    })?;
+
+                if !dup_output.status.success() {
+                    let dup_detail = output_detail(&dup_output);
+                    if looks_like_access_denied(&dup_detail, dup_output.status.code()) {
+                        return Err(WinOpsError::AccessDenied(format!(
+                            "duplicate Ultimate Performance power scheme: {dup_detail}"
+                        )));
+                    }
+                    return Err(WinOpsError::Power(format!(
+                        "powercfg /setactive '{canonical}' failed ({detail}) and /duplicatescheme failed ({dup_detail})"
+                    )));
+                }
+
+                let dup_stdout = String::from_utf8_lossy(&dup_output.stdout);
+                let created_guid = parse_powercfg_active_scheme_guid(&dup_stdout)?;
+                let retry_output = Command::new("powercfg.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/setactive", &created_guid])
+                    .output()
+                    .map_err(|err| {
+                        WinOpsError::Power(format!(
+                            "failed to execute powercfg.exe /setactive for duplicated scheme: {err}"
+                        ))
+                    })?;
+
+                if retry_output.status.success() {
+                    return Ok(());
+                }
+
+                let retry_detail = output_detail(&retry_output);
+                if looks_like_access_denied(&retry_detail, retry_output.status.code()) {
+                    return Err(WinOpsError::AccessDenied(format!(
+                        "activate duplicated Ultimate Performance scheme '{created_guid}': {retry_detail}"
+                    )));
+                }
+                return Err(WinOpsError::Power(format!(
+                    "powercfg /setactive '{created_guid}' (duplicated Ultimate Performance) failed: {retry_detail}"
+                )));
+            }
+
+            Err(WinOpsError::Power(format!(
+                "powercfg /setactive '{canonical}' failed: {detail}"
+            )))
+        }
+
+        fn is_on_battery_device(&self) -> Result<bool, WinOpsError> {
+            let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+            // SAFETY: `status` is valid writable memory for `GetSystemPowerStatus`.
+            let ok = unsafe { GetSystemPowerStatus(&mut status) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(WinOpsError::Power(format!(
+                    "GetSystemPowerStatus failed (Win32 error {code})"
+                )));
+            }
+            Ok(battery_flag_indicates_battery(status.BatteryFlag))
+        }
+    }
+
+    fn run_netsh_dns(args: &[&str], context: &str) -> Result<(), WinOpsError> {
+        let output = Command::new("netsh.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(args)
+            .output()
+            .map_err(|err| WinOpsError::Dns(format!("failed to execute netsh.exe: {err}")))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let detail = output_detail(&output);
+        if looks_like_access_denied(&detail, output.status.code()) {
+            return Err(WinOpsError::AccessDenied(format!("{context}: {detail}")));
+        }
+
+        Err(WinOpsError::Dns(format!("{context} failed: {detail}")))
+    }
+
+    fn apply_netsh_ipv4_dns(
+        interface: &str,
+        is_dhcp: bool,
+        servers: &[&str],
+    ) -> Result<(), WinOpsError> {
+        let safe_iface = validate_interface_name(interface)?;
+        let name_arg = format!("name={safe_iface}");
+
+        if is_dhcp {
+            return run_netsh_dns(
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &name_arg,
+                    "source=dhcp",
+                ],
+                &format!("set IPv4 DNS to DHCP on '{safe_iface}'"),
+            );
+        }
+
+        let validated: Vec<String> = servers
+            .iter()
+            .map(|s| validate_ipv4_address(s))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if validated.is_empty() {
+            return run_netsh_dns(
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &name_arg,
+                    "source=static",
+                    "address=none",
+                ],
+                &format!("clear static IPv4 DNS servers on '{safe_iface}'"),
+            );
+        }
+
+        let primary_arg = format!("address={}", validated[0]);
+        run_netsh_dns(
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                &name_arg,
+                "source=static",
+                &primary_arg,
+                "validate=no",
+            ],
+            &format!("set primary IPv4 DNS '{}' on '{safe_iface}'", validated[0]),
+        )?;
+
+        for (offset, addr) in validated[1..].iter().enumerate() {
+            let addr_arg = format!("address={addr}");
+            let index_arg = format!("index={}", offset + 2);
+            run_netsh_dns(
+                &[
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "dnsservers",
+                    &name_arg,
+                    &addr_arg,
+                    &index_arg,
+                    "validate=no",
+                ],
+                &format!(
+                    "add IPv4 DNS '{addr}' (index {}) on '{safe_iface}'",
+                    offset + 2
+                ),
+            )?;
+        }
+
+        Ok(())
+    }
+
+    impl DnsOps for RealDnsOps {
+        fn query_active_dns(&self) -> Result<DnsConfig, WinOpsError> {
+            let script = "\
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+$ErrorActionPreference = 'SilentlyContinue'; \
+$ad = $null; \
+$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object -Property @{Expression={$_.RouteMetric + $_.InterfaceMetric}}; \
+foreach ($r in $routes) { \
+  $cand = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex; \
+  if ($null -ne $cand -and $cand.Status -eq 'Up') { $ad = $cand; break } \
+}; \
+if ($null -eq $ad) { \
+  $ipIf = Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.ConnectionState -eq 'Connected' } | Sort-Object -Property InterfaceMetric | Select-Object -First 1; \
+  if ($null -ne $ipIf) { $ad = Get-NetAdapter -InterfaceIndex $ipIf.InterfaceIndex } \
+}; \
+if ($null -eq $ad) { \
+  $ad = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1 \
+}; \
+if ($null -eq $ad) { exit 2 }; \
+$ifAlias = $ad.Name; \
+$guid = $ad.InterfaceGuid; \
+$reg = if ($guid) { Get-ItemProperty -Path \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$guid\" } else { $null }; \
+$ns = if ($null -ne $reg -and -not [string]::IsNullOrWhiteSpace([string]$reg.NameServer)) { [string]$reg.NameServer } else { '' }; \
+if ([string]::IsNullOrWhiteSpace($ns)) { \
+  Write-Output \"$ifAlias|dhcp|\" \
+} else { \
+  Write-Output \"$ifAlias|static|$ns\" \
+}";
+
+            let output = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::Dns(format!(
+                        "failed to invoke powershell.exe for query_active_dns: {err}"
+                    ))
+                })?;
+
+            if !output.status.success() {
+                let detail = output_detail(&output);
+                if looks_like_access_denied(&detail, output.status.code()) {
+                    return Err(WinOpsError::AccessDenied(format!(
+                        "query active DNS: {detail}"
+                    )));
+                }
+                if output.status.code() == Some(2) {
+                    return Err(WinOpsError::Dns(
+                        "no active (Up) IPv4 network interface detected".to_owned(),
+                    ));
+                }
+                return Err(WinOpsError::Dns(format!(
+                    "query active DNS failed: {detail}"
+                )));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_dns_query_output(&stdout)
+        }
+
+        fn set_dns(&self, interface: &str, preset: DnsPreset) -> Result<(), WinOpsError> {
+            match preset {
+                DnsPreset::Dhcp => apply_netsh_ipv4_dns(interface, true, &[]),
+                other => apply_netsh_ipv4_dns(interface, false, other.ipv4_servers()),
+            }
+        }
+
+        fn restore_dns(&self, prior: &DnsConfig) -> Result<(), WinOpsError> {
+            if prior.is_dhcp {
+                apply_netsh_ipv4_dns(&prior.interface_name, true, &[])
+            } else {
+                let server_refs: Vec<&str> = prior.servers.iter().map(String::as_str).collect();
+                apply_netsh_ipv4_dns(&prior.interface_name, false, &server_refs)
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -2073,6 +2693,50 @@ mod non_windows_stub {
         ) -> Result<OptionalFeatureOutcome, WinOpsError> {
             Err(WinOpsError::OptionalFeature(
                 "RealOptionalFeatureOps is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    impl crate::traits::PowerOps for super::RealPowerOps {
+        fn active_power_scheme(&self) -> Result<String, WinOpsError> {
+            Err(WinOpsError::Power(
+                "RealPowerOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn set_power_scheme(&self, _guid: &str) -> Result<(), WinOpsError> {
+            Err(WinOpsError::Power(
+                "RealPowerOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn is_on_battery_device(&self) -> Result<bool, WinOpsError> {
+            Err(WinOpsError::Power(
+                "RealPowerOps is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    impl crate::traits::DnsOps for super::RealDnsOps {
+        fn query_active_dns(&self) -> Result<crate::traits::DnsConfig, WinOpsError> {
+            Err(WinOpsError::Dns(
+                "RealDnsOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn set_dns(
+            &self,
+            _interface: &str,
+            _preset: crate::traits::DnsPreset,
+        ) -> Result<(), WinOpsError> {
+            Err(WinOpsError::Dns(
+                "RealDnsOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn restore_dns(&self, _prior: &crate::traits::DnsConfig) -> Result<(), WinOpsError> {
+            Err(WinOpsError::Dns(
+                "RealDnsOps is only supported on Windows".to_owned(),
             ))
         }
     }
@@ -2308,5 +2972,220 @@ mod tests {
             parse_dism_feature_state("Estado : Deshabilitado\n"),
             OptionalFeatureState::Disabled
         );
+    }
+
+    #[test]
+    fn parse_powercfg_active_scheme_guid_handles_locales_and_rejects_malformed() {
+        // English Windows
+        assert_eq!(
+            parse_powercfg_active_scheme_guid(
+                "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"
+            )
+            .unwrap(),
+            "381b4222-f694-41f0-9685-ff5bb260df2e"
+        );
+
+        // Spanish Windows (uppercase hex normalized to lowercase)
+        assert_eq!(
+            parse_powercfg_active_scheme_guid(
+                "GUID de combinación de energía: 8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C  (Alto rendimiento)\r\n"
+            )
+            .unwrap(),
+            "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+        );
+        assert_eq!(
+            parse_powercfg_active_scheme_guid(
+                "GUID de plan de energía: e9a42b02-d5df-448d-aa00-03f14749eb61  (Máximo rendimiento)\n"
+            )
+            .unwrap(),
+            "e9a42b02-d5df-448d-aa00-03f14749eb61"
+        );
+
+        // German Windows
+        assert_eq!(
+            parse_powercfg_active_scheme_guid(
+                "GUID des Energieschemas: a1841308-3541-4fab-bc81-f71556f20b4a  (Energiesparmodus)\r\n"
+            )
+            .unwrap(),
+            "a1841308-3541-4fab-bc81-f71556f20b4a"
+        );
+
+        // Malformed outputs rejected cleanly
+        for bad in [
+            "",
+            "Power Scheme GUID: (none)",
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2",
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2g",
+            "Power Scheme GUID: a381b4222-f694-41f0-9685-ff5bb260df2e",
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2ef",
+        ] {
+            assert!(
+                matches!(
+                    parse_powercfg_active_scheme_guid(bad),
+                    Err(WinOpsError::Power(_))
+                ),
+                "expected malformed powercfg output '{bad}' to fail"
+            );
+        }
+
+        // Strict GUID validator blocks injection and braces
+        assert_eq!(
+            validate_power_scheme_guid("8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C").unwrap(),
+            "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+        );
+        for bad_guid in [
+            "",
+            "{381b4222-f694-41f0-9685-ff5bb260df2e}",
+            "381b4222-f694-41f0-9685-ff5bb260df2e & calc.exe",
+            " 381b4222-f694-41f0-9685-ff5bb260df2e ",
+            "not-a-guid",
+        ] {
+            assert!(
+                matches!(
+                    validate_power_scheme_guid(bad_guid),
+                    Err(WinOpsError::Power(_))
+                ),
+                "expected invalid GUID '{bad_guid}' to be rejected"
+            );
+        }
+
+        // Win32 BatteryFlag interpretation
+        assert!(battery_flag_indicates_battery(0));
+        assert!(battery_flag_indicates_battery(1));
+        assert!(battery_flag_indicates_battery(8));
+        assert!(battery_flag_indicates_battery(9));
+        assert!(!battery_flag_indicates_battery(128));
+        assert!(!battery_flag_indicates_battery(255));
+    }
+
+    #[test]
+    fn parse_dns_query_output_handles_dhcp_static_and_rejects_injection() {
+        // DHCP interface
+        let dhcp = parse_dns_query_output("Ethernet|dhcp|\r\n").unwrap();
+        assert_eq!(dhcp, DnsConfig::dhcp("Ethernet"));
+
+        // Static DNS with 1 server (localized Spanish adapter name)
+        let static_one = parse_dns_query_output("Conexión de área local|static|9.9.9.9\n").unwrap();
+        assert_eq!(
+            static_one,
+            DnsConfig::static_servers("Conexión de área local", vec!["9.9.9.9".to_owned()])
+        );
+
+        // Static DNS with 2 servers (comma-separated, Wi-Fi adapter)
+        let static_two = parse_dns_query_output("Wi-Fi|static|1.1.1.1,1.0.0.1\r\n").unwrap();
+        assert_eq!(
+            static_two,
+            DnsConfig::static_servers("Wi-Fi", vec!["1.1.1.1".to_owned(), "1.0.0.1".to_owned()])
+        );
+
+        // Static DNS with whitespace-separated servers and trailing noise lines
+        let static_ws = parse_dns_query_output("\nEthernet 2|STATIC|8.8.8.8 8.8.4.4\n\n").unwrap();
+        assert_eq!(
+            static_ws,
+            DnsConfig::static_servers(
+                "Ethernet 2",
+                vec!["8.8.8.8".to_owned(), "8.8.4.4".to_owned()]
+            )
+        );
+
+        // Reject malformed or injection inputs
+        for bad in [
+            "",
+            "Ethernet|static|",
+            "Ethernet|static|not-an-ip",
+            "Ethernet|unknown|1.1.1.1",
+            "|dhcp|",
+            "Ethernet;calc|dhcp|",
+            "Ethernet\" & calc|dhcp|",
+            "Ethernet=bad|dhcp|",
+            "Ethernet\0evil|dhcp|",
+        ] {
+            assert!(
+                matches!(parse_dns_query_output(bad), Err(WinOpsError::Dns(_))),
+                "expected malformed DNS output '{bad}' to fail"
+            );
+        }
+
+        // Interface validator accepts real Windows adapter names and blocks injection
+        assert_eq!(
+            validate_interface_name("vEthernet (Default Switch)").unwrap(),
+            "vEthernet (Default Switch)"
+        );
+        assert!(validate_interface_name("Wi-Fi; net user").is_err());
+        assert!(validate_interface_name("Wi-Fi\r\nset").is_err());
+        assert!(validate_ipv4_address("194.242.2.2").is_ok());
+        assert!(validate_ipv4_address("1.1.1.1 & calc").is_err());
+    }
+
+    #[test]
+    fn real_file_backup_ops_round_trip_for_existing_and_new_files() {
+        use crate::traits::FileBackupOps;
+
+        let dir = tempdir().unwrap();
+        let ops = RealFileBackupOps;
+
+        // Case 1: Preexisting user config file -> backup, overwrite, restore verbatim.
+        let existing_target = dir.path().join("configs").join("user.json");
+        let backup_file = dir.path().join("backups").join("user.json.bak");
+        let original_bytes = br#"{"theme":"custom","fontSize":14}"#.to_vec();
+        let preset_bytes = br#"{"theme":"windust-dark","fontSize":13}"#.to_vec();
+
+        ops.write_file_bytes(&existing_target, &original_bytes)
+            .unwrap();
+        assert!(ops.file_exists(&existing_target).unwrap());
+        assert_eq!(
+            ops.read_file_bytes(&existing_target).unwrap(),
+            Some(original_bytes.clone())
+        );
+
+        let outcome = ops.backup_file(&existing_target, &backup_file).unwrap();
+        assert!(outcome.existed_before);
+        assert_eq!(outcome.backup_path.as_deref(), Some(backup_file.as_path()));
+        assert_eq!(
+            ops.read_file_bytes(&backup_file).unwrap(),
+            Some(original_bytes.clone())
+        );
+
+        ops.write_file_bytes(&existing_target, &preset_bytes)
+            .unwrap();
+        assert_eq!(
+            ops.read_file_bytes(&existing_target).unwrap(),
+            Some(preset_bytes)
+        );
+        assert!(!part_path_for(&existing_target).exists());
+
+        ops.restore_file(&existing_target, Some(&backup_file), true)
+            .unwrap();
+        assert_eq!(
+            ops.read_file_bytes(&existing_target).unwrap(),
+            Some(original_bytes)
+        );
+
+        // Case 2: Non-existing target -> backup reports existed_before=false, write creates it, restore removes it.
+        let new_target = dir.path().join("fresh").join("settings.toml");
+        let new_backup = dir.path().join("backups").join("settings.toml.bak");
+        assert!(!ops.file_exists(&new_target).unwrap());
+        assert_eq!(ops.read_file_bytes(&new_target).unwrap(), None);
+
+        let missing_outcome = ops.backup_file(&new_target, &new_backup).unwrap();
+        assert!(!missing_outcome.existed_before);
+        assert!(missing_outcome.backup_path.is_none());
+        assert!(!new_backup.exists());
+
+        ops.write_file_bytes(&new_target, b"preset = true\n")
+            .unwrap();
+        assert!(ops.file_exists(&new_target).unwrap());
+
+        ops.restore_file(&new_target, None, false).unwrap();
+        assert!(!ops.file_exists(&new_target).unwrap());
+
+        // Idempotent restore when already absent.
+        ops.restore_file(&new_target, None, false).unwrap();
+
+        // Restoring preexisting file without backup_path fails cleanly.
+        assert!(matches!(
+            ops.restore_file(&existing_target, None, true),
+            Err(WinOpsError::FileBackup(_))
+        ));
     }
 }

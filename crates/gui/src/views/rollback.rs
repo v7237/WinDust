@@ -1,7 +1,7 @@
 use egui::{Align, Layout, RichText, ScrollArea, Sense, Ui};
-use windust_core::{RollbackTarget, SessionStatus};
+use windust_core::{RollbackTarget, SessionStatus, i18n};
 
-use crate::present::{format_session_kind, format_session_status};
+use crate::present::{format_session_kind, format_session_status, tr};
 use crate::state::{GuiState, PendingConfirm};
 use crate::theme::{self, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone};
 use crate::views::QueuedCmd;
@@ -10,6 +10,7 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `Rollback` view.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let busy = state.is_busy();
+    let s = i18n::strings(state.lang);
     let has_active = state.active_session_count() > 0;
     let selected_active = state.selected_session_id.as_ref().and_then(|id| {
         state
@@ -21,7 +22,13 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
             .map(|s| s.id.clone())
     });
 
-    if theme::danger_button(ui, "Rollback All", !busy && has_active).clicked() {
+    if theme::danger_button(
+        ui,
+        tr(state.lang, "Rollback All", "Revertir Todo"),
+        !busy && has_active,
+    )
+    .clicked()
+    {
         state.pending_confirm = Some(PendingConfirm::Rollback {
             target: RollbackTarget::All,
             description: format!(
@@ -31,15 +38,19 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
         });
     }
 
-    if theme::primary_button(ui, "Rollback Last", !busy && has_active).clicked() {
+    if theme::primary_button(ui, s.action_rollback, !busy && has_active).clicked() {
         state.pending_confirm = Some(PendingConfirm::Rollback {
             target: RollbackTarget::Last,
             description: "Revert the latest active Apply session and any dependent Repair sessions, restoring the original pre-Apply state. Preexisting apps are preserved.".to_owned(),
         });
     }
 
-    if theme::secondary_button(ui, "Rollback Selected", !busy && selected_active.is_some())
-        .clicked()
+    if theme::secondary_button(
+        ui,
+        tr(state.lang, "Rollback Selected", "Revertir Seleccionada"),
+        !busy && selected_active.is_some(),
+    )
+    .clicked()
         && let Some(session_id) = selected_active.clone()
     {
         state.pending_confirm = Some(PendingConfirm::Rollback {
@@ -50,12 +61,16 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
         });
     }
 
-    if theme::secondary_button(ui, "Dry Run", !busy && has_active).clicked() {
+    if theme::secondary_button(ui, s.action_dry_run, !busy && has_active).clicked() {
         let target = selected_active
             .map(RollbackTarget::Session)
             .unwrap_or(RollbackTarget::Last);
         queue.push(QueuedCmd::new(
-            "Running rollback dry-run...",
+            tr(
+                state.lang,
+                "Running rollback dry-run...",
+                "Ejecutando simulacion de rollback...",
+            ),
             WorkerCmd::Rollback {
                 target,
                 dry_run: true,
@@ -63,9 +78,13 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
         ));
     }
 
-    if theme::secondary_button(ui, "Refresh", !busy).clicked() {
+    if theme::secondary_button(ui, s.action_refresh, !busy).clicked() {
         queue.push(QueuedCmd::new(
-            "Refreshing journal history...",
+            tr(
+                state.lang,
+                "Refreshing journal history...",
+                "Actualizando historial del diario...",
+            ),
             WorkerCmd::RefreshStatus,
         ));
     }

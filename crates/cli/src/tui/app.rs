@@ -270,6 +270,7 @@ impl<'a> TuiApp<'a> {
         let opts = PlanOptions {
             skip_restore_point: self.skip_restore_point,
             allow_tier1: self.allow_tier1,
+            ..PlanOptions::default()
         };
         match self.engine.plan(&source, &opts) {
             Ok(plan) => {

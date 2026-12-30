@@ -1,7 +1,10 @@
 use egui::{Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+use windust_core::i18n;
 use windust_winops::DriftGuardTrigger;
 
-use crate::present::{describe_drift_item, format_drift_guard_status, format_drift_guard_trigger};
+use crate::present::{
+    describe_drift_item, format_drift_guard_status, format_drift_guard_trigger, tr,
+};
 use crate::state::{GuiState, PendingConfirm};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
@@ -13,29 +16,38 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `Doctor` view.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let busy = state.is_busy();
+    let s = i18n::strings(state.lang);
     let drift_count = state.drift_count();
     let requires_admin = state
         .doctor_report
         .as_ref()
         .is_some_and(|r| r.requires_admin_to_fix);
 
-    if theme::primary_button(ui, "Repair Drift", !busy && drift_count > 0).clicked() {
+    if theme::primary_button(ui, s.action_repair, !busy && drift_count > 0).clicked() {
         state.pending_confirm = Some(PendingConfirm::RepairDrift {
             drift_count,
             requires_admin,
         });
     }
 
-    if theme::secondary_button(ui, "Dry Run Fix", !busy && drift_count > 0).clicked() {
+    if theme::secondary_button(ui, s.action_dry_run, !busy && drift_count > 0).clicked() {
         queue.push(QueuedCmd::new(
-            "Running doctor dry-run...",
+            tr(
+                state.lang,
+                "Running doctor dry-run...",
+                "Ejecutando simulacion de reparacion...",
+            ),
             WorkerCmd::DoctorFix { dry_run: true },
         ));
     }
 
-    if theme::secondary_button(ui, "Scan Drift", !busy).clicked() {
+    if theme::secondary_button(ui, s.action_refresh, !busy).clicked() {
         queue.push(QueuedCmd::new(
-            "Scanning system drift...",
+            tr(
+                state.lang,
+                "Scanning system drift...",
+                "Escaneando desviaciones del sistema...",
+            ),
             WorkerCmd::RefreshDoctor,
         ));
     }
@@ -241,7 +253,7 @@ fn draw_drift_guard_card(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("DRIFT GUARD")
+                RichText::new(i18n::strings(state.lang).header_drift_guard)
                     .monospace()
                     .size(11.0)
                     .color(TEXT_SECONDARY)

@@ -1,7 +1,7 @@
 use egui::{Align, Layout, RichText, ScrollArea, Ui};
-use windust_core::{LiveItemState, PlanStep};
+use windust_core::{LiveItemState, PlanStep, i18n};
 
-use crate::present::{describe_plan_step, format_severity, plan_step_group};
+use crate::present::{describe_plan_step, format_severity, plan_step_group, tr};
 use crate::state::{GuiState, ProfileIoMode};
 use crate::theme::{self, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone};
 use crate::views::QueuedCmd;
@@ -10,35 +10,36 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `Plan & Apply` view.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let busy = state.is_busy();
+    let s = i18n::strings(state.lang);
     let has_plan = state.current_plan.is_some();
     let preflight_blocked = state
         .preflight
         .as_ref()
         .is_some_and(windust_core::PreflightReport::has_blocking);
 
-    if theme::primary_button(ui, "Apply Plan", !busy && has_plan && !preflight_blocked).clicked()
+    if theme::primary_button(ui, s.action_apply, !busy && has_plan && !preflight_blocked).clicked()
         && let Some(plan) = &state.current_plan
     {
         state.pending_confirm = Some(state.build_apply_confirm(plan));
     }
 
-    if theme::secondary_button(ui, "Dry Run", !busy && has_plan).clicked()
+    if theme::secondary_button(ui, s.action_dry_run, !busy && has_plan).clicked()
         && let Some(plan) = state.current_plan.clone()
     {
         let opts = state.apply_options(true);
         queue.push(QueuedCmd::new(
-            "Running dry-run...",
+            tr(state.lang, "Running dry-run...", "Ejecutando simulacion..."),
             WorkerCmd::Apply { plan, opts },
         ));
     }
 
-    if theme::secondary_button(ui, "Export .ps1", !busy && has_plan).clicked() {
+    if theme::secondary_button(ui, s.action_export_ps1, !busy && has_plan).clicked() {
         state.open_profile_modal(ProfileIoMode::ExportPs1);
     }
 
-    if theme::secondary_button(ui, "Refresh Plan", !busy).clicked() {
+    if theme::secondary_button(ui, s.action_refresh, !busy).clicked() {
         queue.push(QueuedCmd::new(
-            "Refreshing plan...",
+            tr(state.lang, "Refreshing plan...", "Actualizando plan..."),
             state.refresh_plan_cmd(),
         ));
     }
@@ -172,7 +173,11 @@ fn draw_preflight_and_options(ui: &mut Ui, state: &mut GuiState, options_changed
                 "Ready".to_owned()
             }
         });
-        theme::section_header(ui, "PRE-FLIGHT READINESS", meta.as_deref());
+        theme::section_header(
+            ui,
+            i18n::strings(state.lang).header_preflight,
+            meta.as_deref(),
+        );
         ui.add_space(6.0);
 
         if let Some(preflight) = &state.preflight {
@@ -317,7 +322,7 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
             plan.optimizations.len(),
             plan.apps.len()
         );
-        theme::section_header(ui, "EXECUTION PLAN", Some(&meta));
+        theme::section_header(ui, i18n::strings(state.lang).header_plan, Some(&meta));
         ui.add_space(6.0);
 
         let custom_overrides = state.custom_override_optimizations_for_plan(&plan);
@@ -481,18 +486,19 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                     .size(11.2)
                     .color(TEXT_MUTED),
             );
+            let s = i18n::strings(state.lang);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::primary_button(ui, "Apply Plan", !busy && !preflight_blocked).clicked() {
+                if theme::primary_button(ui, s.action_apply, !busy && !preflight_blocked).clicked() {
                     state.pending_confirm = Some(state.build_apply_confirm(&plan));
                 }
-                if theme::secondary_button(ui, "Dry Run", !busy).clicked() {
+                if theme::secondary_button(ui, s.action_dry_run, !busy).clicked() {
                     let opts = state.apply_options(true);
                     queue.push(QueuedCmd::new(
-                        "Running dry-run...",
+                        tr(state.lang, "Running dry-run...", "Ejecutando simulacion..."),
                         WorkerCmd::Apply { plan, opts },
                     ));
                 }
-                if theme::secondary_button(ui, "Export .ps1", !busy).clicked() {
+                if theme::secondary_button(ui, s.action_export_ps1, !busy).clicked() {
                     state.open_profile_modal(ProfileIoMode::ExportPs1);
                 }
             });

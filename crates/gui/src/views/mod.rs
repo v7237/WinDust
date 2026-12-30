@@ -5,6 +5,7 @@ pub mod optimizations;
 pub mod palette;
 pub mod plan_apply;
 pub mod rollback;
+pub mod unattend;
 
 use crate::worker::WorkerCmd;
 

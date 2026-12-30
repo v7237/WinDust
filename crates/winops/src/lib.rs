@@ -32,10 +32,12 @@ pub use providers::{
     write_portable_meta,
 };
 pub use real_windows::{
-    HKCU_RUN_PATH, RealAppxOps, RealAutostartOps, RealDownloader, RealOptionalFeatureOps,
-    RealRegistryOps, RealServiceOps, RealSystemBackend, RealSystemInspector, RealTaskSchedulerOps,
+    HKCU_RUN_PATH, RealAppxOps, RealAutostartOps, RealDnsOps, RealDownloader, RealFileBackupOps,
+    RealOptionalFeatureOps, RealPowerOps, RealRegistryOps, RealServiceOps, RealSystemBackend,
+    RealSystemInspector, RealTaskSchedulerOps, battery_flag_indicates_battery,
     decode_schtasks_xml_bytes, ensure_quoted_run_command, parse_appx_query_output,
-    parse_dism_feature_state, parse_task_enabled_from_xml, render_windust_task_xml,
-    stream_and_verify, validate_download_url,
+    parse_dism_feature_state, parse_dns_query_output, parse_powercfg_active_scheme_guid,
+    parse_task_enabled_from_xml, render_windust_task_xml, stream_and_verify, validate_download_url,
+    validate_interface_name, validate_ipv4_address, validate_power_scheme_guid,
 };
 pub use traits::*;

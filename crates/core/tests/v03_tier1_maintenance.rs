@@ -202,6 +202,7 @@ fn scheduled_task_apply_drift_doctor_fix_and_rollback_last_restores_prior_enable
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: false,
+                ..PlanOptions::default()
             },
         )
         .expect("plan tasks");
@@ -311,6 +312,7 @@ fn wufb_security_only_writes_exact_keys_on_pro_and_blocks_on_home() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: false,
+                ..PlanOptions::default()
             },
         )
         .expect("plan WUfB on Pro");
@@ -433,6 +435,7 @@ fn tier1_gate_appx_online_rollback_and_home_edition_optional_features() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: true,
+                ..PlanOptions::default()
             },
         )
         .expect("Tier 1 plan allowed");
@@ -522,6 +525,7 @@ fn tier1_gate_appx_online_rollback_and_home_edition_optional_features() {
                 &PlanOptions {
                     skip_restore_point: true,
                     allow_tier1: true,
+                    ..PlanOptions::default()
                 },
             )
             .expect("plan builds");
@@ -557,6 +561,7 @@ fn tier1_gate_appx_online_rollback_and_home_edition_optional_features() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: true,
+                ..PlanOptions::default()
             },
         )
         .expect("WSL2 plan");
@@ -628,6 +633,7 @@ fn ps1_export_emits_auditable_v03_steps_without_obfuscation() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: true,
+                ..PlanOptions::default()
             },
         )
         .expect("plan v03 export");
@@ -673,6 +679,7 @@ fn upgrade_managed_apps_portable_sha256_lock_preexisting_and_winget() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: false,
+                ..PlanOptions::default()
             },
         )
         .expect("plan install");
@@ -995,6 +1002,7 @@ fn maintenance_enforces_uac_supports_dry_run_streaming_logs_and_cancel() {
             &PlanOptions {
                 skip_restore_point: true,
                 allow_tier1: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();

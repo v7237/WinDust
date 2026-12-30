@@ -1,10 +1,10 @@
 use egui::{Align, Button, CornerRadius, Layout, RichText, ScrollArea, Stroke, TextEdit, Ui};
 use windust_catalog::{AppCategory, AppEntry};
-use windust_core::UpgradeStatus;
+use windust_core::{UpgradeStatus, i18n};
 
 use crate::present::{
     format_app_sources, format_catalog_trust, format_probe, format_rank_badge, format_stars,
-    format_tier, format_upgrade_status,
+    format_tier, format_upgrade_status, tr,
 };
 use crate::state::{AppTierFilter, GuiState};
 use crate::theme::{
@@ -17,19 +17,34 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `App Replacements` view.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let enabled = !state.is_busy();
-    if theme::secondary_button(ui, "Upgrade Managed Apps", enabled).clicked() {
+    let s = i18n::strings(state.lang);
+    if theme::secondary_button(ui, s.action_upgrade_apps, enabled).clicked() {
         queue.push(QueuedCmd::new(
-            "Upgrading managed apps...",
+            tr(
+                state.lang,
+                "Upgrading managed apps...",
+                "Actualizando apps gestionadas...",
+            ),
             WorkerCmd::UpgradeApps { dry_run: false },
         ));
     }
-    if theme::secondary_button(ui, "Check Upgrades", enabled).clicked() {
+    if theme::secondary_button(
+        ui,
+        tr(state.lang, "Check Upgrades", "Comprobar mejoras"),
+        enabled,
+    )
+    .clicked()
+    {
         queue.push(QueuedCmd::new(
-            "Checking managed app upgrades...",
+            tr(
+                state.lang,
+                "Checking managed app upgrades...",
+                "Comprobando actualizaciones...",
+            ),
             WorkerCmd::UpgradeApps { dry_run: true },
         ));
     }
-    if theme::secondary_button(ui, "Re-probe Installed", enabled).clicked() {
+    if theme::secondary_button(ui, s.action_refresh, enabled).clicked() {
         queue.push(QueuedCmd::new("Probing apps...", WorkerCmd::ProbeAll));
     }
     theme::pill_badge(
@@ -94,10 +109,14 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                 let text = if active { ACCENT } else { TEXT_SECONDARY };
                 if ui
                     .add(
-                        Button::new(RichText::new(tier_filter.label()).size(11.5).color(text))
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(5)),
+                        Button::new(
+                            RichText::new(tier_filter.label_for(state.lang))
+                                .size(11.5)
+                                .color(text),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .corner_radius(CornerRadius::same(5)),
                     )
                     .clicked()
                 {

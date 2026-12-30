@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use windust_catalog::Catalog;
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptionalFeatureState, RegHive, RegValue, RegistryKeySpec,
-    ServiceStartType, SystemBackend, find_optimization, ifeo::ifeo_debugger_key,
+    DnsConfig, DnsPreset, InstallProbe, OptimizationAction, OptionalFeatureState, RegHive,
+    RegValue, RegistryKeySpec, ServiceStartType, SystemBackend, find_optimization,
+    ifeo::ifeo_debugger_key,
 };
 
 use crate::engine::revert_single_entry;
@@ -13,6 +15,8 @@ use crate::journal::{JournalEntry, JournalSession, JournalStore};
 use crate::paths::WinDustPaths;
 use crate::prefetch::prefetch_apps;
 use crate::preflight::uac_blocking_report;
+use crate::presets::{apply_app_preset, preset_spec};
+use crate::v04_contracts::AppPresetId;
 use crate::{SessionKind, SessionStatus};
 
 /// Individual configuration drift detected by comparing effective active journal state
@@ -74,6 +78,25 @@ pub enum DriftItem {
         optimization_id: String,
         requires_admin: bool,
     },
+    PowerScheme {
+        expected_guid: String,
+        actual_guid: String,
+        optimization_id: String,
+        requires_admin: bool,
+    },
+    Dns {
+        interface_name: String,
+        expected_preset: DnsPreset,
+        actual: DnsConfig,
+        optimization_id: String,
+        requires_admin: bool,
+    },
+    AppPreset {
+        app_id: String,
+        config_path: PathBuf,
+        missing: bool,
+        requires_admin: bool,
+    },
 }
 
 impl DriftItem {
@@ -87,7 +110,10 @@ impl DriftItem {
             | Self::ManagedAppMissing { requires_admin, .. }
             | Self::ScheduledTask { requires_admin, .. }
             | Self::AppxPackage { requires_admin, .. }
-            | Self::OptionalFeature { requires_admin, .. } => *requires_admin,
+            | Self::OptionalFeature { requires_admin, .. }
+            | Self::PowerScheme { requires_admin, .. }
+            | Self::Dns { requires_admin, .. }
+            | Self::AppPreset { requires_admin, .. } => *requires_admin,
         }
     }
 
@@ -104,6 +130,13 @@ impl DriftItem {
             Self::ScheduledTask { task_path, .. } => format!("task:{task_path}"),
             Self::AppxPackage { package_name, .. } => format!("appx:{package_name}"),
             Self::OptionalFeature { feature_name, .. } => format!("feature:{feature_name}"),
+            Self::PowerScheme { expected_guid, .. } => format!("power:{expected_guid}"),
+            Self::Dns {
+                interface_name,
+                expected_preset,
+                ..
+            } => format!("dns:{interface_name}({})", expected_preset.as_str()),
+            Self::AppPreset { app_id, .. } => format!("preset:{app_id}"),
         }
     }
 }
@@ -166,6 +199,9 @@ pub(crate) struct DesiredState {
     pub(crate) tasks: BTreeMap<String, (String, bool, String)>,
     pub(crate) appx_removals: BTreeMap<String, DesiredAppxRemoval>,
     pub(crate) optional_features: BTreeMap<String, (String, bool, String)>,
+    pub(crate) power_scheme: Option<(String, String)>,
+    pub(crate) dns: BTreeMap<String, (String, DnsPreset, String)>,
+    pub(crate) app_presets: BTreeMap<String, (String, PathBuf)>,
 }
 
 pub(crate) fn hive_rank(hive: RegHive) -> u8 {
@@ -308,6 +344,37 @@ pub(crate) fn reconstruct_desired_state(active_sessions: &[JournalSession]) -> D
                             *applied_enabled,
                             optimization_id.clone(),
                         ),
+                    );
+                }
+                JournalEntry::PowerSchemeChange {
+                    applied_guid,
+                    optimization_id,
+                    ..
+                } => {
+                    desired.power_scheme = Some((applied_guid.clone(), optimization_id.clone()));
+                }
+                JournalEntry::DnsChange {
+                    prior,
+                    applied_preset,
+                    optimization_id,
+                } => {
+                    desired.dns.insert(
+                        prior.interface_name.to_ascii_lowercase(),
+                        (
+                            prior.interface_name.clone(),
+                            *applied_preset,
+                            optimization_id.clone(),
+                        ),
+                    );
+                }
+                JournalEntry::AppPresetChange {
+                    app_id,
+                    config_path,
+                    ..
+                } => {
+                    desired.app_presets.insert(
+                        app_id.to_ascii_lowercase(),
+                        (app_id.clone(), config_path.clone()),
                     );
                 }
             }
@@ -463,6 +530,62 @@ pub fn run_doctor(
                 optimization_id: optimization_id.clone(),
                 requires_admin: true,
             });
+        }
+    }
+
+    // 9. Power scheme (v0.4)
+    if let Some((expected_guid, optimization_id)) = &desired.power_scheme {
+        let actual_guid = backend.power().active_power_scheme()?;
+        if !actual_guid.eq_ignore_ascii_case(expected_guid) {
+            items.push(DriftItem::PowerScheme {
+                expected_guid: expected_guid.clone(),
+                actual_guid,
+                optimization_id: optimization_id.clone(),
+                requires_admin: false,
+            });
+        }
+    }
+
+    // 10. DNS configuration (v0.4)
+    for (interface_name, expected_preset, optimization_id) in desired.dns.values() {
+        let actual = backend.dns().query_active_dns()?;
+        if actual.interface_name.eq_ignore_ascii_case(interface_name)
+            && !dns_matches_preset(&actual, *expected_preset)
+        {
+            items.push(DriftItem::Dns {
+                interface_name: interface_name.clone(),
+                expected_preset: *expected_preset,
+                actual,
+                optimization_id: optimization_id.clone(),
+                requires_admin: true,
+            });
+        }
+    }
+
+    // 11. Application cohesion presets (v0.4)
+    for (app_id, config_path) in desired.app_presets.values() {
+        let Ok(preset_id) = app_id.parse::<AppPresetId>() else {
+            continue;
+        };
+        let expected_bytes = preset_spec(preset_id).contents.as_bytes();
+        match backend.file_backup().read_file_bytes(config_path)? {
+            None => {
+                items.push(DriftItem::AppPreset {
+                    app_id: app_id.clone(),
+                    config_path: config_path.clone(),
+                    missing: true,
+                    requires_admin: false,
+                });
+            }
+            Some(actual_bytes) if actual_bytes != expected_bytes => {
+                items.push(DriftItem::AppPreset {
+                    app_id: app_id.clone(),
+                    config_path: config_path.clone(),
+                    missing: false,
+                    requires_admin: false,
+                });
+            }
+            Some(_) => {}
         }
     }
 
@@ -815,6 +938,66 @@ fn apply_single_drift_fix(
             }
             journal.save_atomic(session)?;
             Ok(())
+        }
+
+        DriftItem::PowerScheme {
+            expected_guid,
+            actual_guid,
+            optimization_id,
+            ..
+        } => {
+            session.entries.push(JournalEntry::PowerSchemeChange {
+                prior_guid: actual_guid.clone(),
+                applied_guid: expected_guid.clone(),
+                optimization_id: optimization_id.clone(),
+            });
+            journal.save_atomic(session)?;
+
+            backend.power().set_power_scheme(expected_guid)?;
+            Ok(())
+        }
+
+        DriftItem::Dns {
+            interface_name,
+            expected_preset,
+            actual,
+            optimization_id,
+            ..
+        } => {
+            session.entries.push(JournalEntry::DnsChange {
+                prior: actual.clone(),
+                applied_preset: *expected_preset,
+                optimization_id: optimization_id.clone(),
+            });
+            journal.save_atomic(session)?;
+
+            backend.dns().set_dns(interface_name, *expected_preset)?;
+            Ok(())
+        }
+
+        DriftItem::AppPreset {
+            app_id,
+            config_path,
+            ..
+        } => {
+            let preset_id: AppPresetId = app_id.parse().map_err(CoreError::InvalidPlan)?;
+            apply_app_preset(preset_id, config_path, session, backend, paths, journal)?;
+            Ok(())
+        }
+    }
+}
+
+fn dns_matches_preset(actual: &DnsConfig, expected: DnsPreset) -> bool {
+    match expected {
+        DnsPreset::Dhcp => actual.is_dhcp && actual.servers.is_empty(),
+        preset => {
+            !actual.is_dhcp
+                && actual.servers.len() == preset.ipv4_servers().len()
+                && actual
+                    .servers
+                    .iter()
+                    .zip(preset.ipv4_servers())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
         }
     }
 }

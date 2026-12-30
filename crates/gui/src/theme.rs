@@ -100,6 +100,7 @@ pub enum NavIcon {
     Doctor,
     Rollback,
     Maintenance,
+    UnattendBuilder,
 }
 
 /// Loads native Windows Segoe UI and Consolas fonts when present, falling back to egui defaults.
@@ -616,6 +617,30 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                 s,
             );
         }
+        NavIcon::UnattendBuilder => {
+            // Crisp geometric XML document frame with angle brackets `< >`.
+            let box_r = rect.shrink(1.5);
+            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            let c = rect.center();
+            // Left bracket `<`
+            p.line_segment(
+                [Pos2::new(c.x - 1.2, c.y - 2.3), Pos2::new(c.x - 3.6, c.y)],
+                s,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 3.6, c.y), Pos2::new(c.x - 1.2, c.y + 2.3)],
+                s,
+            );
+            // Right bracket `>`
+            p.line_segment(
+                [Pos2::new(c.x + 1.2, c.y - 2.3), Pos2::new(c.x + 3.6, c.y)],
+                s,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 3.6, c.y), Pos2::new(c.x + 1.2, c.y + 2.3)],
+                s,
+            );
+        }
     }
 }
 
@@ -866,7 +891,7 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 }
 
 /// Subtle `Search (Ctrl+K)` pill trigger rendered in the top header.
-pub fn search_pill_button(ui: &mut Ui) -> Response {
+pub fn search_pill_button(ui: &mut Ui, label: &str) -> Response {
     let resp = Frame::new()
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -875,7 +900,7 @@ pub fn search_pill_button(ui: &mut Ui) -> Response {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 draw_search_icon(ui, TEXT_MUTED);
-                ui.label(RichText::new("Search").size(11.8).color(TEXT_SECONDARY));
+                ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
                 ui.add_space(4.0);
                 Frame::new()
                     .fill(BG_SURFACE)
@@ -930,4 +955,52 @@ pub fn hairline_divider(ui: &mut Ui) {
         Stroke::new(1.0_f32, BORDER_SUBTLE),
         StrokeKind::Inside,
     );
+}
+
+/// Compact segmented `EN | ES` selector for the sidebar (instant switch, 0% idle CPU).
+pub fn segmented_lang_selector(ui: &mut Ui, current_is_es: bool) -> Option<bool> {
+    let mut picked: Option<bool> = None;
+    Frame::new()
+        .fill(BG_BASE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (label, is_es) in [("EN", false), ("ES", true)] {
+                    let active = current_is_es == is_es;
+                    let fill = if active {
+                        ACCENT_TINT
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let border = if active {
+                        Stroke::new(1.0_f32, ACCENT_BORDER)
+                    } else {
+                        Stroke::NONE
+                    };
+                    let text_color = if active { ACCENT } else { TEXT_MUTED };
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(label)
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(text_color)
+                                    .strong(),
+                            )
+                            .fill(fill)
+                            .stroke(border)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(28.0, 18.0)),
+                        )
+                        .clicked()
+                        && !active
+                    {
+                        picked = Some(is_es);
+                    }
+                }
+            });
+        });
+    picked
 }

@@ -7,21 +7,23 @@ use windust_catalog::{
     AppCategory, Catalog, CatalogTrustState, SCHEMA_VERSION, Tier, TweakId, UserProfileFile,
 };
 use windust_core::{
-    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, DriftGuardConfig, DriftGuardStatus,
-    ExecutionPlan, LiveItemState, LiveOptimizationStatus, LiveStateSnapshot, PlanOptions,
-    PlanSource, PlanStep, PreflightReport, RollbackReport, RollbackTarget, SessionSummary,
-    StatusReport, UpgradeReport, UpgradeStatus, WinDustPaths,
+    AppPresetId, ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, DriftGuardConfig,
+    DriftGuardStatus, ExecutionPlan, Lang, LiveItemState, LiveOptimizationStatus,
+    LiveStateSnapshot, PlanOptions, PlanSource, PlanStep, PreflightReport, RollbackReport,
+    RollbackTarget, SessionSummary, StatusReport, UnattendConfig, UnattendWindustSource,
+    UpgradeReport, UpgradeStatus, WinDustPaths, generate_autounattend_xml, i18n,
 };
 use windust_winops::{
-    DriftGuardTrigger, InstallProbe, MaintenanceResult, MaintenanceTaskId, OptimizationCategory,
-    OptimizationItem, OptimizationSafety, OptimizationTier, WindowsEdition, all_optimizations,
-    optimization_ids_for_tweak, optimizations_by_category,
+    DnsPreset, DriftGuardTrigger, InstallProbe, MaintenanceResult, MaintenanceTaskId,
+    OptimizationCategory, OptimizationItem, OptimizationSafety, OptimizationTier,
+    PowerSchemePreset, WindowsEdition, all_optimizations, optimization_ids_for_tweak,
+    optimizations_by_category,
 };
 
 use crate::theme::{NavIcon, Tone};
 use crate::worker::{SystemSnapshot, WorkerCmd, WorkerEvent};
 
-/// Active top-level navigation view (6 dedicated executive views).
+/// Active top-level navigation view (7 dedicated executive views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Optimizations,
@@ -30,42 +32,46 @@ pub enum NavTab {
     Doctor,
     Rollback,
     Maintenance,
+    UnattendBuilder,
 }
 
 impl NavTab {
+    #[cfg(test)]
+    pub const ALL: &'static [Self] = &[
+        Self::Optimizations,
+        Self::AppReplacements,
+        Self::PlanApply,
+        Self::Doctor,
+        Self::Rollback,
+        Self::Maintenance,
+        Self::UnattendBuilder,
+    ];
+
     #[must_use]
-    pub const fn title(self) -> &'static str {
+    pub const fn title_for(self, lang: Lang) -> &'static str {
+        let s = i18n::strings(lang);
         match self {
-            Self::Optimizations => "Optimizations",
-            Self::AppReplacements => "App Replacements",
-            Self::PlanApply => "Plan & Apply",
-            Self::Doctor => "Doctor",
-            Self::Rollback => "Rollback",
-            Self::Maintenance => "Maintenance",
+            Self::Optimizations => s.nav_optimizations,
+            Self::AppReplacements => s.nav_apps,
+            Self::PlanApply => s.nav_plan_apply,
+            Self::Doctor => s.nav_doctor,
+            Self::Rollback => s.nav_rollback,
+            Self::Maintenance => s.nav_maintenance,
+            Self::UnattendBuilder => s.nav_unattend,
         }
     }
 
     #[must_use]
-    pub const fn subtitle(self) -> &'static str {
+    pub const fn subtitle_for(self, lang: Lang) -> &'static str {
+        let s = i18n::strings(lang);
         match self {
-            Self::Optimizations => {
-                "Granular Tier 0 privacy, task, WUfB, UX, service, browser tweaks plus opt-in Tier 1 controls."
-            }
-            Self::AppReplacements => {
-                "Ranked native replacements grouped by the Windows 11 bottlenecks they solve."
-            }
-            Self::PlanApply => {
-                "Review pre-flight readiness and ordered steps before mutating the OS."
-            }
-            Self::Doctor => {
-                "Detect and repair configuration drift and manage optional Drift Guard monitoring."
-            }
-            Self::Rollback => {
-                "Inspect journal history and revert sessions cleanly in strict LIFO order."
-            }
-            Self::Maintenance => {
-                "1-click non-destructive Windows health, network, update cache, and Store repair with live logs."
-            }
+            Self::Optimizations => s.nav_optimizations_subtitle,
+            Self::AppReplacements => s.nav_apps_subtitle,
+            Self::PlanApply => s.nav_plan_apply_subtitle,
+            Self::Doctor => s.nav_doctor_subtitle,
+            Self::Rollback => s.nav_rollback_subtitle,
+            Self::Maintenance => s.nav_maintenance_subtitle,
+            Self::UnattendBuilder => s.nav_unattend_subtitle,
         }
     }
 
@@ -78,6 +84,127 @@ impl NavTab {
             Self::Doctor => NavIcon::Doctor,
             Self::Rollback => NavIcon::Rollback,
             Self::Maintenance => NavIcon::Maintenance,
+            Self::UnattendBuilder => NavIcon::UnattendBuilder,
+        }
+    }
+}
+
+/// Quick live-state filter on the `Optimizations` view (`All` / `Drifted` / `Custom` / `WinDust`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptLiveStateFilter {
+    #[default]
+    All,
+    Drifted,
+    Custom,
+    WinDust,
+}
+
+impl OptLiveStateFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Drifted, Self::Custom, Self::WinDust];
+
+    #[must_use]
+    pub const fn label(self, lang: Lang) -> &'static str {
+        let s = i18n::strings(lang);
+        match self {
+            Self::All => s.filter_all,
+            Self::Drifted => s.filter_drifted,
+            Self::Custom => s.filter_custom,
+            Self::WinDust => s.filter_windust,
+        }
+    }
+}
+
+/// FirstLogon WinDust bootstrap mode inside the Unattend Builder form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnattendWindustMode {
+    #[default]
+    OfflineUsb,
+    Sha256Url,
+    None,
+}
+
+/// Headless-testable state for the `Unattend Builder` view.
+/// Preview XML is regenerated ONLY on form edits (strict 0% idle CPU invariant).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnattendBuilderState {
+    pub config: UnattendConfig,
+    pub windust_mode: UnattendWindustMode,
+    pub embedded_profile_id: String,
+    pub url_input: String,
+    pub sha256_input: String,
+    pub url_profile_id: String,
+    pub display_name_input: String,
+    pub password_input: String,
+    pub output_path: String,
+    pub cached_xml_preview: String,
+    pub validation_error: Option<String>,
+    pub preview_generation_count: usize,
+    pub last_save_notice: Option<StatusNotice>,
+}
+
+impl UnattendBuilderState {
+    #[must_use]
+    pub fn new(default_output_path: PathBuf) -> Self {
+        let config = UnattendConfig::default();
+        let mut state = Self {
+            config,
+            windust_mode: UnattendWindustMode::OfflineUsb,
+            embedded_profile_id: "safe-debloat".to_owned(),
+            url_input: "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe"
+                .to_owned(),
+            sha256_input: String::new(),
+            url_profile_id: "safe-debloat".to_owned(),
+            display_name_input: String::new(),
+            password_input: String::new(),
+            output_path: default_output_path.to_string_lossy().into_owned(),
+            cached_xml_preview: String::new(),
+            validation_error: None,
+            preview_generation_count: 0,
+            last_save_notice: None,
+        };
+        state.rebuild_preview();
+        state
+    }
+
+    /// Synchronizes form inputs into `self.config` and deterministically refreshes the XML preview
+    /// and validation error state. Called ONLY when inputs change, never per frame.
+    pub fn rebuild_preview(&mut self) {
+        self.config.display_name = if self.display_name_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.display_name_input.clone())
+        };
+        self.config.password = if self.password_input.is_empty() {
+            None
+        } else {
+            Some(self.password_input.clone())
+        };
+        self.config.windust_source = match self.windust_mode {
+            UnattendWindustMode::OfflineUsb => UnattendWindustSource::EmbeddedProfile {
+                profile_id: self.embedded_profile_id.clone(),
+            },
+            UnattendWindustMode::Sha256Url => UnattendWindustSource::Sha256Url {
+                url: self.url_input.clone(),
+                sha256: self.sha256_input.clone(),
+                profile_id: if self.url_profile_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.url_profile_id.clone())
+                },
+            },
+            UnattendWindustMode::None => UnattendWindustSource::None,
+        };
+
+        self.preview_generation_count += 1;
+        match generate_autounattend_xml(&self.config) {
+            Ok(xml) => {
+                self.validation_error = None;
+                self.cached_xml_preview = xml;
+            }
+            Err(err) => {
+                self.validation_error = Some(err.to_string());
+                self.cached_xml_preview.clear();
+            }
         }
     }
 }
@@ -92,11 +219,12 @@ pub enum OptSafetyFilter {
 
 impl OptSafetyFilter {
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label_for(self, lang: Lang) -> &'static str {
+        let s = i18n::strings(lang);
         match self {
-            Self::All => "All",
-            Self::Safe => "Safe",
-            Self::OptIn => "Opt-In",
+            Self::All => s.filter_all,
+            Self::Safe => s.filter_safe,
+            Self::OptIn => s.filter_opt_in,
         }
     }
 }
@@ -111,11 +239,12 @@ pub enum AppTierFilter {
 
 impl AppTierFilter {
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label_for(self, lang: Lang) -> &'static str {
+        let s = i18n::strings(lang);
         match self {
-            Self::All => "All Tiers",
-            Self::Stable => "Stable",
-            Self::RustEdge => "Rust-Edge",
+            Self::All => s.filter_all_tiers,
+            Self::Stable => s.filter_stable,
+            Self::RustEdge => s.filter_rust_edge,
         }
     }
 }
@@ -213,6 +342,7 @@ pub struct GuiState {
     pub renderer_label: &'static str,
 
     pub active_tab: NavTab,
+    pub lang: Lang,
     pub busy_label: Option<String>,
     pub notice: StatusNotice,
 
@@ -222,11 +352,15 @@ pub struct GuiState {
     pub selected_optimizations: BTreeSet<String>,
     pub selected_apps: BTreeSet<String>,
     pub ifeo_taskmgr_app: Option<String>,
+    pub selected_app_presets: Vec<AppPresetId>,
+    pub selected_power_scheme: Option<PowerSchemePreset>,
+    pub selected_dns_preset: Option<DnsPreset>,
 
     // Optimizations view UI state
     pub allow_tier1: bool,
     pub opt_search_query: String,
     pub opt_safety_filter: OptSafetyFilter,
+    pub opt_live_state_filter: OptLiveStateFilter,
     pub expanded_opt_categories: BTreeSet<String>,
     pub expanded_opt_details: BTreeSet<String>,
     pub live_state: Option<LiveStateSnapshot>,
@@ -280,6 +414,9 @@ pub struct GuiState {
     pub last_maintenance_result: Option<MaintenanceResult>,
     pub maintenance_error: Option<String>,
 
+    // Unattend Builder view state (deterministic preview regenerated only on edits)
+    pub unattend: UnattendBuilderState,
+
     // Left rail static system telemetry
     pub system: SystemSnapshot,
 
@@ -301,12 +438,14 @@ impl GuiState {
         expanded.insert(OptimizationCategory::PrivacyTelemetry.as_str().to_owned());
         expanded.insert(OptimizationCategory::AiCopilot.as_str().to_owned());
 
+        let default_unattend_path = paths.home.join("autounattend.xml");
         let mut state = Self {
             catalog,
             catalog_trust,
             paths,
             renderer_label,
             active_tab: NavTab::Optimizations,
+            lang: i18n::detect_system_lang(),
             busy_label: None,
             notice: StatusNotice {
                 tone: Tone::Neutral,
@@ -317,9 +456,13 @@ impl GuiState {
             selected_optimizations: BTreeSet::new(),
             selected_apps: BTreeSet::new(),
             ifeo_taskmgr_app: None,
+            selected_app_presets: Vec::new(),
+            selected_power_scheme: None,
+            selected_dns_preset: None,
             allow_tier1: false,
             opt_search_query: String::new(),
             opt_safety_filter: OptSafetyFilter::All,
+            opt_live_state_filter: OptLiveStateFilter::All,
             expanded_opt_categories: expanded,
             expanded_opt_details: BTreeSet::new(),
             live_state: None,
@@ -360,12 +503,14 @@ impl GuiState {
             maintenance_logs: Vec::new(),
             last_maintenance_result: None,
             maintenance_error: None,
+            unattend: UnattendBuilderState::new(default_unattend_path),
             system: SystemSnapshot {
                 windows_build: None,
                 windows_display_version: None,
                 windows_edition: None,
                 elevated: None,
                 winget_available: false,
+                is_battery_device: None,
             },
             pending_confirm: None,
             profile_modal: None,
@@ -386,6 +531,62 @@ impl GuiState {
 
     pub fn set_busy(&mut self, label: impl Into<String>) {
         self.busy_label = Some(label.into());
+    }
+
+    /// Switches the active UI language (`EN` / `ES`) instantaneously with 0% idle CPU.
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    /// Returns whether a curated application cohesion preset is currently selected.
+    #[must_use]
+    pub fn is_app_preset_selected(&self, preset: AppPresetId) -> bool {
+        self.selected_app_presets.contains(&preset)
+    }
+
+    /// Selects or deselects a curated application cohesion preset, maintaining canonical order.
+    pub fn set_app_preset_selected(&mut self, preset: AppPresetId, selected: bool) {
+        if selected {
+            if !self.selected_app_presets.contains(&preset) {
+                self.selected_app_presets.push(preset);
+                self.selected_app_presets.sort_by_key(|p| {
+                    AppPresetId::ALL
+                        .iter()
+                        .position(|candidate| candidate == p)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        } else {
+            self.selected_app_presets.retain(|p| *p != preset);
+        }
+    }
+
+    /// Updates the optional Power Scheme preset included in `PlanOptions`.
+    pub fn set_power_scheme(&mut self, scheme: Option<PowerSchemePreset>) {
+        self.selected_power_scheme = scheme;
+    }
+
+    /// Updates the optional DNS preset included in `PlanOptions`.
+    pub fn set_dns_preset(&mut self, preset: Option<DnsPreset>) {
+        self.selected_dns_preset = preset;
+    }
+
+    /// Refreshes the cached `autounattend.xml` preview after a form edit.
+    pub fn rebuild_unattend_preview(&mut self) {
+        self.unattend.rebuild_preview();
+    }
+
+    /// Builds `WorkerCmd::SaveAutounattendXml` when the current `UnattendConfig` and path are valid.
+    #[must_use]
+    pub fn save_autounattend_cmd(&self) -> Option<WorkerCmd> {
+        let trimmed = self.unattend.output_path.trim();
+        if trimmed.is_empty() || self.unattend.validation_error.is_some() {
+            return None;
+        }
+        Some(WorkerCmd::SaveAutounattendXml {
+            path: PathBuf::from(trimmed),
+            config: self.unattend.config.clone(),
+        })
     }
 
     /// Expands a built-in profile's `optimizations` plus any legacy `tweaks` into canonical IDs.
@@ -700,6 +901,9 @@ impl GuiState {
         PlanOptions {
             skip_restore_point: self.skip_restore_point,
             allow_tier1: self.allow_tier1,
+            power_scheme: self.selected_power_scheme,
+            dns_preset: self.selected_dns_preset,
+            app_presets: self.selected_app_presets.clone(),
         }
     }
 
@@ -1080,6 +1284,7 @@ impl GuiState {
                 self.active_tab = NavTab::Optimizations;
                 self.opt_search_query.clear();
                 self.opt_safety_filter = OptSafetyFilter::All;
+                self.opt_live_state_filter = OptLiveStateFilter::All;
                 self.expanded_opt_categories
                     .insert(category.as_str().to_owned());
                 self.highlighted_opt_id = Some(id.clone());
@@ -1159,7 +1364,7 @@ impl GuiState {
         sessions
     }
 
-    /// Returns whether an `OptimizationItem` matches the active safety filter and search query.
+    /// Returns whether an `OptimizationItem` matches the active safety filter, live-state filter, and search query.
     #[must_use]
     pub fn optimization_matches_filter(&self, item: &OptimizationItem) -> bool {
         let safety_ok = match self.opt_safety_filter {
@@ -1168,6 +1373,21 @@ impl GuiState {
             OptSafetyFilter::OptIn => item.safety == OptimizationSafety::OptIn,
         };
         if !safety_ok {
+            return false;
+        }
+        let live_ok = match self.opt_live_state_filter {
+            OptLiveStateFilter::All => true,
+            OptLiveStateFilter::Drifted => {
+                self.live_optimization_state(item.id) == Some(LiveItemState::Drifted)
+            }
+            OptLiveStateFilter::Custom => {
+                self.live_optimization_state(item.id) == Some(LiveItemState::UserCustom)
+            }
+            OptLiveStateFilter::WinDust => {
+                self.live_optimization_state(item.id) == Some(LiveItemState::WinDustApplied)
+            }
+        };
+        if !live_ok {
             return false;
         }
         let query = self.opt_search_query.trim().to_ascii_lowercase();
@@ -1714,6 +1934,22 @@ impl GuiState {
                         };
                     }
                 }
+                None
+            }
+
+            WorkerEvent::AutounattendXmlSaved { path, result } => {
+                let notice = match result {
+                    Ok(()) => StatusNotice {
+                        tone: Tone::Ok,
+                        message: format!("Saved autounattend.xml to '{}'.", path.display()),
+                    },
+                    Err(err) => StatusNotice {
+                        tone: Tone::Error,
+                        message: format!("Failed to save autounattend.xml: {err}"),
+                    },
+                };
+                self.unattend.last_save_notice = Some(notice.clone());
+                self.notice = notice;
                 None
             }
 

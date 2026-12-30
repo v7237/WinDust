@@ -8,25 +8,30 @@ use std::time::Duration;
 use tempfile::tempdir;
 use windust_catalog::{AppCategory, Catalog, CatalogSyncConfig, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftGuardConfig, DriftGuardStatus, DriftItem, LiveItemState, PlanStep,
-    ResolvedProvider, RollbackTarget, SessionKind, SessionStatus, UpgradeStatus, WinDustPaths,
+    AppPresetId, CheckSeverity, DriftGuardConfig, DriftGuardStatus, DriftItem, Lang, LiveItemState,
+    PlanStep, ResolvedProvider, RollbackTarget, SessionKind, SessionStatus, UpgradeStatus,
+    WinDustPaths, i18n,
 };
 use windust_winops::{
-    DriftGuardTrigger, InstallProbe, MaintenanceTaskId, MockSystemBackend, OptimizationCategory,
-    OptimizationSafety, OptimizationTier, RegHive, RegValue, RegistryKeySpec, ServiceStartType,
-    WindowsEdition, all_optimizations, find_optimization, optimizations_by_category,
+    DnsConfig, DnsPreset, DriftGuardTrigger, InstallProbe, MaintenanceTaskId, MockSystemBackend,
+    OptimizationCategory, OptimizationSafety, OptimizationTier, PowerSchemePreset, RegHive,
+    RegValue, RegistryKeySpec, ServiceStartType, WindowsEdition, all_optimizations,
+    find_optimization, optimizations_by_category,
 };
 
 use crate::present::{
     contains_emoji, describe_drift_item, describe_optimization_details, describe_plan_step,
-    format_app_sources, format_catalog_trust, format_drift_guard_status,
-    format_drift_guard_trigger, format_live_state, format_optimization_tier, format_preset_title,
-    format_probe, format_provider, format_rank_badge, format_reg_value, format_safety,
-    format_service_start, format_session_kind, format_session_status, format_severity,
-    format_stars, format_tier, format_upgrade_status, plan_step_group,
+    format_app_preset_desc, format_app_preset_title, format_app_sources, format_catalog_trust,
+    format_dns_preset, format_drift_guard_status, format_drift_guard_trigger, format_live_state,
+    format_live_state_for, format_optimization_tier, format_optimization_tooltip,
+    format_power_scheme, format_preset_title, format_probe, format_provider, format_rank_badge,
+    format_reg_value, format_safety, format_service_start, format_session_kind,
+    format_session_status, format_severity, format_stars, format_tier, format_upgrade_status,
+    plan_step_group,
 };
 use crate::state::{
-    AppTierFilter, GuiState, NavTab, OptSafetyFilter, PaletteTarget, PendingConfirm, ProfileIoMode,
+    AppTierFilter, GuiState, NavTab, OptLiveStateFilter, OptSafetyFilter, PaletteTarget,
+    PendingConfirm, ProfileIoMode, UnattendWindustMode,
 };
 use crate::theme::Tone;
 use crate::worker::{RepaintNotifier, WorkerCmd, WorkerEvent, WorkerHandle};
@@ -518,16 +523,39 @@ fn presentation_strings_and_gui_sources_contain_zero_emojis() {
         assert!(!contains_emoji(format_preset_title(preset)));
     }
 
-    for tab in [
-        NavTab::Optimizations,
-        NavTab::AppReplacements,
-        NavTab::PlanApply,
-        NavTab::Doctor,
-        NavTab::Rollback,
-        NavTab::Maintenance,
-    ] {
-        assert!(!contains_emoji(tab.title()));
-        assert!(!contains_emoji(tab.subtitle()));
+    for &tab in NavTab::ALL {
+        for &lang in Lang::ALL {
+            assert!(!contains_emoji(tab.title_for(lang)));
+            assert!(!contains_emoji(tab.subtitle_for(lang)));
+        }
+    }
+    for &lang in Lang::ALL {
+        for &live_filter in OptLiveStateFilter::ALL {
+            assert!(!contains_emoji(live_filter.label(lang)));
+        }
+        for preset in AppPresetId::ALL {
+            assert!(!contains_emoji(format_app_preset_title(*preset, lang)));
+            assert!(!contains_emoji(format_app_preset_desc(*preset, lang)));
+        }
+        assert!(!contains_emoji(format_power_scheme(None, lang)));
+        for &scheme in PowerSchemePreset::ALL {
+            assert!(!contains_emoji(format_power_scheme(Some(scheme), lang)));
+        }
+        assert!(!contains_emoji(format_dns_preset(None, lang)));
+        for &dns in DnsPreset::ALL {
+            assert!(!contains_emoji(format_dns_preset(Some(dns), lang)));
+        }
+        for item in all_optimizations() {
+            assert!(!contains_emoji(&format_optimization_tooltip(item, lang)));
+        }
+        for live in [
+            LiveItemState::WindowsDefault,
+            LiveItemState::WinDustApplied,
+            LiveItemState::UserCustom,
+            LiveItemState::Drifted,
+        ] {
+            assert!(!contains_emoji(format_live_state_for(live, lang).0));
+        }
     }
 
     for opt_tier in [OptimizationTier::Tier0, OptimizationTier::Tier1] {
@@ -675,6 +703,18 @@ signature_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             ],
             desired_enabled: true,
         },
+        PlanStep::SetPowerScheme {
+            preset: PowerSchemePreset::Balanced,
+        },
+        PlanStep::SetDns {
+            preset: DnsPreset::Cloudflare,
+        },
+        PlanStep::ApplyAppPreset {
+            preset: AppPresetId::SumatraPdf,
+            config_path: std::path::PathBuf::from(
+                r"C:\Users\Test\AppData\Local\SumatraPDF\SumatraPDF-settings.txt",
+            ),
+        },
     ];
     for step in &sample_steps {
         assert!(!contains_emoji(plan_step_group(step)));
@@ -724,6 +764,25 @@ signature_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             actual_enabled: false,
             optimization_id: "feature_wsl2".to_owned(),
             requires_admin: true,
+        },
+        DriftItem::PowerScheme {
+            expected_guid: windust_winops::POWER_SCHEME_BALANCED_GUID.to_owned(),
+            actual_guid: windust_winops::POWER_SCHEME_HIGH_PERFORMANCE_GUID.to_owned(),
+            optimization_id: "power_scheme".to_owned(),
+            requires_admin: false,
+        },
+        DriftItem::Dns {
+            interface_name: "Ethernet".to_owned(),
+            expected_preset: DnsPreset::Quad9,
+            actual: DnsConfig::dhcp("Ethernet"),
+            optimization_id: "dns_preset".to_owned(),
+            requires_admin: true,
+        },
+        DriftItem::AppPreset {
+            app_id: "sumatrapdf".to_owned(),
+            config_path: std::path::PathBuf::from("SumatraPDF-settings.txt"),
+            missing: true,
+            requires_admin: false,
         },
     ];
     for sample_drift in &sample_drifts {
@@ -927,7 +986,7 @@ fn live_state_classification_and_custom_override_warning_against_mock_backend() 
 
     // 1. Pre-populate `privacy_advertising_id` outside WinDust journal -> UserCustom.
     let custom_opt = find_optimization("privacy_advertising_id").expect("opt exists");
-    let custom_entries = match custom_opt.action {
+    let custom_entries = match &custom_opt.action {
         windust_winops::OptimizationAction::Registry(entries) => entries,
         _ => unreachable!(),
     };
@@ -1600,4 +1659,345 @@ fn collect_rs_files(dir: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn language_switch_en_es_updates_localized_labels_cleanly() {
+    let dir = tempdir().expect("create tempdir");
+    let paths = WinDustPaths::from_home(dir.path().join("home"));
+    let catalog = Arc::new(Catalog::load_embedded().expect("embedded catalog"));
+    let mut state = GuiState::new(catalog, CatalogTrustState::Embedded, paths, "glow");
+
+    state.set_lang(Lang::En);
+    assert_eq!(state.lang, Lang::En);
+    assert_eq!(
+        NavTab::Optimizations.title_for(state.lang),
+        i18n::strings(Lang::En).nav_optimizations
+    );
+    assert_eq!(
+        NavTab::UnattendBuilder.title_for(state.lang),
+        i18n::strings(Lang::En).nav_unattend
+    );
+    assert_eq!(
+        OptLiveStateFilter::Drifted.label(state.lang),
+        i18n::strings(Lang::En).filter_drifted
+    );
+    assert_eq!(
+        format_power_scheme(Some(PowerSchemePreset::Balanced), state.lang),
+        i18n::strings(Lang::En).power_balanced
+    );
+
+    // Switch instantaneously to Spanish.
+    state.set_lang(Lang::Es);
+    assert_eq!(state.lang, Lang::Es);
+    assert_eq!(
+        NavTab::Optimizations.title_for(state.lang),
+        i18n::strings(Lang::Es).nav_optimizations
+    );
+    assert_eq!(
+        NavTab::UnattendBuilder.title_for(state.lang),
+        i18n::strings(Lang::Es).nav_unattend
+    );
+    assert_ne!(
+        NavTab::Optimizations.title_for(Lang::En),
+        NavTab::Optimizations.title_for(Lang::Es)
+    );
+    assert_ne!(
+        NavTab::Rollback.title_for(Lang::En),
+        NavTab::Rollback.title_for(Lang::Es)
+    );
+    assert_ne!(
+        OptLiveStateFilter::Drifted.label(Lang::En),
+        OptLiveStateFilter::Drifted.label(Lang::Es)
+    );
+
+    // Verify per-tweak tooltip updates cleanly between EN and ES without emojis.
+    let item = find_optimization("privacy_telemetry_basic").expect("telemetry opt");
+    let tip_en = format_optimization_tooltip(&item, Lang::En);
+    let tip_es = format_optimization_tooltip(&item, Lang::Es);
+    assert!(tip_en.contains("Reversibility (Tier 0)"));
+    assert!(tip_es.contains("Reversibilidad (Tier 0)"));
+    assert!(!contains_emoji(&tip_en));
+    assert!(!contains_emoji(&tip_es));
+
+    // Toggle back to EN cleanly.
+    state.set_lang(state.lang.toggle());
+    assert_eq!(state.lang, Lang::En);
+}
+
+#[test]
+fn live_state_filter_chips_filter_optimizations_accurately() {
+    let mut h = TestHarness::new();
+
+    // 1. Seed `privacy_advertising_id` directly -> UserCustom.
+    let custom_opt = find_optimization("privacy_advertising_id").expect("opt exists");
+    let custom_entries = match &custom_opt.action {
+        windust_winops::OptimizationAction::Registry(entries) => entries,
+        _ => unreachable!(),
+    };
+    for entry in custom_entries {
+        h.backend.seed_registry(&entry.key, entry.desired.clone());
+    }
+
+    // 2. Apply `privacy_telemetry_basic` and `ai_windows_copilot` via WinDust.
+    h.state.selected_apps.clear();
+    h.state.selected_optimizations.clear();
+    h.state
+        .set_optimization_selected("privacy_telemetry_basic", true);
+    h.state
+        .set_optimization_selected("ai_windows_copilot", true);
+    h.state.skip_restore_point = true;
+
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("plan");
+
+    assert!(h.worker.send(WorkerCmd::Apply {
+        plan,
+        opts: h.state.apply_options(false),
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    // 3. Simulate drift on `ai_windows_copilot`.
+    let copilot_opt = find_optimization("ai_windows_copilot").expect("opt exists");
+    let copilot_key = match &copilot_opt.action {
+        windust_winops::OptimizationAction::Registry(entries) => entries[0].key.clone(),
+        _ => unreachable!(),
+    };
+    h.backend.remove_registry_directly(&copilot_key);
+
+    assert!(h.worker.send(WorkerCmd::RefreshLiveState));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    let default_opt = find_optimization("privacy_tailored_experiences").expect("default opt");
+    let windust_opt = find_optimization("privacy_telemetry_basic").expect("windust opt");
+
+    // All shows every item.
+    h.state.opt_live_state_filter = OptLiveStateFilter::All;
+    assert!(h.state.optimization_matches_filter(&default_opt));
+    assert!(h.state.optimization_matches_filter(&windust_opt));
+    assert!(h.state.optimization_matches_filter(&custom_opt));
+    assert!(h.state.optimization_matches_filter(&copilot_opt));
+
+    // Drifted matches ONLY drifted items.
+    h.state.opt_live_state_filter = OptLiveStateFilter::Drifted;
+    assert!(h.state.optimization_matches_filter(&copilot_opt));
+    assert!(!h.state.optimization_matches_filter(&windust_opt));
+    assert!(!h.state.optimization_matches_filter(&custom_opt));
+    assert!(!h.state.optimization_matches_filter(&default_opt));
+
+    // Custom matches ONLY user-customized items.
+    h.state.opt_live_state_filter = OptLiveStateFilter::Custom;
+    assert!(h.state.optimization_matches_filter(&custom_opt));
+    assert!(!h.state.optimization_matches_filter(&copilot_opt));
+    assert!(!h.state.optimization_matches_filter(&windust_opt));
+    assert!(!h.state.optimization_matches_filter(&default_opt));
+
+    // WinDust matches ONLY WinDust-applied items.
+    h.state.opt_live_state_filter = OptLiveStateFilter::WinDust;
+    assert!(h.state.optimization_matches_filter(&windust_opt));
+    assert!(!h.state.optimization_matches_filter(&copilot_opt));
+    assert!(!h.state.optimization_matches_filter(&custom_opt));
+    assert!(!h.state.optimization_matches_filter(&default_opt));
+
+    // Jumping from quick-search palette clears the live-state filter so target is visible.
+    h.state
+        .jump_to_palette_target(&PaletteTarget::Optimization {
+            id: "privacy_tailored_experiences".to_owned(),
+            category: OptimizationCategory::PrivacyTelemetry,
+        });
+    assert_eq!(h.state.opt_live_state_filter, OptLiveStateFilter::All);
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn power_dns_and_cohesion_presets_wire_into_plan_options_and_plan_steps() {
+    let mut h = TestHarness::new();
+    h.backend.set_on_battery_device(true);
+
+    h.state.selected_apps.clear();
+    h.state.selected_optimizations.clear();
+    h.state.skip_restore_point = true;
+
+    // Select 2 flagship cohesion presets, High Performance power scheme, and Quad9 DNS.
+    h.state.set_app_preset_selected(AppPresetId::Mpv, true);
+    h.state
+        .set_app_preset_selected(AppPresetId::SumatraPdf, true);
+    h.state
+        .set_power_scheme(Some(PowerSchemePreset::HighPerformance));
+    h.state.set_dns_preset(Some(DnsPreset::Quad9));
+
+    let opts = h.state.plan_options();
+    assert_eq!(opts.power_scheme, Some(PowerSchemePreset::HighPerformance));
+    assert_eq!(opts.dns_preset, Some(DnsPreset::Quad9));
+    // Presets remain in canonical AppPresetId::ALL order (SumatraPdf before Mpv).
+    assert_eq!(
+        opts.app_presets,
+        vec![AppPresetId::SumatraPdf, AppPresetId::Mpv]
+    );
+
+    // RefreshPlan through worker produces concrete Power, DNS, and AppPreset steps + battery warning.
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    assert_eq!(h.state.system.is_battery_device, Some(true));
+    let plan = h.state.current_plan.clone().expect("v0.4 plan");
+    assert!(
+        plan.steps.iter().any(|s| matches!(
+            s,
+            PlanStep::SetPowerScheme {
+                preset: PowerSchemePreset::HighPerformance
+            }
+        )),
+        "expected SetPowerScheme step in plan"
+    );
+    assert!(
+        plan.steps.iter().any(|s| matches!(
+            s,
+            PlanStep::SetDns {
+                preset: DnsPreset::Quad9
+            }
+        )),
+        "expected SetDns step in plan"
+    );
+    assert!(
+        plan.steps.iter().any(|s| matches!(
+            s,
+            PlanStep::ApplyAppPreset {
+                preset: AppPresetId::SumatraPdf,
+                ..
+            }
+        )),
+        "expected SumatraPDF preset step in plan"
+    );
+    assert!(
+        plan.steps.iter().any(|s| matches!(
+            s,
+            PlanStep::ApplyAppPreset {
+                preset: AppPresetId::Mpv,
+                ..
+            }
+        )),
+        "expected mpv preset step in plan"
+    );
+
+    // Preflight emits a battery laptop warning when High Performance is planned on a battery device.
+    let preflight = h.state.preflight.as_ref().expect("preflight report");
+    assert!(
+        preflight
+            .checks
+            .iter()
+            .any(|c| c.id == "power_battery" && c.severity == CheckSeverity::Warn),
+        "expected power_battery warning in preflight: {:?}",
+        preflight.checks
+    );
+
+    // Deselecting clears them cleanly from PlanOptions.
+    h.state.set_app_preset_selected(AppPresetId::Mpv, false);
+    h.state.set_power_scheme(None);
+    h.state.set_dns_preset(None);
+    let cleared = h.state.plan_options();
+    assert_eq!(cleared.power_scheme, None);
+    assert_eq!(cleared.dns_preset, None);
+    assert_eq!(cleared.app_presets, vec![AppPresetId::SumatraPdf]);
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn unattend_builder_preview_validation_and_atomic_save_roundtrip() {
+    let mut h = TestHarness::new();
+
+    // 1. Default UnattendConfig generates valid deterministic XML on startup (generation count == 1).
+    assert!(h.state.unattend.validation_error.is_none());
+    assert_eq!(h.state.unattend.preview_generation_count, 1);
+    assert!(h.state.unattend.cached_xml_preview.contains("<unattend"));
+    assert!(
+        h.state
+            .unattend
+            .cached_xml_preview
+            .contains("<Name>User</Name>")
+    );
+    assert!(
+        h.state
+            .unattend
+            .cached_xml_preview
+            .contains("<ComputerName>WINDUST-PC</ComputerName>")
+    );
+    assert!(
+        !h.state
+            .unattend
+            .cached_xml_preview
+            .contains("BypassTPMCheck"),
+        "hardware bypass must default to off"
+    );
+
+    // 2. Enabling opt-in hardware bypass updates preview ONLY when rebuild_unattend_preview is invoked.
+    h.state.unattend.config.bypass_hw_checks = true;
+    h.state.unattend.config.username = "Alice".to_owned();
+    h.state.unattend.config.computer_name = "DEV-BOX".to_owned();
+    h.state.rebuild_unattend_preview();
+    assert_eq!(h.state.unattend.preview_generation_count, 2);
+    assert!(h.state.unattend.validation_error.is_none());
+    assert!(
+        h.state
+            .unattend
+            .cached_xml_preview
+            .contains("BypassTPMCheck")
+    );
+    assert!(
+        h.state
+            .unattend
+            .cached_xml_preview
+            .contains("<Name>Alice</Name>")
+    );
+
+    // 3. Invalid inputs (XML injection / bad SHA-256) surface validation_error and block Save.
+    h.state.unattend.config.username = "bad<user>".to_owned();
+    h.state.rebuild_unattend_preview();
+    assert!(h.state.unattend.validation_error.is_some());
+    assert!(h.state.unattend.cached_xml_preview.is_empty());
+    assert!(h.state.save_autounattend_cmd().is_none());
+
+    // 4. Switching to Sha256Url mode requires valid GitHub HTTPS URL + 64-hex SHA-256.
+    h.state.unattend.config.username = "Alice".to_owned();
+    h.state.unattend.windust_mode = UnattendWindustMode::Sha256Url;
+    h.state.unattend.sha256_input = "too-short".to_owned();
+    h.state.rebuild_unattend_preview();
+    assert!(h.state.unattend.validation_error.is_some());
+    assert!(h.state.save_autounattend_cmd().is_none());
+
+    h.state.unattend.sha256_input = "a".repeat(64);
+    h.state.rebuild_unattend_preview();
+    assert!(h.state.unattend.validation_error.is_none());
+    assert!(
+        h.state
+            .unattend
+            .cached_xml_preview
+            .contains(&"a".repeat(64))
+    );
+
+    // 5. Atomic Save via worker writes autounattend.xml with exact 1 repaint wakeup.
+    let out_path = h.dir_path.join("unattend_out").join("autounattend.xml");
+    h.state.unattend.output_path = out_path.to_string_lossy().into_owned();
+    let cmd = h.state.save_autounattend_cmd().expect("valid save command");
+    assert!(h.worker.send(cmd));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(
+        ev,
+        WorkerEvent::AutounattendXmlSaved { result: Ok(()), .. }
+    ));
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(h.state.notice.tone, Tone::Ok);
+    assert!(out_path.is_file());
+    let written = fs::read_to_string(&out_path).expect("read saved autounattend.xml");
+    assert_eq!(written, h.state.unattend.cached_xml_preview);
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 1);
+
+    h.worker.shutdown();
 }

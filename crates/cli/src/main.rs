@@ -11,7 +11,7 @@ use windust_core::WinDustPaths;
 use windust_winops::RealSystemBackend;
 
 use crate::cli::Cli;
-use crate::commands::{CliError, ExitCode, execute_command};
+use crate::commands::{CliError, ExitCode, execute_command_with_lang};
 
 fn main() -> ProcessExitCode {
     match run() {
@@ -26,6 +26,7 @@ fn main() -> ProcessExitCode {
 
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
+    let lang = cli.resolved_lang();
     let paths = WinDustPaths::resolve()?;
     let backend = RealSystemBackend::new()?;
 
@@ -37,7 +38,7 @@ fn run() -> Result<(), CliError> {
         Some(ref command) => {
             let mut stdout = io::stdout().lock();
             let mut stdin = io::stdin().lock();
-            execute_command(command, &backend, paths, &mut stdout, &mut stdin)
+            execute_command_with_lang(command, lang, &backend, paths, &mut stdout, &mut stdin)
         }
     }
 }

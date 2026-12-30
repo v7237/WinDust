@@ -953,6 +953,49 @@ impl<'a> Engine<'a> {
                     .write_run_entry(run_value_name, &command_line)?;
                 Ok(())
             }
+
+            PlanStep::SetPowerScheme { preset } => {
+                let prior_guid = self.backend.power().active_power_scheme()?;
+                let applied_guid = preset.guid().to_owned();
+                session.entries.push(JournalEntry::PowerSchemeChange {
+                    prior_guid,
+                    applied_guid: applied_guid.clone(),
+                    optimization_id: format!("power-{}", preset.as_str()),
+                });
+                self.journal.save_atomic(session)?;
+
+                self.backend.power().set_power_scheme(&applied_guid)?;
+                Ok(())
+            }
+
+            PlanStep::SetDns { preset } => {
+                let prior = self.backend.dns().query_active_dns()?;
+                let interface_name = prior.interface_name.clone();
+                session.entries.push(JournalEntry::DnsChange {
+                    prior,
+                    applied_preset: *preset,
+                    optimization_id: format!("dns-{}", preset.as_str()),
+                });
+                self.journal.save_atomic(session)?;
+
+                self.backend.dns().set_dns(&interface_name, *preset)?;
+                Ok(())
+            }
+
+            PlanStep::ApplyAppPreset {
+                preset,
+                config_path,
+            } => {
+                crate::presets::apply_app_preset(
+                    *preset,
+                    config_path,
+                    session,
+                    self.backend,
+                    &self.paths,
+                    &self.journal,
+                )?;
+                Ok(())
+            }
         }
     }
 
@@ -1245,6 +1288,72 @@ pub(crate) fn revert_single_entry(
                 ));
             }
         },
+
+        JournalEntry::PowerSchemeChange { prior_guid, .. } => {
+            if let Err(err) = backend.power().set_power_scheme(prior_guid) {
+                errors.push(format!(
+                    "failed to restore power scheme '{prior_guid}': {err}"
+                ));
+            } else {
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "power_scheme".to_owned(),
+                    detail: format!("active power scheme -> {prior_guid}"),
+                    skipped: false,
+                });
+            }
+        }
+
+        JournalEntry::DnsChange { prior, .. } => {
+            if let Err(err) = backend.dns().restore_dns(prior) {
+                errors.push(format!(
+                    "failed to restore DNS on interface '{}': {err}",
+                    prior.interface_name
+                ));
+            } else {
+                let target = if prior.is_dhcp {
+                    "DHCP".to_owned()
+                } else {
+                    prior.servers.join(", ")
+                };
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "dns".to_owned(),
+                    detail: format!("{} -> {target}", prior.interface_name),
+                    skipped: false,
+                });
+            }
+        }
+
+        JournalEntry::AppPresetChange {
+            app_id,
+            config_path,
+            backup_path,
+            existed_before,
+        } => {
+            if let Err(err) = backend.file_backup().restore_file(
+                config_path,
+                backup_path.as_deref(),
+                *existed_before,
+            ) {
+                errors.push(format!(
+                    "failed to restore app preset '{app_id}' at '{}': {err}",
+                    config_path.display()
+                ));
+            } else {
+                let action = if *existed_before {
+                    "restored backup"
+                } else {
+                    "removed preset file"
+                };
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "app_preset".to_owned(),
+                    detail: format!("{app_id} ({action}): {}", config_path.display()),
+                    skipped: false,
+                });
+            }
+        }
     }
 }
 
@@ -1396,6 +1505,53 @@ fn describe_rollback_entry(
                 session_id: session_id.to_owned(),
                 kind: "optional_feature".to_owned(),
                 detail: format!("{feature_name} -> enabled={prior_enabled}"),
+                skipped: false,
+            },
+            None,
+        ),
+        JournalEntry::PowerSchemeChange { prior_guid, .. } => (
+            RollbackActionSummary {
+                session_id: session_id.to_owned(),
+                kind: "power_scheme".to_owned(),
+                detail: format!("active power scheme -> {prior_guid}"),
+                skipped: false,
+            },
+            None,
+        ),
+        JournalEntry::DnsChange { prior, .. } => {
+            let target = if prior.is_dhcp {
+                "DHCP".to_owned()
+            } else {
+                prior.servers.join(", ")
+            };
+            (
+                RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "dns".to_owned(),
+                    detail: format!("{} -> {target}", prior.interface_name),
+                    skipped: false,
+                },
+                None,
+            )
+        }
+        JournalEntry::AppPresetChange {
+            app_id,
+            config_path,
+            existed_before,
+            ..
+        } => (
+            RollbackActionSummary {
+                session_id: session_id.to_owned(),
+                kind: "app_preset".to_owned(),
+                detail: format!(
+                    "{app_id} ({}): {}",
+                    if *existed_before {
+                        "restore backup"
+                    } else {
+                        "remove preset file"
+                    },
+                    config_path.display()
+                ),
                 skipped: false,
             },
             None,

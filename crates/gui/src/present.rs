@@ -1,14 +1,148 @@
 use windust_catalog::{AppEntry, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftGuardStatus, DriftItem, LiveItemState, PlanStep, ResolvedProvider,
-    SessionKind, SessionStatus, UpgradeStatus,
+    AppPresetId, CheckSeverity, DriftGuardStatus, DriftItem, Lang, LiveItemState, PlanStep,
+    ResolvedProvider, SessionKind, SessionStatus, UpgradeStatus, i18n,
 };
 use windust_winops::{
-    DriftGuardTrigger, InstallProbe, OptimizationAction, OptimizationItem, OptimizationSafety,
-    OptimizationTier, RegHive, RegValue, ServiceStartType, WINDOWS_UPDATE_POLICY_PATH,
+    DnsPreset, DriftGuardTrigger, InstallProbe, OptimizationAction, OptimizationItem,
+    OptimizationSafety, OptimizationTier, PowerSchemePreset, RegHive, RegValue, ServiceStartType,
+    WINDOWS_UPDATE_POLICY_PATH,
 };
 
 use crate::theme::Tone;
+
+/// Inline helper for GUI-specific bilingual strings paired with `windust_core::i18n`.
+#[must_use]
+pub const fn tr(lang: Lang, en: &'static str, es: &'static str) -> &'static str {
+    match lang {
+        Lang::En => en,
+        Lang::Es => es,
+    }
+}
+
+/// Concise label for optional Power Scheme presets in `Optimizations`.
+#[must_use]
+pub const fn format_power_scheme(scheme: Option<PowerSchemePreset>, lang: Lang) -> &'static str {
+    match scheme {
+        None => i18n::strings(lang).power_none,
+        Some(preset) => i18n::power_scheme_label(preset, lang),
+    }
+}
+
+/// Concise label for optional DNS presets in `Optimizations`.
+#[must_use]
+pub const fn format_dns_preset(preset: Option<DnsPreset>, lang: Lang) -> &'static str {
+    match preset {
+        None => i18n::strings(lang).dns_none,
+        Some(p) => i18n::dns_preset_label(p, lang),
+    }
+}
+
+/// Builds a concise, emoji-free hover tooltip explaining what an optimization changes and its reversibility.
+#[must_use]
+pub fn format_optimization_tooltip(item: &OptimizationItem, lang: Lang) -> String {
+    let scope = match &item.action {
+        OptimizationAction::Registry(entries) => match lang {
+            Lang::En => format!(
+                "Modifies {} Windows Registry policy value(s).",
+                entries.len()
+            ),
+            Lang::Es => format!(
+                "Modifica {} valor(es) de politica en el Registro de Windows.",
+                entries.len()
+            ),
+        },
+        OptimizationAction::Service { service_name, .. } => match lang {
+            Lang::En => format!("Configures Windows service '{service_name}' via SCM."),
+            Lang::Es => format!("Configura el servicio de Windows '{service_name}' via SCM."),
+        },
+        OptimizationAction::ScheduledTask { task_path, .. } => match lang {
+            Lang::En => format!("Disables scheduled task '{task_path}' without deleting it."),
+            Lang::Es => format!("Deshabilita la tarea programada '{task_path}' sin eliminarla."),
+        },
+        OptimizationAction::WufbSecurityOnly {
+            defer_feature_days,
+            defer_quality_days,
+        } => match lang {
+            Lang::En => format!(
+                "Applies WUfB deferral policy (feature: {defer_feature_days}d, quality: {defer_quality_days}d). Security updates remain enabled."
+            ),
+            Lang::Es => format!(
+                "Aplica politicas de diferimiento WUfB (funciones: {defer_feature_days}d, calidad: {defer_quality_days}d). Las actualizaciones de seguridad siguen activas."
+            ),
+        },
+        OptimizationAction::AppxDebloat {
+            package_name,
+            store_id,
+            ..
+        } => match lang {
+            Lang::En => format!("Removes Appx package '{package_name}' (StoreId: {store_id})."),
+            Lang::Es => format!("Elimina el paquete Appx '{package_name}' (StoreId: {store_id})."),
+        },
+        OptimizationAction::OptionalFeature { feature_names, .. } => match lang {
+            Lang::En => format!(
+                "Configures DISM Optional Feature(s): {}.",
+                feature_names.join(", ")
+            ),
+            Lang::Es => format!(
+                "Configura funcion(es) opcional(es) via DISM: {}.",
+                feature_names.join(", ")
+            ),
+        },
+    };
+
+    let reversibility = match &item.action {
+        OptimizationAction::AppxDebloat { .. } => tr(
+            lang,
+            "Reversibility (Tier 1): restores online via Microsoft Store / WinGet using saved StoreId.",
+            "Reversibilidad (Tier 1): se restaura en linea via Microsoft Store / WinGet con el StoreId guardado.",
+        ),
+        OptimizationAction::OptionalFeature { .. } => tr(
+            lang,
+            "Reversibility (Tier 1): reversible via Rollback (DISM); a Windows reboot may be required.",
+            "Reversibilidad (Tier 1): reversible via Rollback (DISM); puede requerir reiniciar Windows.",
+        ),
+        _ => tr(
+            lang,
+            "Reversibility (Tier 0): 100% offline reversible via WAL journal Rollback.",
+            "Reversibilidad (Tier 0): 100% reversible sin conexion mediante el diario WAL en Rollback.",
+        ),
+    };
+
+    let (changes_lbl, impact_lbl) = match lang {
+        Lang::En => ("Changes", "Impact"),
+        Lang::Es => ("Cambios", "Impacto"),
+    };
+
+    format!(
+        "{}\n{changes_lbl}: {scope}\n{impact_lbl}: {}\n{reversibility}",
+        item.description, item.impact
+    )
+}
+
+/// Short localized description for curated cohesion presets.
+#[must_use]
+pub const fn format_app_preset_desc(preset: AppPresetId, lang: Lang) -> &'static str {
+    i18n::preset_description(preset, lang)
+}
+
+/// Short localized title for curated cohesion presets.
+#[must_use]
+pub const fn format_app_preset_title(preset: AppPresetId, lang: Lang) -> &'static str {
+    i18n::preset_title(preset, lang)
+}
+
+/// Localized live-state badge tuple `(label, tone)`.
+#[must_use]
+pub const fn format_live_state_for(state: LiveItemState, lang: Lang) -> (&'static str, Tone) {
+    let tone = match state {
+        LiveItemState::WindowsDefault => Tone::Neutral,
+        LiveItemState::WinDustApplied => Tone::Ok,
+        LiveItemState::UserCustom => Tone::Warn,
+        LiveItemState::Drifted => Tone::Error,
+    };
+    (i18n::live_state_label(state, lang), tone)
+}
 
 #[must_use]
 pub const fn format_safety(safety: OptimizationSafety) -> (&'static str, Tone) {
@@ -318,6 +452,8 @@ pub const fn plan_step_group(step: &PlanStep) -> &'static str {
         PlanStep::ApplyIfeo { .. } | PlanStep::ConfigureService { .. } => "SERVICES & INTEGRATIONS",
         PlanStep::ApplyOptimization { .. } => "SYSTEM OPTIMIZATIONS",
         PlanStep::ConfigureScheduledTask { .. } => "SCHEDULED TELEMETRY TASKS",
+        PlanStep::SetPowerScheme { .. } | PlanStep::SetDns { .. } => "POWER & DNS",
+        PlanStep::ApplyAppPreset { .. } => "APP COHESION PRESETS",
         PlanStep::RemoveAppxPackage { .. } => "TIER 1: APPX BLOATWARE REMOVAL",
         PlanStep::ConfigureOptionalFeature { .. } => "TIER 1: WINDOWS OPTIONAL FEATURES",
         PlanStep::ConfigureAutostart { .. } => "AUTOSTART",
@@ -424,6 +560,36 @@ pub fn describe_plan_step(step: &PlanStep) -> (String, String) {
                 } else {
                     "Disable"
                 }
+            ),
+        ),
+        PlanStep::SetPowerScheme { preset } => (
+            format!("Set Power Scheme: {}", preset.title()),
+            format!(
+                "power_scheme={} (GUID {}; reversible via WAL)",
+                preset.as_str(),
+                preset.guid()
+            ),
+        ),
+        PlanStep::SetDns { preset } => {
+            let servers = if preset.ipv4_servers().is_empty() {
+                "DHCP automatic".to_owned()
+            } else {
+                preset.ipv4_servers().join(", ")
+            };
+            (
+                format!("Configure DNS: {}", preset.title()),
+                format!("dns={} ({servers}; reversible via WAL)", preset.as_str()),
+            )
+        }
+        PlanStep::ApplyAppPreset {
+            preset,
+            config_path,
+        } => (
+            format!("Apply App Preset: {}", preset.title()),
+            format!(
+                "preset={} -> {} (backup saved before write)",
+                preset.as_str(),
+                config_path.display()
             ),
         ),
         PlanStep::ConfigureAutostart {
@@ -569,6 +735,46 @@ pub fn describe_drift_item(item: &DriftItem) -> (&'static str, String, String, S
                 "Enabled".to_owned()
             } else {
                 "Disabled".to_owned()
+            },
+        ),
+        DriftItem::PowerScheme {
+            expected_guid,
+            actual_guid,
+            ..
+        } => (
+            "POWER",
+            "Active Windows Power Scheme".to_owned(),
+            expected_guid.clone(),
+            actual_guid.clone(),
+        ),
+        DriftItem::Dns {
+            interface_name,
+            expected_preset,
+            actual,
+            ..
+        } => (
+            "DNS",
+            format!("Interface '{interface_name}' DNS"),
+            expected_preset.title().to_owned(),
+            if actual.is_dhcp {
+                "DHCP (Automatic)".to_owned()
+            } else {
+                actual.servers.join(", ")
+            },
+        ),
+        DriftItem::AppPreset {
+            app_id,
+            config_path,
+            missing,
+            ..
+        } => (
+            "PRESET",
+            format!("App Preset '{app_id}' ({})", config_path.display()),
+            "Applied".to_owned(),
+            if *missing {
+                "Missing".to_owned()
+            } else {
+                "Modified".to_owned()
             },
         ),
     }

@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
 
 permissions:
   contents: read
@@ -16,13 +17,29 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build windust-gui (glow) y windust CLI
-        run: cargo build --release --workspace
+      - name: Verify formatting, clippy, and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
-      - name: Subir ejecutables como Artifact
+      - name: Build windust-gui (glow) and windust CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --workspace
+          cargo check -p windust-gui --no-default-features --features wgpu
+
+      - name: Upload executables as Artifact
         uses: actions/upload-artifact@v4
         with:
           name: windust-windows-x64

@@ -99,6 +99,30 @@ impl WinDustPaths {
     pub fn session_file(&self, session_id: &str) -> PathBuf {
         self.journal.join(format!("{session_id}.json"))
     }
+
+    /// Directory storing exact backups of preexisting user config files overwritten by app presets
+    /// (`%LOCALAPPDATA%\WinDust\journal\backups\`).
+    #[must_use]
+    pub fn journal_backups_dir(&self) -> PathBuf {
+        self.journal.join("backups")
+    }
+
+    /// Deterministic backup file path inside `journal/backups/` for an `AppPresetChange`.
+    #[must_use]
+    pub fn preset_backup_file(&self, session_id: &str, app_id: &str, file_name: &str) -> PathBuf {
+        let safe_name: String = file_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.journal_backups_dir()
+            .join(format!("{session_id}-{app_id}-{safe_name}"))
+    }
 }
 
 #[cfg(test)]

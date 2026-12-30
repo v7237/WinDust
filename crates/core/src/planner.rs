@@ -1,16 +1,19 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use windust_catalog::{AppEntry, Catalog, TweakId, UserProfileFile};
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem, OptimizationTier,
-    RegHive, RegistryPolicyEntry, ServiceStartType, SystemBackend, all_optimizations,
-    find_optimization, is_allowed_ifeo_target, optimization_ids_for_tweak,
-    wufb_security_only_entries,
+    DnsPreset, InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem,
+    OptimizationTier, PowerSchemePreset, RegHive, RegistryPolicyEntry, ServiceStartType,
+    SystemBackend, all_optimizations, find_optimization, is_allowed_ifeo_target,
+    optimization_ids_for_tweak, wufb_security_only_entries,
 };
 
 use crate::error::CoreError;
 use crate::paths::WinDustPaths;
+use crate::presets::resolve_preset_path;
+use crate::v04_contracts::AppPresetId;
 
 /// Input selection used to build a deterministic `ExecutionPlan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,12 +33,23 @@ pub enum PlanSource {
 }
 
 /// Optional flags influencing plan generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PlanOptions {
+    #[serde(default)]
     pub skip_restore_point: bool,
     /// Explicit opt-in required to include Tier 1 optimizations (Appx removal / Optional Features).
     /// Always `false` by default to keep Tier 0 presets strictly offline-reversible.
+    #[serde(default)]
     pub allow_tier1: bool,
+    /// Optional Windows power scheme preset to activate reversibly (v0.4).
+    #[serde(default)]
+    pub power_scheme: Option<PowerSchemePreset>,
+    /// Optional DNS preset to apply reversibly on the primary active network interface (v0.4).
+    #[serde(default)]
+    pub dns_preset: Option<DnsPreset>,
+    /// Optional reversible application cohesion presets applied with mandatory backups (v0.4).
+    #[serde(default)]
+    pub app_presets: Vec<AppPresetId>,
 }
 
 /// Concrete package provider chosen by the planner for an `InstallApp` step.
@@ -116,6 +130,16 @@ pub enum PlanStep {
         relative_executable: String,
         args: Vec<String>,
     },
+    SetPowerScheme {
+        preset: PowerSchemePreset,
+    },
+    SetDns {
+        preset: DnsPreset,
+    },
+    ApplyAppPreset {
+        preset: AppPresetId,
+        config_path: PathBuf,
+    },
 }
 
 impl PlanStep {
@@ -161,6 +185,9 @@ impl PlanStep {
                 run_value_name,
                 ..
             } => format!("configure_autostart:{app_id}({run_value_name})"),
+            Self::SetPowerScheme { preset } => format!("set_power_scheme:{}", preset.as_str()),
+            Self::SetDns { preset } => format!("set_dns:{}", preset.as_str()),
+            Self::ApplyAppPreset { preset, .. } => format!("apply_app_preset:{}", preset.as_str()),
         }
     }
 
@@ -172,14 +199,18 @@ impl PlanStep {
             | Self::ApplyIfeo { .. }
             | Self::ConfigureService { .. }
             | Self::ConfigureScheduledTask { .. }
-            | Self::ConfigureOptionalFeature { .. } => true,
+            | Self::ConfigureOptionalFeature { .. }
+            | Self::SetDns { .. } => true,
             Self::ApplyOptimization { entries, .. } => {
                 entries.iter().any(|entry| entry.key.hive == RegHive::Hklm)
             }
             Self::RemoveAppxPackage {
                 remove_provisioned, ..
             } => *remove_provisioned,
-            Self::InstallApp { .. } | Self::ConfigureAutostart { .. } => false,
+            Self::InstallApp { .. }
+            | Self::ConfigureAutostart { .. }
+            | Self::SetPowerScheme { .. }
+            | Self::ApplyAppPreset { .. } => false,
         }
     }
 
@@ -507,6 +538,27 @@ pub fn build_plan(
         }
     }
 
+    // Step 7: SetPowerScheme (v0.4 reversible power plan)
+    if let Some(preset) = options.power_scheme {
+        body_steps.push(PlanStep::SetPowerScheme { preset });
+    }
+
+    // Step 8: SetDns (v0.4 reversible DNS preset; requires Admin)
+    if let Some(preset) = options.dns_preset {
+        body_steps.push(PlanStep::SetDns { preset });
+    }
+
+    // Step 9: ApplyAppPreset (v0.4 reversible cohesion presets with mandatory backups)
+    let unique_presets = dedup_presets(&options.app_presets);
+    for preset in unique_presets {
+        let config_path = resolve_preset_path(preset, None)
+            .or_else(|_| resolve_preset_path(preset, Some(&paths.home.join("appdata"))))?;
+        body_steps.push(PlanStep::ApplyAppPreset {
+            preset,
+            config_path,
+        });
+    }
+
     // Step 1: CreateRestorePoint (unless skip_restore_point or plan is completely empty)
     if !options.skip_restore_point && !body_steps.is_empty() {
         steps.push(PlanStep::CreateRestorePoint {
@@ -643,6 +695,17 @@ fn dedup_tweaks(items: Vec<TweakId>) -> Vec<TweakId> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        if seen.insert(item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn dedup_presets(items: &[AppPresetId]) -> Vec<AppPresetId> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for &item in items {
         if seen.insert(item) {
             out.push(item);
         }

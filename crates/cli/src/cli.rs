@@ -1,11 +1,20 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use windust_core::{ExportFormat, RollbackTarget};
-use windust_winops::{DriftGuardTrigger, MaintenanceTaskId};
+use windust_core::i18n::{Lang, detect_system_lang};
+use windust_core::{
+    AppPresetId, ExportFormat, RollbackTarget, UnattendConfig, UnattendWindustSource,
+};
+use windust_winops::{DnsPreset, DriftGuardTrigger, MaintenanceTaskId, PowerSchemePreset};
 
 /// Default built-in profile used when neither `--profile` nor `--profile-file` is provided.
 pub const DEFAULT_PROFILE: &str = "stable";
+
+/// Default profile embedded into generated `autounattend.xml` files.
+pub const DEFAULT_UNATTEND_PROFILE: &str = "safe-debloat";
+
+/// Default output filename for `windust unattend generate`.
+pub const DEFAULT_UNATTEND_OUTPUT: &str = "autounattend.xml";
 
 /// WinDust — Transactional, reversible Windows 11 optimizer and native app integrator.
 ///
@@ -13,8 +22,20 @@ pub const DEFAULT_PROFILE: &str = "stable";
 #[derive(Debug, Parser)]
 #[command(name = "windust", version, about, long_about = None)]
 pub struct Cli {
+    /// Output language override (`en` or `es`). Auto-detects system locale when omitted.
+    #[arg(long, global = true, value_name = "LANG")]
+    pub lang: Option<Lang>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+impl Cli {
+    /// Resolves the active language from `--lang` or read-only system locale detection.
+    #[must_use]
+    pub fn resolved_lang(&self) -> Lang {
+        self.lang.unwrap_or_else(detect_system_lang)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -39,6 +60,8 @@ pub enum Commands {
     DriftGuard(DriftGuardArgs),
     /// List or run non-destructive 1-click Windows maintenance tasks (`dism`, `sfc`, `net-reset`, `wu-cache`, `store-winget`).
     Maintain(MaintainArgs),
+    /// Generate standalone Windows 11 `autounattend.xml` files (never modifies ISO/WIM images).
+    Unattend(UnattendArgs),
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -58,6 +81,18 @@ pub struct PlanArgs {
     /// Explicitly opt in to Tier 1 optimizations (Appx debloat and Windows Optional Features).
     #[arg(long)]
     pub allow_tier1: bool,
+
+    /// Optional Windows power scheme preset (`balanced`, `high-performance`, `ultimate-performance`, `power-saver`).
+    #[arg(long, value_name = "SCHEME")]
+    pub power_scheme: Option<PowerSchemePreset>,
+
+    /// Optional reversible DNS preset (`cloudflare`, `cloudflare-security`, `quad9`, `mullvad`, `nextdns`, `adguard`, `google`, `dhcp`).
+    #[arg(long, value_name = "PRESET")]
+    pub dns: Option<DnsPreset>,
+
+    /// Repeatable app cohesion preset (`sumatrapdf`, `mpv`, `everything`, `windows-terminal`, `nilesoft-shell`, `zed`).
+    #[arg(long = "preset", value_name = "PRESET")]
+    pub presets: Vec<AppPresetId>,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -97,6 +132,18 @@ pub struct ApplyArgs {
     /// Explicitly opt in to Tier 1 optimizations (Appx debloat and Windows Optional Features).
     #[arg(long)]
     pub allow_tier1: bool,
+
+    /// Optional Windows power scheme preset (`balanced`, `high-performance`, `ultimate-performance`, `power-saver`).
+    #[arg(long, value_name = "SCHEME")]
+    pub power_scheme: Option<PowerSchemePreset>,
+
+    /// Optional reversible DNS preset (`cloudflare`, `cloudflare-security`, `quad9`, `mullvad`, `nextdns`, `adguard`, `google`, `dhcp`).
+    #[arg(long, value_name = "PRESET")]
+    pub dns: Option<DnsPreset>,
+
+    /// Repeatable app cohesion preset (`sumatrapdf`, `mpv`, `everything`, `windows-terminal`, `nilesoft-shell`, `zed`).
+    #[arg(long = "preset", value_name = "PRESET")]
+    pub presets: Vec<AppPresetId>,
 
     /// Disable all interactive prompts (never prompts for confirmation or `ms-settings:defaultapps`).
     #[arg(long)]
@@ -191,6 +238,18 @@ pub struct ExportArgs {
     /// Explicitly opt in to Tier 1 optimizations when exporting PowerShell scripts.
     #[arg(long)]
     pub allow_tier1: bool,
+
+    /// Optional Windows power scheme preset to include in PowerShell export.
+    #[arg(long, value_name = "SCHEME")]
+    pub power_scheme: Option<PowerSchemePreset>,
+
+    /// Optional reversible DNS preset to include in PowerShell export.
+    #[arg(long, value_name = "PRESET")]
+    pub dns: Option<DnsPreset>,
+
+    /// Repeatable app cohesion preset to include in PowerShell export.
+    #[arg(long = "preset", value_name = "PRESET")]
+    pub presets: Vec<AppPresetId>,
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -364,6 +423,116 @@ pub struct MaintainArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct UnattendArgs {
+    #[command(subcommand)]
+    pub command: UnattendCommands,
+}
+
+#[derive(Debug, Subcommand, Clone, PartialEq, Eq)]
+pub enum UnattendCommands {
+    /// Generate a standalone Windows 11 `autounattend.xml` file for USB installation media.
+    Generate(UnattendGenerateArgs),
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct UnattendGenerateArgs {
+    /// Built-in WinDust profile applied on first logon (default: `safe-debloat`).
+    #[arg(long, default_value = DEFAULT_UNATTEND_PROFILE, value_name = "NAME")]
+    pub profile: String,
+
+    /// Output path for `autounattend.xml` (default: `autounattend.xml`; pass `-` for stdout).
+    #[arg(short = 'o', long, default_value = DEFAULT_UNATTEND_OUTPUT, value_name = "PATH")]
+    pub output: PathBuf,
+
+    /// Local Windows administrator account name created during OOBE.
+    #[arg(long, default_value = "User", value_name = "NAME")]
+    pub username: String,
+
+    /// Computer hostname (`1..=15` ASCII letters, digits, or hyphens).
+    #[arg(long, default_value = "WINDUST-PC", value_name = "NAME")]
+    pub computer_name: String,
+
+    /// BCP-47 Windows UI language tag (e.g. `en-US`, `es-ES`).
+    #[arg(long, default_value = "en-US", value_name = "TAG")]
+    pub ui_language: String,
+
+    /// Windows keyboard / input locale tag (e.g. `en-US`, `es-ES`, `0409:00000409`).
+    #[arg(long, default_value = "en-US", value_name = "TAG")]
+    pub input_locale: String,
+
+    /// Windows Time Zone ID (e.g. `UTC`, `Eastern Standard Time`, `Romance Standard Time`).
+    #[arg(long, default_value = "UTC", value_name = "TZ")]
+    pub time_zone: String,
+
+    /// Opt-in LabConfig hardware bypasses for VMs / legacy hardware (`BypassTPMCheck`, etc.).
+    #[arg(long)]
+    pub bypass_hw_checks: bool,
+
+    /// Optional HTTPS GitHub Releases URL for `windust.exe` (must be paired with `--windust-sha256`).
+    #[arg(
+        long,
+        value_name = "URL",
+        requires = "windust_sha256",
+        conflicts_with = "no_windust"
+    )]
+    pub windust_url: Option<String>,
+
+    /// Expected 64-character hex SHA-256 digest for `--windust-url`.
+    #[arg(
+        long,
+        value_name = "HEX64",
+        requires = "windust_url",
+        conflicts_with = "no_windust"
+    )]
+    pub windust_sha256: Option<String>,
+
+    /// Do not schedule any WinDust first-logon bootstrap command (OOBE/local account only).
+    #[arg(long, conflicts_with_all = ["windust_url", "windust_sha256"])]
+    pub no_windust: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl UnattendGenerateArgs {
+    /// Converts CLI flags into a validated-ready [`UnattendConfig`].
+    pub fn to_config(&self) -> Result<UnattendConfig, String> {
+        let windust_source = if self.no_windust {
+            UnattendWindustSource::None
+        } else {
+            match (&self.windust_url, &self.windust_sha256) {
+                (Some(url), Some(sha256)) => UnattendWindustSource::Sha256Url {
+                    url: url.clone(),
+                    sha256: sha256.clone(),
+                    profile_id: Some(self.profile.clone()),
+                },
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(
+                        "--windust-url and --windust-sha256 must be supplied together".to_owned(),
+                    );
+                }
+                (None, None) => UnattendWindustSource::EmbeddedProfile {
+                    profile_id: self.profile.clone(),
+                },
+            }
+        };
+
+        Ok(UnattendConfig {
+            username: self.username.clone(),
+            display_name: None,
+            password: None,
+            ui_language: self.ui_language.clone(),
+            input_locale: self.input_locale.clone(),
+            time_zone: self.time_zone.clone(),
+            computer_name: self.computer_name.clone(),
+            bypass_hw_checks: self.bypass_hw_checks,
+            windust_source,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +541,22 @@ mod tests {
     fn no_subcommand_launches_tui() {
         let cli = Cli::try_parse_from(["windust"]).expect("bare windust should parse");
         assert!(cli.command.is_none());
+        assert!(cli.lang.is_none());
+    }
+
+    #[test]
+    fn parses_global_lang_flag_before_or_after_subcommand() {
+        let es_before = Cli::try_parse_from(["windust", "--lang", "es", "status"])
+            .expect("--lang es before subcommand");
+        assert_eq!(es_before.lang, Some(Lang::Es));
+        assert_eq!(es_before.resolved_lang(), Lang::Es);
+
+        let en_after = Cli::try_parse_from(["windust", "status", "--lang", "en"])
+            .expect("--lang en after subcommand");
+        assert_eq!(en_after.lang, Some(Lang::En));
+        assert_eq!(en_after.resolved_lang(), Lang::En);
+
+        assert!(Cli::try_parse_from(["windust", "--lang", "fr", "status"]).is_err());
     }
 
     #[test]
@@ -392,10 +577,231 @@ mod tests {
                 assert_eq!(args.profile.as_deref(), Some("rust-edge"));
                 assert!(args.profile_file.is_none());
                 assert_eq!(args.catalog, Some(PathBuf::from("custom.toml")));
+                assert!(args.power_scheme.is_none());
+                assert!(args.dns.is_none());
+                assert!(args.presets.is_empty());
                 assert!(args.json);
             }
             other => panic!("expected Plan, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_power_scheme_dns_and_repeatable_presets_on_plan_apply_export() {
+        let plan = Cli::try_parse_from([
+            "windust",
+            "plan",
+            "--profile",
+            "stable",
+            "--power-scheme",
+            "high-performance",
+            "--dns",
+            "cloudflare",
+            "--preset",
+            "sumatrapdf",
+            "--preset",
+            "mpv",
+            "--preset",
+            "windows-terminal",
+        ])
+        .expect("plan with v0.4 flags should parse");
+        match plan.command {
+            Some(Commands::Plan(args)) => {
+                assert_eq!(args.power_scheme, Some(PowerSchemePreset::HighPerformance));
+                assert_eq!(args.dns, Some(DnsPreset::Cloudflare));
+                assert_eq!(
+                    args.presets,
+                    vec![
+                        AppPresetId::SumatraPdf,
+                        AppPresetId::Mpv,
+                        AppPresetId::WindowsTerminal
+                    ]
+                );
+            }
+            other => panic!("expected Plan, got {other:?}"),
+        }
+
+        let apply = Cli::try_parse_from([
+            "windust",
+            "apply",
+            "--profile",
+            "safe-debloat",
+            "--power-scheme",
+            "ultimate-performance",
+            "--dns",
+            "quad9",
+            "--preset",
+            "everything",
+            "--dry-run",
+        ])
+        .expect("apply with v0.4 flags should parse");
+        match apply.command {
+            Some(Commands::Apply(args)) => {
+                assert_eq!(
+                    args.power_scheme,
+                    Some(PowerSchemePreset::UltimatePerformance)
+                );
+                assert_eq!(args.dns, Some(DnsPreset::Quad9));
+                assert_eq!(args.presets, vec![AppPresetId::Everything]);
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Apply, got {other:?}"),
+        }
+
+        let export = Cli::try_parse_from([
+            "windust",
+            "export",
+            "-o",
+            "out.ps1",
+            "--format",
+            "ps1",
+            "--power-scheme",
+            "power-saver",
+            "--dns",
+            "dhcp",
+            "--preset",
+            "mpv",
+            "--preset",
+            "zed",
+        ])
+        .expect("export with v0.4 flags should parse");
+        match export.command {
+            Some(Commands::Export(args)) => {
+                assert_eq!(args.power_scheme, Some(PowerSchemePreset::PowerSaver));
+                assert_eq!(args.dns, Some(DnsPreset::Dhcp));
+                assert_eq!(args.presets, vec![AppPresetId::Mpv, AppPresetId::Zed]);
+                assert_eq!(args.format, ExportFormat::PowerShell);
+            }
+            other => panic!("expected Export, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["windust", "plan", "--power-scheme", "turbo"]).is_err());
+        assert!(Cli::try_parse_from(["windust", "plan", "--dns", "invalid"]).is_err());
+        assert!(Cli::try_parse_from(["windust", "plan", "--preset", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_unattend_generate_defaults_online_and_no_windust() {
+        let def = Cli::try_parse_from(["windust", "unattend", "generate"])
+            .expect("default unattend generate should parse");
+        match def.command {
+            Some(Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(args),
+            })) => {
+                assert_eq!(args.profile, "safe-debloat");
+                assert_eq!(args.output, PathBuf::from("autounattend.xml"));
+                assert_eq!(args.username, "User");
+                assert_eq!(args.computer_name, "WINDUST-PC");
+                assert_eq!(args.ui_language, "en-US");
+                assert_eq!(args.input_locale, "en-US");
+                assert_eq!(args.time_zone, "UTC");
+                assert!(!args.bypass_hw_checks);
+                assert!(!args.no_windust);
+                assert!(!args.json);
+                let cfg = args.to_config().unwrap();
+                assert_eq!(
+                    cfg.windust_source,
+                    UnattendWindustSource::EmbeddedProfile {
+                        profile_id: "safe-debloat".to_owned()
+                    }
+                );
+            }
+            other => panic!("expected Unattend Generate, got {other:?}"),
+        }
+
+        let sha = "a".repeat(64);
+        let online = Cli::try_parse_from([
+            "windust",
+            "unattend",
+            "generate",
+            "--profile",
+            "stable",
+            "--output",
+            "custom.xml",
+            "--username",
+            "Alex",
+            "--computer-name",
+            "DEV-BOX",
+            "--ui-language",
+            "es-ES",
+            "--input-locale",
+            "es-ES",
+            "--time-zone",
+            "Romance Standard Time",
+            "--bypass-hw-checks",
+            "--windust-url",
+            "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe",
+            "--windust-sha256",
+            &sha,
+            "--json",
+        ])
+        .expect("online unattend generate should parse");
+        match online.command {
+            Some(Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(args),
+            })) => {
+                assert_eq!(args.profile, "stable");
+                assert_eq!(args.output, PathBuf::from("custom.xml"));
+                assert_eq!(args.username, "Alex");
+                assert_eq!(args.computer_name, "DEV-BOX");
+                assert_eq!(args.ui_language, "es-ES");
+                assert_eq!(args.input_locale, "es-ES");
+                assert_eq!(args.time_zone, "Romance Standard Time");
+                assert!(args.bypass_hw_checks);
+                assert!(args.json);
+                let cfg = args.to_config().unwrap();
+                assert_eq!(
+                    cfg.windust_source,
+                    UnattendWindustSource::Sha256Url {
+                        url:
+                            "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe"
+                                .to_owned(),
+                        sha256: sha,
+                        profile_id: Some("stable".to_owned()),
+                    }
+                );
+            }
+            other => panic!("expected Unattend Generate, got {other:?}"),
+        }
+
+        let no_wd = Cli::try_parse_from(["windust", "unattend", "generate", "--no-windust"])
+            .expect("--no-windust should parse");
+        match no_wd.command {
+            Some(Commands::Unattend(UnattendArgs {
+                command: UnattendCommands::Generate(args),
+            })) => {
+                assert_eq!(
+                    args.to_config().unwrap().windust_source,
+                    UnattendWindustSource::None
+                );
+            }
+            other => panic!("expected Unattend Generate, got {other:?}"),
+        }
+
+        // URL without SHA-256 or conflicting with --no-windust must fail
+        assert!(
+            Cli::try_parse_from([
+                "windust",
+                "unattend",
+                "generate",
+                "--windust-url",
+                "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "windust",
+                "unattend",
+                "generate",
+                "--no-windust",
+                "--windust-url",
+                "https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe",
+                "--windust-sha256",
+                &"b".repeat(64)
+            ])
+            .is_err()
+        );
     }
 
     #[test]

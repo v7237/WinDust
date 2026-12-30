@@ -51,6 +51,11 @@
     - **Detección de edición (`EditionID`):** En Windows 11 Home, avisar/bloquear limpiamente WUfB Security-Only, Windows Sandbox e Hyper-V manteniendo WSL2 disponible.
     - **`windust upgrade` atómico:** Extraer portables a `apps/<id>.new` tras verificar SHA-256 + existencia de `executable`, hacer swap con respaldo `apps/<id>.bak` y restaurar `.bak` ante bloqueo de archivo (`FileLocked`) pidiendo cerrar la app en ejecución.
     - **Mantenimiento y Drift Guard:** Todos los comandos externos usan `CREATE_NO_WINDOW` (`0x0800_0000`). El reset de caché de Windows Update renombra `SoftwareDistribution` y `catroot2` a `.bak.<timestamp>` (nunca borrado destructivo) y restaura `wuauserv`/`bits` garantizado. `Drift Guard` opera en modo solo aviso por defecto (`--auto-fix` únicamente opt-in).
+11. **Ecosistema, Presets reversibles, Energía/DNS, i18n y `autounattend.xml` (v0.4):**
+    - **Cero modificación de ISO/WIM, cero debilitamiento del kernel/Edge:** JAMÁS modificar, parchear ni construir imágenes ISO/WIM; JAMÁS tocar VBS, HVCI ni mitigaciones Spectre/Meltdown; JAMÁS desinstalar ni romper Microsoft Edge.
+    - **Respaldo obligatorio en `AppPresetChange`:** JAMÁS sobreescribir un archivo de configuración existente del usuario sin crear antes una copia de seguridad exacta en `%LOCALAPPDATA%\WinDust\journal\backups\` (registrando `backup_path` y `existed_before` en el journal) y advertir explícitamente cuando ya existía archivo previo.
+    - **Generador `autounattend.xml` seguro contra inyección XML:** Escapar estrictamente los cinco caracteres especiales XML (`&`, `<`, `>`, `"`, `'`) mediante `escape_xml_text` y validar todas las entradas (`validate_unattend_config`) antes de renderizar el XML.
+    - **Energía y DNS 100% reversibles:** `PowerOps` detecta equipos con batería vía `GetSystemPowerStatus` para advertir antes de perfiles de alto consumo y guarda el GUID previo en el journal; `DnsOps` guarda el nombre de la interfaz y si usaba DHCP o DNS estáticos previos para restaurarlos exactamente en `rollback`.
 
 ## Verificación obligatoria antes de dar una tarea por terminada
 En este entorno Windows (`x86_64-pc-windows-gnu`), asegurar que MinGW64 (`%LOCALAPPDATA%\WinLibs\mingw64\bin`) esté en `PATH` si `dlltool.exe` no está en el `PATH` de la sesión:

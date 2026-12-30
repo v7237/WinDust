@@ -14,15 +14,19 @@ use crate::providers::github::{
     GITHUB_PROVIDER_NAME, PortableAppMeta, read_portable_meta, write_portable_meta,
 };
 use crate::providers::winget::WINGET_PROVIDER_NAME;
-use crate::real_windows::{ensure_quoted_run_command, stream_and_verify, validate_download_url};
+use crate::real_windows::{
+    ensure_quoted_run_command, stream_and_verify, validate_download_url, validate_interface_name,
+    validate_ipv4_address, validate_power_scheme_guid,
+};
 use crate::traits::{
-    AppxOps, AppxPackageState, AutostartOps, DownloadedFile, Downloader, InstallProbe,
-    InstalledArtifact, MAX_DOWNLOAD_BYTES, MaintenanceLogEvent, MaintenanceResult,
-    MaintenanceRunner, MaintenanceTaskId, OptionalFeatureOps, OptionalFeatureOutcome,
-    OptionalFeatureState, PackageProvider, PendingRebootStatus, RegHive, RegValue, RegistryKeySpec,
-    RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps, ServiceStartType,
-    ServiceState, SystemBackend, SystemInspector, TaskSchedulerOps, TaskState, UpgradeOutcome,
-    WinOpsError, WindowsEdition, is_windust_owned_task,
+    AppxOps, AppxPackageState, AutostartOps, DnsConfig, DnsOps, DnsPreset, DownloadedFile,
+    Downloader, FileBackupOps, FileBackupOutcome, InstallProbe, InstalledArtifact,
+    MAX_DOWNLOAD_BYTES, MaintenanceLogEvent, MaintenanceResult, MaintenanceRunner,
+    MaintenanceTaskId, OptionalFeatureOps, OptionalFeatureOutcome, OptionalFeatureState,
+    POWER_SCHEME_BALANCED_GUID, PackageProvider, PendingRebootStatus, PowerOps, RegHive, RegValue,
+    RegistryKeySpec, RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps,
+    ServiceStartType, ServiceState, SystemBackend, SystemInspector, TaskSchedulerOps, TaskState,
+    UpgradeOutcome, WinOpsError, WindowsEdition, is_windust_owned_task,
 };
 
 /// Case-insensitive normalized key for virtual Registry storage and deterministic snapshots.
@@ -114,6 +118,12 @@ pub enum MockFaultRule {
     },
     /// Fail when upgrading a specific application ID.
     FailUpgrade { app_id: String, message: String },
+    /// Fail when changing the active Windows power scheme.
+    FailPowerOp { message: String },
+    /// Fail when changing or restoring DNS configuration.
+    FailDnsOp { message: String },
+    /// Fail when backing up, writing, or restoring a preset config file.
+    FailFileBackupOp { path: String, message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +142,9 @@ pub struct MockStateSnapshot {
     pub tasks: BTreeMap<String, TaskState>,
     pub appx_packages: BTreeMap<String, AppxPackageState>,
     pub optional_features: BTreeMap<String, OptionalFeatureState>,
+    pub active_power_scheme: String,
+    pub active_dns: DnsConfig,
+    pub virtual_files: BTreeMap<String, Vec<u8>>,
     pub managed_apps: BTreeMap<String, InstalledArtifact>,
     pub preexisting_apps: BTreeSet<String>,
 }
@@ -165,6 +178,10 @@ struct MockState {
     appx_offline: bool,
     optional_features: BTreeMap<String, OptionalFeatureState>,
     maintenance_lines: HashMap<MaintenanceTaskId, Vec<String>>,
+    active_power_scheme: String,
+    is_on_battery_device: bool,
+    active_dns: DnsConfig,
+    virtual_files: BTreeMap<String, Vec<u8>>,
     free_disk_bytes: u64,
     pending_reboot: PendingRebootStatus,
     winget_available: bool,
@@ -307,6 +324,10 @@ impl Default for MockState {
             appx_offline: false,
             optional_features,
             maintenance_lines: HashMap::new(),
+            active_power_scheme: POWER_SCHEME_BALANCED_GUID.to_owned(),
+            is_on_battery_device: false,
+            active_dns: DnsConfig::dhcp("Ethernet"),
+            virtual_files: BTreeMap::new(),
             free_disk_bytes: 50 * 1024 * 1024 * 1024,
             pending_reboot: PendingRebootStatus::none(),
             winget_available: true,
@@ -1299,6 +1320,239 @@ impl MaintenanceRunner for MockMaintenance {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MockPower {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl PowerOps for MockPower {
+    fn active_power_scheme(&self) -> Result<String, WinOpsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .active_power_scheme
+            .clone())
+    }
+
+    fn set_power_scheme(&self, guid: &str) -> Result<(), WinOpsError> {
+        let canonical = validate_power_scheme_guid(guid)?;
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailPowerOp { message } => Some(message.clone()),
+            _ => None,
+        })?;
+        guard.active_power_scheme = canonical;
+        Ok(())
+    }
+
+    fn is_on_battery_device(&self) -> Result<bool, WinOpsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .is_on_battery_device)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockDns {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl DnsOps for MockDns {
+    fn query_active_dns(&self) -> Result<DnsConfig, WinOpsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .active_dns
+            .clone())
+    }
+
+    fn set_dns(&self, interface: &str, preset: DnsPreset) -> Result<(), WinOpsError> {
+        let iface = validate_interface_name(interface)?;
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailDnsOp { message } => Some(message.clone()),
+            _ => None,
+        })?;
+        guard.active_dns = match preset {
+            DnsPreset::Dhcp => DnsConfig::dhcp(iface),
+            other => DnsConfig::static_servers(
+                iface,
+                other
+                    .ipv4_servers()
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            ),
+        };
+        Ok(())
+    }
+
+    fn restore_dns(&self, prior: &DnsConfig) -> Result<(), WinOpsError> {
+        let iface = validate_interface_name(&prior.interface_name)?;
+        let validated_servers = if prior.is_dhcp {
+            Vec::new()
+        } else {
+            prior
+                .servers
+                .iter()
+                .map(|s| validate_ipv4_address(s))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailDnsOp { message } => Some(message.clone()),
+            _ => None,
+        })?;
+        guard.active_dns = if prior.is_dhcp {
+            DnsConfig::dhcp(iface)
+        } else {
+            DnsConfig::static_servers(iface, validated_servers)
+        };
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockFileBackup {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl FileBackupOps for MockFileBackup {
+    fn file_exists(&self, path: &Path) -> Result<bool, WinOpsError> {
+        let key = normalize_virtual_path(path);
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .virtual_files
+            .contains_key(&key))
+    }
+
+    fn read_file_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, WinOpsError> {
+        let key = normalize_virtual_path(path);
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .virtual_files
+            .get(&key)
+            .cloned())
+    }
+
+    fn backup_file(
+        &self,
+        target_path: &Path,
+        backup_path: &Path,
+    ) -> Result<FileBackupOutcome, WinOpsError> {
+        let target_key = normalize_virtual_path(target_path);
+        let backup_key = normalize_virtual_path(backup_path);
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailFileBackupOp { path, message }
+                if normalize_virtual_path(Path::new(path)) == target_key
+                    || normalize_virtual_path(Path::new(path)) == backup_key =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })?;
+        let existing = guard.virtual_files.get(&target_key).cloned();
+        match existing {
+            Some(bytes) => {
+                guard.virtual_files.insert(backup_key, bytes);
+                Ok(FileBackupOutcome {
+                    existed_before: true,
+                    backup_path: Some(backup_path.to_path_buf()),
+                })
+            }
+            None => Ok(FileBackupOutcome {
+                existed_before: false,
+                backup_path: None,
+            }),
+        }
+    }
+
+    fn write_file_bytes(&self, target_path: &Path, contents: &[u8]) -> Result<(), WinOpsError> {
+        let target_key = normalize_virtual_path(target_path);
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailFileBackupOp { path, message }
+                if normalize_virtual_path(Path::new(path)) == target_key =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })?;
+        guard.virtual_files.insert(target_key, contents.to_vec());
+        Ok(())
+    }
+
+    fn restore_file(
+        &self,
+        target_path: &Path,
+        backup_path: Option<&Path>,
+        existed_before: bool,
+    ) -> Result<(), WinOpsError> {
+        let target_key = normalize_virtual_path(target_path);
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailFileBackupOp { path, message }
+                if normalize_virtual_path(Path::new(path)) == target_key =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })?;
+        if existed_before {
+            let src = backup_path.ok_or_else(|| {
+                WinOpsError::FileBackup(format!(
+                    "missing backup_path for preexisting file '{}'",
+                    target_path.display()
+                ))
+            })?;
+            let src_key = normalize_virtual_path(src);
+            let bytes = guard.virtual_files.get(&src_key).cloned().ok_or_else(|| {
+                WinOpsError::FileBackup(format!(
+                    "backup file '{}' not found in mock store",
+                    src.display()
+                ))
+            })?;
+            guard.virtual_files.insert(target_key, bytes);
+        } else {
+            guard.virtual_files.remove(&target_key);
+        }
+        Ok(())
+    }
+}
+
 /// Complete thread-safe in-memory `SystemBackend` for deterministic unit and integration tests.
 ///
 /// Guarantees zero mutations to the host Windows Registry, SCM, WinGet, or user profile.
@@ -1312,6 +1566,9 @@ pub struct MockSystemBackend {
     appx: MockAppx,
     optional_features: MockOptionalFeatures,
     maintenance: MockMaintenance,
+    power: MockPower,
+    dns: MockDns,
+    file_backup: MockFileBackup,
     downloader: MockDownloader,
     inspector: MockInspector,
     winget: MockWinGetProvider,
@@ -1350,6 +1607,15 @@ impl MockSystemBackend {
                 state: Arc::clone(&state),
             },
             maintenance: MockMaintenance {
+                state: Arc::clone(&state),
+            },
+            power: MockPower {
+                state: Arc::clone(&state),
+            },
+            dns: MockDns {
+                state: Arc::clone(&state),
+            },
+            file_backup: MockFileBackup {
                 state: Arc::clone(&state),
             },
             downloader: MockDownloader {
@@ -1585,6 +1851,44 @@ impl MockSystemBackend {
             .insert(task, lines);
     }
 
+    pub fn set_active_power_scheme(&self, guid: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .active_power_scheme = guid.into().to_ascii_lowercase();
+    }
+
+    pub fn set_on_battery_device(&self, on_battery: bool) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .is_on_battery_device = on_battery;
+    }
+
+    pub fn set_active_dns(&self, config: DnsConfig) {
+        self.state.lock().expect("mock state poisoned").active_dns = config;
+    }
+
+    pub fn seed_virtual_file(&self, path: &Path, contents: Vec<u8>) {
+        let key = normalize_virtual_path(path);
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .virtual_files
+            .insert(key, contents);
+    }
+
+    #[must_use]
+    pub fn virtual_file_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        let key = normalize_virtual_path(path);
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .virtual_files
+            .get(&key)
+            .cloned()
+    }
+
     #[must_use]
     pub fn windust_tasks(&self) -> Vec<ScheduledTaskSpec> {
         self.state
@@ -1686,6 +1990,9 @@ impl MockSystemBackend {
             tasks: guard.tasks.clone(),
             appx_packages: guard.appx_packages.clone(),
             optional_features: guard.optional_features.clone(),
+            active_power_scheme: guard.active_power_scheme.clone(),
+            active_dns: guard.active_dns.clone(),
+            virtual_files: guard.virtual_files.clone(),
             managed_apps: guard.managed_apps.clone(),
             preexisting_apps: guard.preexisting_apps.clone(),
         }
@@ -1764,6 +2071,18 @@ impl SystemBackend for MockSystemBackend {
 
     fn maintenance(&self) -> &dyn MaintenanceRunner {
         &self.maintenance
+    }
+
+    fn power(&self) -> &dyn PowerOps {
+        &self.power
+    }
+
+    fn dns(&self) -> &dyn DnsOps {
+        &self.dns
+    }
+
+    fn file_backup(&self) -> &dyn FileBackupOps {
+        &self.file_backup
     }
 
     fn downloader(&self) -> &dyn Downloader {
@@ -2301,5 +2620,251 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, WinOpsError::Maintenance(_)));
         assert_eq!(received, vec!["Step 1".to_owned(), "Step 2".to_owned()]);
+    }
+
+    #[test]
+    fn mock_power_ops_round_trip_battery_simulation_and_fault_injection() {
+        use crate::traits::{
+            POWER_SCHEME_HIGH_PERFORMANCE_GUID, POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID,
+            PowerSchemePreset,
+        };
+
+        let mock = MockSystemBackend::new();
+        let initial_snapshot = mock.snapshot();
+
+        // Default desktop state: Balanced, not on battery.
+        assert_eq!(
+            mock.power().active_power_scheme().unwrap(),
+            POWER_SCHEME_BALANCED_GUID
+        );
+        assert!(!mock.power().is_on_battery_device().unwrap());
+
+        // Laptop/battery simulation toggle.
+        mock.set_on_battery_device(true);
+        assert!(mock.power().is_on_battery_device().unwrap());
+
+        // Switch scheme (uppercase normalized to lowercase) and revert.
+        mock.power()
+            .set_power_scheme(&POWER_SCHEME_HIGH_PERFORMANCE_GUID.to_ascii_uppercase())
+            .unwrap();
+        assert_eq!(
+            mock.power().active_power_scheme().unwrap(),
+            POWER_SCHEME_HIGH_PERFORMANCE_GUID
+        );
+
+        mock.power()
+            .set_power_scheme(PowerSchemePreset::UltimatePerformance.guid())
+            .unwrap();
+        assert_eq!(
+            mock.power().active_power_scheme().unwrap(),
+            POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID
+        );
+
+        // Invalid GUID rejected without mutating state.
+        assert!(matches!(
+            mock.power().set_power_scheme("not-a-guid & calc"),
+            Err(WinOpsError::Power(_))
+        ));
+        assert_eq!(
+            mock.power().active_power_scheme().unwrap(),
+            POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID
+        );
+
+        // Fault injection on power change (one-shot).
+        mock.inject_fault(
+            MockFaultRule::FailPowerOp {
+                message: "simulated powercfg failure".to_owned(),
+            },
+            true,
+        );
+        let err = mock
+            .power()
+            .set_power_scheme(POWER_SCHEME_BALANCED_GUID)
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated powercfg failure"));
+
+        // Retry succeeds and restores exact initial snapshot.
+        mock.power()
+            .set_power_scheme(POWER_SCHEME_BALANCED_GUID)
+            .unwrap();
+        assert_eq!(mock.snapshot(), initial_snapshot);
+    }
+
+    #[test]
+    fn mock_dns_ops_round_trip_dhcp_static_all_presets_and_fault_injection() {
+        let mock = MockSystemBackend::new();
+        let initial_snapshot = mock.snapshot();
+
+        // Default is Ethernet DHCP.
+        let prior_dhcp = mock.dns().query_active_dns().unwrap();
+        assert_eq!(prior_dhcp, DnsConfig::dhcp("Ethernet"));
+
+        // Apply every static preset and verify exact IPv4 servers.
+        for preset in [
+            DnsPreset::Cloudflare,
+            DnsPreset::CloudflareSecurity,
+            DnsPreset::Quad9,
+            DnsPreset::Mullvad,
+            DnsPreset::NextDns,
+            DnsPreset::AdGuard,
+            DnsPreset::Google,
+        ] {
+            mock.dns().set_dns("Wi-Fi", preset).unwrap();
+            let active = mock.dns().query_active_dns().unwrap();
+            assert!(!active.is_dhcp);
+            assert_eq!(active.interface_name, "Wi-Fi");
+            let expected: Vec<String> = preset
+                .ipv4_servers()
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            assert_eq!(active.servers, expected);
+        }
+
+        // Apply DHCP preset explicitly.
+        mock.dns().set_dns("Wi-Fi", DnsPreset::Dhcp).unwrap();
+        assert_eq!(
+            mock.dns().query_active_dns().unwrap(),
+            DnsConfig::dhcp("Wi-Fi")
+        );
+
+        // Restore custom static DNS prior config (single server).
+        let custom_static = DnsConfig::static_servers("Ethernet", vec!["10.0.0.53".to_owned()]);
+        mock.dns().restore_dns(&custom_static).unwrap();
+        assert_eq!(mock.dns().query_active_dns().unwrap(), custom_static);
+
+        // Reject invalid interface names and invalid static IPv4 during restore.
+        assert!(matches!(
+            mock.dns().set_dns("Ethernet;calc", DnsPreset::Cloudflare),
+            Err(WinOpsError::Dns(_))
+        ));
+        assert!(matches!(
+            mock.dns().restore_dns(&DnsConfig::static_servers(
+                "Ethernet",
+                vec!["not-an-ip".to_owned()]
+            )),
+            Err(WinOpsError::Dns(_))
+        ));
+
+        // Fault injection on DNS mutation (one-shot).
+        mock.inject_fault(
+            MockFaultRule::FailDnsOp {
+                message: "simulated netsh access denied".to_owned(),
+            },
+            true,
+        );
+        let err = mock.dns().restore_dns(&prior_dhcp).unwrap_err();
+        assert!(err.to_string().contains("simulated netsh access denied"));
+
+        // Retry restores exact initial DHCP snapshot.
+        mock.dns().restore_dns(&prior_dhcp).unwrap();
+        assert_eq!(mock.snapshot(), initial_snapshot);
+    }
+
+    #[test]
+    fn mock_file_backup_ops_round_trip_existing_missing_and_fault_injection() {
+        let mock = MockSystemBackend::new();
+        let target_existing = Path::new(r"C:\Users\Test\AppData\Roaming\App\settings.json");
+        let backup_existing =
+            Path::new(r"C:\Users\Test\AppData\Local\WinDust\journal\backups\settings.json.bak");
+        let original_bytes = br#"{"user":true}"#.to_vec();
+        let preset_bytes = br#"{"windust":true}"#.to_vec();
+
+        // Seed existing file and verify backup -> overwrite -> restore round-trip.
+        mock.seed_virtual_file(target_existing, original_bytes.clone());
+        assert!(mock.file_backup().file_exists(target_existing).unwrap());
+        assert_eq!(
+            mock.file_backup().read_file_bytes(target_existing).unwrap(),
+            Some(original_bytes.clone())
+        );
+
+        let outcome = mock
+            .file_backup()
+            .backup_file(target_existing, backup_existing)
+            .unwrap();
+        assert!(outcome.existed_before);
+        assert_eq!(outcome.backup_path.as_deref(), Some(backup_existing));
+        assert_eq!(
+            mock.virtual_file_bytes(backup_existing),
+            Some(original_bytes.clone())
+        );
+
+        mock.file_backup()
+            .write_file_bytes(target_existing, &preset_bytes)
+            .unwrap();
+        assert_eq!(mock.virtual_file_bytes(target_existing), Some(preset_bytes));
+
+        mock.file_backup()
+            .restore_file(target_existing, Some(backup_existing), true)
+            .unwrap();
+        assert_eq!(
+            mock.virtual_file_bytes(target_existing),
+            Some(original_bytes)
+        );
+
+        // Non-existing target -> backup reports existed_before=false, write creates, restore removes.
+        let target_new = Path::new(r"C:\Users\Test\AppData\Roaming\NewApp\config.toml");
+        let backup_new =
+            Path::new(r"C:\Users\Test\AppData\Local\WinDust\journal\backups\config.toml.bak");
+        assert!(!mock.file_backup().file_exists(target_new).unwrap());
+
+        let new_outcome = mock
+            .file_backup()
+            .backup_file(target_new, backup_new)
+            .unwrap();
+        assert!(!new_outcome.existed_before);
+        assert!(new_outcome.backup_path.is_none());
+        assert!(mock.virtual_file_bytes(backup_new).is_none());
+
+        mock.file_backup()
+            .write_file_bytes(target_new, b"theme = 'dark'\n")
+            .unwrap();
+        assert!(mock.file_backup().file_exists(target_new).unwrap());
+
+        mock.file_backup()
+            .restore_file(target_new, None, false)
+            .unwrap();
+        assert!(!mock.file_backup().file_exists(target_new).unwrap());
+
+        // Fault injection covers backup, write, and restore.
+        mock.inject_fault(
+            MockFaultRule::FailFileBackupOp {
+                path: target_existing.to_string_lossy().into_owned(),
+                message: "simulated backup disk error".to_owned(),
+            },
+            true,
+        );
+        let backup_err = mock
+            .file_backup()
+            .backup_file(target_existing, backup_existing)
+            .unwrap_err();
+        assert!(
+            backup_err
+                .to_string()
+                .contains("simulated backup disk error")
+        );
+
+        mock.inject_fault(
+            MockFaultRule::FailFileBackupOp {
+                path: target_new.to_string_lossy().into_owned(),
+                message: "simulated write permission error".to_owned(),
+            },
+            true,
+        );
+        let write_err = mock
+            .file_backup()
+            .write_file_bytes(target_new, b"fail")
+            .unwrap_err();
+        assert!(
+            write_err
+                .to_string()
+                .contains("simulated write permission error")
+        );
+
+        // Restoring preexisting file with missing backup_path errors cleanly.
+        assert!(matches!(
+            mock.file_backup().restore_file(target_existing, None, true),
+            Err(WinOpsError::FileBackup(_))
+        ));
     }
 }

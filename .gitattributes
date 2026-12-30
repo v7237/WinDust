@@ -1,0 +1,4 @@
+# Pin catalog and detached Ed25519 signature to LF so raw bytes match
+# identically between local checkouts, include_bytes!, and raw.githubusercontent.com.
+crates/catalog/catalog.toml text eol=lf
+crates/catalog/catalog.toml.sig text eol=lf

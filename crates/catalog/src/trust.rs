@@ -29,11 +29,9 @@ pub const EMBEDDED_CATALOG_KEY_ID: &str = "windust-catalog-2026-v1";
 
 /// Embedded Ed25519 verifying public key (32-byte compressed Edwards point encoded in standard Base64).
 ///
-/// This default is a nothing-up-my-sleeve (NUMS) prime-order curve point whose discrete logarithm is
-/// unknown, ensuring no unsigned or forged catalog can verify until maintainers rotate in their
-/// offline release signing public key. Tests override trusted keys via
-/// [`CatalogSyncConfig::with_trusted_keys`] using ephemeral keypairs.
-pub const EMBEDDED_CATALOG_PUBLIC_KEY_B64: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI=";
+/// Paired with the offline maintainer signing key (`windust-catalog-2026-v1`, stored outside Git).
+/// Tests can still override trusted keys via [`CatalogSyncConfig::with_trusted_keys`] using ephemeral keypairs.
+pub const EMBEDDED_CATALOG_PUBLIC_KEY_B64: &str = "74CgT+BkUZg7yGbHJH8ng3hVW3Nxr8wUMVUYYpIiiy0=";
 
 /// Strict allowlist of HTTPS hosts permitted for explicit `catalog sync`.
 pub const DEFAULT_SYNC_ALLOWED_HOSTS: &[&str] = &["github.com", "raw.githubusercontent.com"];
@@ -420,6 +418,25 @@ mod tests {
         assert!(matches!(
             trust,
             CatalogTrustState::SignedCache { ref key_id, .. } if key_id == "helper-key-v1"
+        ));
+    }
+
+    #[test]
+    fn embedded_catalog_verifies_against_production_signature_file() {
+        let raw_catalog: &[u8] = include_bytes!("../catalog.toml");
+        assert!(
+            !raw_catalog.windows(2).any(|w| w == b"\r\n"),
+            "catalog.toml must use LF line endings so raw bytes match raw.githubusercontent.com"
+        );
+        let sig_toml = include_str!("../catalog.toml.sig");
+        let sig = CatalogSignature::from_toml_str(sig_toml)
+            .expect("production catalog.toml.sig must parse");
+        let trusted = vec![TrustedPublicKey::embedded_default()];
+        let trust = verify_catalog_signature(raw_catalog, &sig, &trusted, Utc::now())
+            .expect("embedded catalog.toml must verify against production Ed25519 public key");
+        assert!(matches!(
+            trust,
+            CatalogTrustState::SignedCache { ref key_id, .. } if key_id == EMBEDDED_CATALOG_KEY_ID
         ));
     }
 }

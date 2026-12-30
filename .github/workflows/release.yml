@@ -1,0 +1,110 @@
+name: Release WinDust
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.3.0) when triggered manually'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    name: Build, Attest & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting, clippy, and full test suite
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binaries (CLI + GUI glow + GUI wgpu)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          cargo build --release -p windust-cli
+          Copy-Item -LiteralPath "target\release\windust.exe" -Destination "dist\windust.exe" -Force
+
+          cargo build --release -p windust-gui
+          Copy-Item -LiteralPath "target\release\windust-gui.exe" -Destination "dist\windust-gui.exe" -Force
+
+          cargo build --release -p windust-gui --no-default-features --features wgpu
+          Copy-Item -LiteralPath "target\release\windust-gui.exe" -Destination "dist\windust-gui-wgpu.exe" -Force
+
+          Copy-Item -LiteralPath "crates\catalog\catalog.toml" -Destination "dist\catalog.toml" -Force
+          if (Test-Path -LiteralPath "crates\catalog\catalog.toml.sig") {
+            Copy-Item -LiteralPath "crates\catalog\catalog.toml.sig" -Destination "dist\catalog.toml.sig" -Force
+          }
+
+      - name: Generate SHA-256 checksums (.sha256 + SHA256SUMS.txt)
+        shell: pwsh
+        run: |
+          $binaries = @("windust.exe", "windust-gui.exe", "windust-gui-wgpu.exe")
+          $allLines = New-Object System.Collections.Generic.List[string]
+
+          foreach ($name in $binaries) {
+            $path = Join-Path "dist" $name
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+            $line = "$hash  $name"
+            Set-Content -LiteralPath "dist\$name.sha256" -Value $line -Encoding ascii
+            $allLines.Add($line)
+          }
+
+          Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Value $allLines -Encoding ascii
+          Get-Content -LiteralPath "dist\SHA256SUMS.txt"
+
+      - name: Attest build provenance (SLSA / Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/windust.exe
+            dist/windust-gui.exe
+            dist/windust-gui-wgpu.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @(
+            "## WinDust $tag",
+            "",
+            "### Included Binaries (SHA-256 Verified & Build-Provenance Attested)",
+            "- ``windust.exe`` — CLI + interactive ratatui TUI",
+            "- ``windust-gui.exe`` — Native dark GUI (``glow`` backend, default for physical Windows 11 GPUs)",
+            "- ``windust-gui-wgpu.exe`` — Native dark GUI (``wgpu`` DX12/Vulkan/WARP backend, ideal for Windows Sandbox / VMs)",
+            "- ``*.sha256`` and ``SHA256SUMS.txt`` — SHA-256 verification digests",
+            "- ``catalog.toml`` + ``catalog.toml.sig`` — Ed25519-signed curated application catalog",
+            "",
+            "### Verify Build Provenance",
+            "``````powershell",
+            "gh attestation verify windust-gui.exe --owner v7237",
+            "``````"
+          ) -join "`n"
+
+          $assets = Get-ChildItem -LiteralPath "dist" -File | Select-Object -ExpandProperty FullName
+          gh release create $tag @assets --title "WinDust $tag" --notes $notes --generate-notes

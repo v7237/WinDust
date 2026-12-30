@@ -487,11 +487,6 @@ fn draw_ecosystem_controls(ui: &mut Ui, state: &mut GuiState, selection_changed:
                     Tone::Accent
                 },
             );
-            ui.label(
-                RichText::new(s.presets_backup_hint)
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
         });
         ui.add_space(6.0);
 

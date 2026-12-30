@@ -1,211 +1,143 @@
-# WinDust (`windust.exe`)
+# WinDust
 
-**WinDust** is an open-source (**MIT**), 100% **Rust** transactional optimizer, native-app integrator, and clean-install companion for **Windows 11 (build >= 22000)**.
+Transactional Windows 11 optimizer, native application curator, and LIFO rollback engine written in Rust.
 
-Instead of opaque batch scripts or risky ISO hacks, WinDust combines official reversible Windows and browser policies, SHA-256 verified Rust & C/C++ replacement apps, read-only live state inspection, Ed25519-signed catalog updates, Power/DNS/Cohesion presets, a standalone `autounattend.xml` builder, and an atomic write-ahead journal with automatic LIFO rollback—available via a scriptable **CLI** (`clap`), a 4-tab **TUI** (`ratatui`), and a minimalist dark native **GUI** (`windust-gui.exe`, `eframe`/`egui`) with instant **English / Spanish** localization.
+[![Release](https://img.shields.io/github/v/release/v7237/WinDust?style=flat-square&label=release&color=5e81f4)](https://github.com/v7237/WinDust/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/v7237/WinDust/build-windows.yml?branch=main&style=flat-square&label=build)](https://github.com/v7237/WinDust/actions/workflows/build-windows.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3fb97a?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-8b949e?style=flat-square)](Cargo.toml)
 
----
+WinDust applies reversible Windows 11 policies, installs SHA-256-verified native Rust and C/C++ replacement applications, configures Power/DNS/app presets, and generates standalone `autounattend.xml` files. Every mutation runs behind an atomic write-ahead journal (`WAL`) with automatic LIFO rollback, read-only Live State inspection, zero silent startup network traffic, and instant `EN` / `ES` localization across CLI, 4-tab TUI, and 7-view native GUI (`0%` idle CPU).
+
+![WinDust Optimizations, Live State, and Power/DNS/Cohesion Presets](docs/screenshots/gui-optimizations.png)
+
+| App Replacements & Managed Upgrades | Standalone `autounattend.xml` Builder |
+| :---: | :---: |
+| ![WinDust App Replacements](docs/screenshots/gui-apps.png) | ![WinDust Unattend Builder](docs/screenshots/gui-unattend.png) |
 
 ## Quickstart
 
-### 1. Verified User-Level Installer (`scripts/install.ps1`)
+### 1. Direct Download (GitHub Releases)
 
-Install both `windust.exe` and `windust-gui.exe` into `%LOCALAPPDATA%\WinDust\bin` with **no Administrator privileges required** and **mandatory SHA-256 verification** (`Get-FileHash`) before copying any binary:
+Download standalone x64 binaries from [GitHub Releases](https://github.com/v7237/WinDust/releases/latest):
+
+| Binary | Interface / Backend | Recommended For |
+| :--- | :--- | :--- |
+| `windust-gui.exe` | Native dark GUI (`glow` / OpenGL) | Physical Windows 11 systems (default) |
+| `windust-gui-wgpu.exe` | Native dark GUI (`wgpu` / DX12 & WARP) | Windows Sandbox and virtual machines |
+| `windust.exe` | Scriptable CLI (`clap`) + 4-tab TUI (`ratatui`) | Automation, SSH/terminal workflows, CI |
+
+### 2. User-Level PowerShell Installer (SHA-256 Verified)
+
+Installs `windust.exe` and `windust-gui.exe` into `%LOCALAPPDATA%\WinDust\bin` without Administrator privileges and verifies every binary against `SHA256SUMS.txt` before copying:
 
 ```powershell
-# One-liner user-level install (verifies SHA-256 against SHA256SUMS.txt)
 irm https://raw.githubusercontent.com/v7237/WinDust/main/scripts/install.ps1 | iex
 ```
 
-Or review and run locally with explicit options:
+If you prefer not to pipe directly into `iex`, inspect [`scripts/install.ps1`](scripts/install.ps1) first and run it locally (`.\scripts\install.ps1 -AddToPath`), or download the release archives manually from option 1.
+
+### 3. Verify Provenance & Checksums
+
+Every release binary is published with `SHA256SUMS.txt` and GitHub SLSA build provenance (`actions/attest-build-provenance`):
 
 ```powershell
-.\scripts\install.ps1 -AddToPath
-.\scripts\install.ps1 -Version v0.4.0 -AddToPath
+gh attestation verify windust-gui.exe -R v7237/WinDust
+Get-FileHash .\windust.exe, .\windust-gui.exe -Algorithm SHA256; Get-Content .\SHA256SUMS.txt
 ```
 
-- Downloads from official GitHub Releases into a temporary staging folder.
-- Strictly verifies every binary against `SHA256SUMS.txt` before installing; aborts and deletes staging files on any mismatch or missing digest.
-- Never modifies the system/Machine `PATH` and never triggers UAC elevation.
+## What's Included
 
-### 2. Direct Download (GitHub Releases)
+| Scope | Capabilities | Reversibility & Guardrails |
+| :--- | :--- | :--- |
+| **Tier 0 Policies (58 items, 9 categories)** | Privacy & Telemetry (9), AI/Copilot/Recall (5), Shell & Explorer UX (13), Performance & Gaming (8), Safe Services (7), Browser Hardening for Chrome/Edge/Brave/Firefox via *Just the Browser* (4), Network UX (3), Scheduled Telemetry Tasks (7), Windows Update for Business Security-Only deferral (2). | 100% offline reversible via WAL (`prior` value restored or deleted). System tasks are disabled, never deleted. WUfB gated on Windows 11 Home via `EditionID`. |
+| **Tier 1 Opt-In (13 items, 2 categories)** | Appx bloatware removal (10 consumer packages) and Windows Optional Features (WSL2, Windows Sandbox, Hyper-V via DISM `/NoRestart`). | Strictly gated behind `--allow-tier1` / reinforced GUI modal; never included in default Tier 0 presets. Appx saves `PackageFamilyName` + `StoreId` (online Store/WinGet restore); Sandbox/Hyper-V gated on Home. |
+| **Native App Catalog (39 apps, 18 categories)** | Ranked replacements across File Manager, Photo Viewer, Task Manager, Search/Launcher, Context Menu, PDF, Media, Archive, Screenshot, Clipboard, Calculator, Editor, Storage Cleaner, Network/Firewall, Package Manager, Terminal, Window Tiling, and Hardware Utility. Built-in profiles: `safe-debloat`, `stable`, `performance`, `rust-edge`. | 32 WinGet (`--exact --source winget`, handles `0x8A15002B`) + 7 portable GitHub Releases (64-hex SHA-256 verified, 250 MiB cap, Zip Slip checked). Preexisting user apps are marked `preexisting: true` and never uninstalled on rollback. `windust upgrade` uses atomic `.new`/`.bak` swaps. |
+| **Power, DNS & Cohesion Presets** | 4 Power Schemes (`balanced`, `high-performance`, `ultimate-performance`, `power-saver`), 8 DNS presets (`cloudflare`, `cloudflare-security`, `quad9`, `mullvad`, `nextdns`, `adguard`, `google`, `dhcp`), and 6 app config presets (flagship: SumatraPDF dark theme, mpv `hwdec=auto-safe` + `vo=gpu-next`, Everything + Flux IPC/tray, Windows Terminal dark profile; plus Nilesoft Shell and Zed). | Laptop battery check (`GetSystemPowerStatus`) warns before high-draw power plans. DNS saves exact prior interface DHCP or static servers. App presets back up preexisting files verbatim to `%LOCALAPPDATA%\WinDust\journal\backups\` before writing. |
+| **Operations, Audit & Clean Install** | Read-only Live State (`DEFAULT`, `WINDUST`, `CUSTOM`, `DRIFTED`), `doctor` / `--fix`, optional `\WinDust\DriftGuard` (notify-only by default), 5 non-destructive 1-click Maintenance tasks (`dism`, `sfc`, `net-reset`, `wu-cache`, `store-winget`), explicit Ed25519-signed `catalog sync`, plain `.ps1` export, standalone `autounattend.xml` Builder, `Ctrl+K` quick search, and `EN` / `ES` i18n. | Zero silent network traffic at startup. `wu-cache` renames `SoftwareDistribution`/`catroot2` to `.bak.<timestamp>` with guaranteed `wuauserv`/`bits` restart. `autounattend.xml` strictly XML-escapes `& < > " '` and validates inputs. |
 
-Download standalone binaries (`windust-gui.exe`, `windust.exe`, and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/v7237/WinDust/releases/latest) and verify their digests locally:
+## Hard Guarantees (What WinDust Never Touches)
 
-```powershell
-Get-FileHash .\windust.exe, .\windust-gui.exe -Algorithm SHA256
-Get-Content .\SHA256SUMS.txt
-```
-
-### 3. Launch GUI, TUI, or CLI
-
-```powershell
-# Launch the native dark GUI (0% idle CPU, Ctrl+K quick search, instant EN | ES switcher)
-windust-gui
-
-# Launch the 4-tab interactive TUI
-windust
-
-# Inspect system readiness, catalog trust, and Live State summary (zero network, no Admin)
-windust status
-windust --lang es status
-windust status --json
-```
-
----
-
-## Highlights (v0.4 Ecosystem)
-
-- **71 Granular, Reversible Optimizations (Strict Tier 0 vs. Tier 1 Boundary):**
-  - **Tier 0 (58 offline-reversible policies):** Privacy, AI/Copilot, UI/UX, Browser (`Just the Browser` for Chrome, Edge, and Brave), Services, **7 Scheduled Telemetry Tasks** (disabled with `prior_enabled` saved; never deleted), and **2 Windows Update for Business (WUfB) Security-Only policies** (deferral keys only—never disables Windows Update or stops `wuauserv`).
-  - **Tier 1 (13 opt-in controls behind `--allow-tier1` / reinforced GUI confirmation):** **10 consumer Appx removals** (recording `PackageFamilyName` + `StoreId` in WAL for online Store/WinGet rollback) and **3 Windows Optional Features** (**WSL2**, **Windows Sandbox**, **Hyper-V** via DISM `/NoRestart`). Windows 11 Home edition is detected automatically to gate WUfB/Sandbox/Hyper-V while keeping WSL2 available.
-- **Power Schemes, Reversible DNS & App Cohesion Presets (v0.4):**
-  - **Power Schemes:** Switch between `balanced`, `high-performance`, `ultimate-performance`, and `power-saver` with prior GUID saved in the WAL and automatic laptop battery detection (`GetSystemPowerStatus`) to warn before high-draw profiles.
-  - **Reversible DNS:** Apply `cloudflare`, `cloudflare-security`, `quad9`, `mullvad`, `nextdns`, `adguard`, `google`, or `dhcp` while recording the interface's exact prior DHCP or static server list for 100% rollback and drift detection.
-  - **Cohesion Presets:** Curated configs for flagship native replacements (**SumatraPDF** dark theme, **mpv** `hwdec=auto-safe` + `vo=gpu-next`, **Everything + Flux Launcher** IPC/tray readiness, **Windows Terminal** clean dark profile, plus **Nilesoft Shell** and **Zed**). Existing user config files are **always backed up verbatim** to `%LOCALAPPDATA%\WinDust\journal\backups\` before writing and restored byte-for-byte on rollback.
-- **Standalone `autounattend.xml` Builder (v0.4):**
-  - Generate deterministic, XML-escaped Windows 11 `autounattend.xml` files (`windowsPE`, `specialize`, `oobeSystem`) for clean USB installs via CLI (`windust unattend generate`) or GUI (*Unattend Builder* tab with live preview).
-  - Supports local account setup, OOBE/privacy skips, locale/timezone, opt-in `LabConfig` hardware bypasses for VMs/legacy hardware, and optional first-logon WinDust bootstrap (offline USB discovery or plain auditable HTTPS+SHA-256 PowerShell). **Never modifies or rebuilds ISO/WIM images.**
-- **Native English & Spanish Localization (v0.4):**
-  - Lightweight, zero-emoji `EN` / `ES` i18n shared across CLI and GUI with `--lang <en|es>`, automatic system locale detection (`WINDUST_LANG`, `LANG`, Windows UI language), and an instant `EN | ES` sidebar toggle in `windust-gui.exe`.
-- **Read-Only Live State Inspection (`DEFAULT` / `WINDUST` / `CUSTOM` / `DRIFTED`):**
-  - Cross-checks live Registry/Service/Task state against active journal sessions with quick filter chips (`All` / `Drifted` / `Custom` / `WinDust`) in the GUI and zero OS mutations.
-- **Ed25519-Signed Catalog Updates (`catalog status` & `catalog sync`):**
-  - Zero silent network calls at startup. Explicit `catalog sync` verifies a detached Ed25519 signature over HTTPS (`github.com` / `raw.githubusercontent.com`) and validates all SHA-256 entries before atomic cache replacement, falling back safely to the compiled-in embedded catalog on any error.
-- **39 Ranked Native Replacement Apps & Atomic Managed Upgrades (`windust upgrade`):**
-  - Curated `#1`/`#2`/`#3` replacements across 18 Windows bottleneck categories installed via WinGet (`--exact --source winget`, handling `0x8A15002B` cleanly) or strictly portable GitHub Releases (`.exe` / `.zip`, 64-hex SHA-256 verified, 250 MiB cap, Zip Slip protected). `windust upgrade` updates only WinDust-managed apps using atomic `.new`/`.bak` directory swaps and never touches preexisting user installations.
-- **1-Click Non-Destructive Maintenance & Optional Drift Guard:**
-  - `windust maintain` runs `dism`, `sfc`, `net-reset`, `wu-cache` (non-destructive `.bak.<timestamp>` renames with guaranteed `wuauserv`/`bits` restart), and `store-winget` using `CREATE_NO_WINDOW` with live streaming output.
-  - `windust drift-guard` manages `\WinDust\DriftGuard` in notify-only diagnostic mode by default (`--auto-fix` is strictly opt-in).
-- **Auditable PowerShell Export (`export --format ps1`):**
-  - Exports any built-in or custom profile (including Power, DNS, and Preset steps) as plain, readable, deterministic `.ps1`—never obfuscated, never `-EncodedCommand`, never Base64.
-
----
+| Protected Component | Guarantee |
+| :--- | :--- |
+| **Windows Defender, SmartScreen & Firewall** | Never disabled, weakened, or excluded. |
+| **Windows Update (`wuauserv` / `NoAutoUpdate`)** | Never disabled; WUfB policies only configure official deferral and target release keys. |
+| **Kernel Security (VBS, HVCI, Spectre/Meltdown)** | Never modified or downgraded. |
+| **Shell (`explorer.exe`) & `UserChoice` (`UCPD.sys`)** | Never patched, deleted, or overwritten; IFEO is allowlisted strictly to `taskmgr.exe` for `argv[1]`-aware launchers. |
+| **Microsoft Edge & Windows ISO/WIM Images** | Edge is never uninstalled (only governed via official policies). `autounattend.xml` is standalone text only; WinDust never builds or patches ISO/WIM images. |
+| **Preexisting Apps & User Configs** | Preexisting apps are never uninstalled on rollback; preexisting config files are always backed up before applying presets. |
+| **Transparency & Offline Safety** | No startup network requests, no telemetry, and no obfuscated PowerShell (`-EncodedCommand` / Base64). |
 
 ## CLI Reference
 
-```powershell
-# Language override (auto-detects system locale when omitted)
-windust --lang es status
-windust --lang en plan --profile stable
+Run `windust` with no subcommand to open the 4-tab `ratatui` TUI, or use the 11 subcommands directly:
 
-# Preview or apply a profile with Power, DNS, and Cohesion Presets
+```powershell
+# Inspect system state, catalog trust, and Live State (read-only, no Admin)
+windust status
+windust --lang es status --json
+
+# Plan and apply with optional Power, DNS, and Cohesion Presets
 windust plan --profile stable --power-scheme balanced --dns cloudflare --preset sumatrapdf --preset mpv
-windust apply --profile stable --power-scheme high-performance --dns quad9 --preset windows-terminal --dry-run
+windust apply --profile stable --power-scheme balanced --dns quad9 --preset windows-terminal --dry-run
 windust apply --profile safe-debloat --non-interactive --yes
 
-# Explicit Tier 1 opt-in (Appx removal / Optional Features)
-windust plan --profile-file .\tier1-profile.toml --allow-tier1
-windust apply --profile-file .\tier1-profile.toml --allow-tier1 --dry-run
-
-# Generate a standalone Windows 11 autounattend.xml (offline USB mode by default)
-windust unattend generate --profile safe-debloat --output .\autounattend.xml --username Alex --computer-name WORKSTATION
-windust unattend generate --bypass-hw-checks --ui-language es-ES --input-locale es-ES --time-zone "Romance Standard Time" --json
-windust unattend generate --windust-url https://github.com/v7237/WinDust/releases/download/v0.4.0/windust.exe --windust-sha256 <64-hex> --profile stable
-
-# Catalog trust inspection (zero network) and explicit Ed25519-verified sync
-windust catalog status
-windust catalog sync
-
-# Managed app upgrades, drift detection/repair, Drift Guard, and maintenance
-windust upgrade --dry-run
+# Detect/repair drift, manage Drift Guard, upgrade managed apps, and run maintenance
 windust doctor
 windust doctor --fix
 windust drift-guard install --trigger windows-update
+windust upgrade --dry-run
 windust maintain list
 windust maintain dism --dry-run
 
-# Rollback in strict LIFO order
+# Generate a standalone Windows 11 autounattend.xml (offline USB mode by default)
+windust unattend generate --profile safe-debloat --output .\autounattend.xml --username User --computer-name WINDUST-PC
+
+# Explicit Ed25519-verified catalog sync and auditable exports
+windust catalog status
+windust catalog sync
+windust export --profile stable --format ps1 --output .\windust-stable.ps1
+
+# Revert applied sessions cleanly in LIFO order
 windust rollback --last --dry-run
 windust rollback --last --yes
-
-# Export portable profile.toml or plain auditable PowerShell (.ps1)
-windust export --profile stable --output .\my-profile.toml
-windust export --profile stable --power-scheme balanced --dns cloudflare --preset mpv --format ps1 --output .\windust-stable.ps1
 ```
-
----
-
-## Screenshots
-
-> *Visual preview placeholders — official dark-mode captures coming with the v0.4 release assets.*
-
-| View | Preview |
-| --- | --- |
-| **Optimizations, Live State Filters & Power/DNS/Presets** | `docs/screenshots/optimizations-v04.png` *(placeholder)* |
-| **App Replacements & Managed Upgrades** | `docs/screenshots/apps-v04.png` *(placeholder)* |
-| **Unattend Builder (`autounattend.xml` Live Preview)** | `docs/screenshots/unattend-builder-v04.png` *(placeholder)* |
-| **Maintenance Live Log Console & Doctor** | `docs/screenshots/maintenance-doctor-v04.png` *(placeholder)* |
-
----
-
-## Non-Negotiable Security Guarantees
-
-1. **OS & Kernel Protections Stay Intact:** WinDust **never** disables Windows Defender, SmartScreen, Windows Firewall, Windows Update (`wuauserv`/`NoAutoUpdate`), VBS, HVCI, or Spectre/Meltdown mitigations, and **never** uninstalls or breaks Microsoft Edge.
-2. **Zero ISO/WIM Modification:** `autounattend.xml` is generated strictly as a standalone, validated, XML-escaped text file (`& < > " '` escaped) for standard Windows 11 installation media.
-3. **Shell, UserChoice & System Tasks Intact:** WinDust **never** patches or replaces `explorer.exe`, **never** mutates `UserChoice` (`UCPD.sys`), and **never** deletes Windows system scheduled tasks (telemetry tasks are disabled reversibly; WinDust tasks live strictly under `\WinDust\`).
-4. **Mandatory Backups & Atomic Transactions:** Every app preset backs up preexisting user configs into `%LOCALAPPDATA%\WinDust\journal\backups\` first; every `apply` prefetches and SHA-256 verifies portable assets before touching the OS, writes an atomic Write-Ahead Journal (`tmp` + `sync_all` + `rename`), preserves preexisting apps (`preexisting: true`), and auto-rolls back in LIFO order on failure.
-5. **Restricted IFEO & Quoted Paths:** IFEO redirection is allowlisted exclusively to `taskmgr.exe` for opt-in `argv[1]`-compatible launchers, with all IFEO and Run paths strictly quoted (`"..."`).
-6. **Zero Silent Network & Zero Obfuscation:** No background telemetry or startup fetches; exported PowerShell and `autounattend.xml` commands are strictly plain, readable, and auditable.
-
----
 
 ## Architecture
 
-WinDust is a 5-crate Rust workspace separating pure planning/transactional logic from all OS calls (`SystemBackend` trait + in-memory `MockSystemBackend` for zero-mutation testing):
+WinDust is a 5-crate Rust workspace separating planning and transaction state from all Windows OS operations behind `SystemBackend` (tested in memory against `MockSystemBackend` with zero host mutations):
 
-```text
-+--------------------------------+  +--------------------------------+
-|  crates/cli (windust.exe)      |  |  crates/gui (windust-gui.exe)  |
-|  clap CLI + 4-tab ratatui TUI  |  |  eframe/egui dark native GUI   |
-+---------------+----------------+  +----------------+---------------+
-                |                                    |
-                +-----------------+------------------+
-                                  |
-                                  v
-+--------------------------------------------------------------------+
-|  crates/core                                                       |
-|  Planner, Preflight, Prefetch+SHA256, Atomic WAL Journal,          |
-|  Live State, Doctor, Maintenance, Power/DNS/Cohesion Presets,      |
-|  Unattend Builder (autounattend.xml), PS1 Export, EN/ES i18n       |
-+---------------+------------------------------------+---------------+
-                |                                    |
-                v                                    v
-+-------------------------------+  +---------------------------------+
-|  crates/catalog               |  |  crates/winops                  |
-|  - Embedded catalog.toml      |  |  - SystemBackend traits         |
-|  - Ed25519 signed cache sync  |  |  - RealSystemBackend (Win32     |
-|  - Strict SHA-256 validator   |  |    Registry/SCM/IFEO/Tasks/     |
-|  - profile.toml import/export |  |    Power/DNS/FileBackup/WinGet/ |
-+-------------------------------+  |    GitHub portable)             |
-                                   |  - MockSystemBackend            |
-                                   +---------------------------------+
-```
+| Crate | Responsibility |
+| :--- | :--- |
+| [`crates/catalog`](crates/catalog) | Embedded `catalog.toml`, strict SHA-256 and URL validation, Ed25519 detached signature verification (`catalog sync`), and `profile.toml` serialization. |
+| [`crates/winops`](crates/winops) | `SystemBackend` traits and `RealSystemBackend` (Win32 Registry, SCM, IFEO, Task Scheduler, Appx, DISM, Maintenance, Power, DNS, FileBackup, WinGet, GitHub Releases) plus `MockSystemBackend`. |
+| [`crates/core`](crates/core) | Planner, pre-flight checks, prefetch + SHA-256 staging, atomic WAL journal (`tmp` + `sync_all` + `rename`), LIFO rollback engine, Live State, Doctor, Drift Guard, Upgrade, Presets, Unattend Builder, `.ps1` export, and EN/ES i18n. |
+| [`crates/cli`](crates/cli) | `windust.exe`: `clap` CLI (11 subcommands, `--json`, `--lang`) and 4-tab `ratatui` TUI. |
+| [`crates/gui`](crates/gui) | `windust-gui.exe`: `eframe`/`egui` 7-view native dark GUI (`Optimizations`, `App Replacements`, `Plan & Apply`, `Doctor`, `Rollback`, `Maintenance`, `Unattend Builder`), `Ctrl+K` palette, `0%` idle CPU, `glow` default + optional `wgpu`. |
 
-Runtime data lives in `%LOCALAPPDATA%\WinDust\` (`apps/`, `bin/`, `cache/`, `journal/`, `journal/backups/`), overridable via `WINDUST_HOME`.
+Runtime state is stored under `%LOCALAPPDATA%\WinDust\` (`apps/`, `bin/`, `cache/`, `journal/`, `journal/backups/`), overridable via `WINDUST_HOME`.
 
----
+<details>
+<summary>Building from Source &amp; Sandbox Testing</summary>
 
-## Building from Source & Testing
-
-All tests run strictly in-memory against `MockSystemBackend` and temporary directories—`cargo test` never mutates the host system.
+Requires Rust `1.85+` (edition `2024`). All workspace tests run against `MockSystemBackend` and temporary directories without mutating the host OS:
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Release binaries (default `glow` OpenGL GUI backend)
+# Release binaries (CLI + default glow GUI)
 cargo build --release --workspace
 
-# Optional DX12/Vulkan GUI backend (`wgpu`, ideal for Windows Sandbox / VMs via DX12 WARP)
+# Optional DX12/Vulkan/WARP GUI binary
 cargo build --release -p windust-gui --no-default-features --features wgpu
 ```
 
-For safe end-to-end validation inside Windows Sandbox, see [`sandbox/README.md`](sandbox/README.md) and [`sandbox/test.wsb`](sandbox/test.wsb).
+For isolated end-to-end validation inside Windows Sandbox (including automated `status -> plan -> apply -> doctor -> rollback` checks), see [`sandbox/README.md`](sandbox/README.md), [`sandbox/test.wsb`](sandbox/test.wsb), and [`sandbox/smoke-vm.ps1`](sandbox/smoke-vm.ps1).
 
----
+</details>
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).

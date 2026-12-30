@@ -304,60 +304,81 @@ impl WinDustGuiApp {
                 Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(18, 9)),
+                    .inner_margin(Margin::symmetric(18, 8)),
             )
             .show(ctx, |ui| {
                 let lang = self.state.lang;
                 let s = i18n::strings(lang);
-                ui.horizontal_centered(|ui| {
-                    ui.vertical(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(self.state.active_tab.title_for(lang))
                                 .size(15.5)
                                 .color(TEXT_PRIMARY)
                                 .strong(),
                         );
-                        ui.label(
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::search_pill_button(ui, s.action_quick_search).clicked() {
+                                self.state.open_palette();
+                            }
+                            ui.add_space(4.0);
+
+                            match self.state.active_tab {
+                                NavTab::Optimizations => {
+                                    views::optimizations::draw_header_actions(
+                                        ui,
+                                        &mut self.state,
+                                        queue,
+                                    );
+                                }
+                                NavTab::AppReplacements => {
+                                    views::apps::draw_header_actions(ui, &mut self.state, queue);
+                                }
+                                NavTab::PlanApply => {
+                                    views::plan_apply::draw_header_actions(
+                                        ui,
+                                        &mut self.state,
+                                        queue,
+                                    );
+                                }
+                                NavTab::Doctor => {
+                                    views::doctor::draw_header_actions(ui, &mut self.state, queue);
+                                }
+                                NavTab::Rollback => {
+                                    views::rollback::draw_header_actions(
+                                        ui,
+                                        &mut self.state,
+                                        queue,
+                                    );
+                                }
+                                NavTab::Maintenance => {
+                                    views::maintenance::draw_header_actions(
+                                        ui,
+                                        &mut self.state,
+                                        queue,
+                                    );
+                                }
+                                NavTab::UnattendBuilder => {
+                                    views::unattend::draw_header_actions(
+                                        ui,
+                                        &mut self.state,
+                                        queue,
+                                    );
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(self.state.active_tab.subtitle_for(lang))
                                 .size(11.0)
                                 .color(TEXT_MUTED),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::search_pill_button(ui, s.action_quick_search).clicked() {
-                            self.state.open_palette();
-                        }
-                        ui.add_space(4.0);
-
-                        match self.state.active_tab {
-                            NavTab::Optimizations => {
-                                views::optimizations::draw_header_actions(
-                                    ui,
-                                    &mut self.state,
-                                    queue,
-                                );
-                            }
-                            NavTab::AppReplacements => {
-                                views::apps::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                            NavTab::PlanApply => {
-                                views::plan_apply::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                            NavTab::Doctor => {
-                                views::doctor::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                            NavTab::Rollback => {
-                                views::rollback::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                            NavTab::Maintenance => {
-                                views::maintenance::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                            NavTab::UnattendBuilder => {
-                                views::unattend::draw_header_actions(ui, &mut self.state, queue);
-                            }
-                        }
-                    });
+                        )
+                        .truncate(),
+                    );
                 });
             });
     }

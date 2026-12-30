@@ -42,8 +42,8 @@ pub const STATUS_ERR: Color32 = Color32::from_rgb(0xE5, 0x60, 0x60);
 pub const STATUS_ERR_BG: Color32 = Color32::from_rgb(0x2C, 0x15, 0x18);
 pub const STATUS_ERR_BORDER: Color32 = Color32::from_rgb(0x69, 0x29, 0x2E);
 
-pub const RAIL_WIDTH: f32 = 204.0;
-pub const HEADER_HEIGHT: f32 = 54.0;
+pub const RAIL_WIDTH: f32 = 224.0;
+pub const HEADER_HEIGHT: f32 = 64.0;
 pub const STATUS_STRIP_HEIGHT: f32 = 30.0;
 
 /// Semantic tone for badges, dots, metric tiles, and alert banners.
@@ -299,7 +299,7 @@ pub fn banner_frame(tone: Tone) -> Frame {
         .inner_margin(Margin::symmetric(14, 10))
 }
 
-/// Clean monospace pill badge (zero emojis).
+/// Clean monospace pill badge (zero emojis, always single-line).
 pub fn pill_badge(ui: &mut Ui, label: &str, tone: Tone) {
     Frame::new()
         .fill(tone.bg())
@@ -307,10 +307,13 @@ pub fn pill_badge(ui: &mut Ui, label: &str, tone: Tone) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(label)
-                    .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(tone.fg()),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(tone.fg()),
+                )
+                .extend(),
             );
         });
 }
@@ -966,7 +969,7 @@ pub fn segmented_lang_selector(ui: &mut Ui, current_is_es: bool) -> Option<bool>
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (label, is_es) in [("EN", false), ("ES", true)] {
                     let active = current_is_es == is_es;

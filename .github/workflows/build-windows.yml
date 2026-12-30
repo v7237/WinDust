@@ -1,0 +1,31 @@
+name: Build WinDust (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build windust-gui (glow) y windust CLI
+        run: cargo build --release --workspace
+
+      - name: Subir ejecutables como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windust-windows-x64
+          path: |
+            target/release/windust-gui.exe
+            target/release/windust.exe

@@ -51,6 +51,14 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
     out.push_str(
         "# Note: Running this standalone script does not create a WinDust rollback journal.\n",
     );
+    if plan.has_tier1_steps {
+        out.push_str(
+            "# TIER 1 NOTICE: This plan includes explicit opt-in Tier 1 steps (Appx removal / Optional Features).\n",
+        );
+        out.push_str(
+            "# Review commented Appx removal commands (online Store/WinGet rollback) and Optional Feature reboot notes.\n",
+        );
+    }
     out.push_str(
         "# =============================================================================\n\n",
     );
@@ -109,6 +117,21 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
         .steps
         .iter()
         .filter(|s| matches!(s, PlanStep::ApplyOptimization { .. }))
+        .collect();
+    let task_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::ConfigureScheduledTask { .. }))
+        .collect();
+    let appx_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::RemoveAppxPackage { .. }))
+        .collect();
+    let optional_feature_steps: Vec<&PlanStep> = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, PlanStep::ConfigureOptionalFeature { .. }))
         .collect();
     let autostart_steps: Vec<&PlanStep> = plan
         .steps
@@ -471,6 +494,146 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
         }
     }
 
+    if !task_steps.is_empty() {
+        emit_section_header(
+            &mut out,
+            "Phase 5B: Reversible Scheduled Telemetry Tasks (Disable Only - Never Deleted)",
+        );
+        for step in task_steps {
+            if let PlanStep::ConfigureScheduledTask {
+                optimization_id,
+                title,
+                task_path,
+                desired_enabled,
+            } = step
+            {
+                let (task_dir, task_name) = split_scheduled_task_path(task_path);
+                let cmdlet = if *desired_enabled {
+                    "Enable-ScheduledTask"
+                } else {
+                    "Disable-ScheduledTask"
+                };
+                let _ = writeln!(
+                    out,
+                    "\n# [{}] {}",
+                    sanitize_comment(optimization_id),
+                    sanitize_comment(title)
+                );
+                let _ = writeln!(
+                    out,
+                    "$task = Get-ScheduledTask -TaskPath '{}' -TaskName '{}' -ErrorAction SilentlyContinue",
+                    escape_ps_single_quoted(&task_dir),
+                    escape_ps_single_quoted(&task_name)
+                );
+                out.push_str("if ($null -ne $task) {\n");
+                let _ = writeln!(
+                    out,
+                    "    {cmdlet} -TaskPath '{}' -TaskName '{}' | Out-Null",
+                    escape_ps_single_quoted(&task_dir),
+                    escape_ps_single_quoted(&task_name)
+                );
+                out.push_str("} else {\n");
+                let _ = writeln!(
+                    out,
+                    "    Write-Warning \"Task '{}' not present on this Windows build; skipped.\"",
+                    escape_ps_double_quoted(task_path)
+                );
+                out.push_str("}\n");
+            }
+        }
+    }
+
+    if !appx_steps.is_empty() {
+        emit_section_header(
+            &mut out,
+            "Phase 5C (Tier 1 Opt-In): Appx Bloatware Removal (Commented for Explicit Review)",
+        );
+        out.push_str(
+            "# TIER 1 WARNING: Removing Appx packages is commented out by default in standalone scripts.\n",
+        );
+        out.push_str(
+            "# Uncomment only the packages you intentionally want to remove. Rollback requires online Microsoft Store / WinGet.\n",
+        );
+        for step in appx_steps {
+            if let PlanStep::RemoveAppxPackage {
+                optimization_id,
+                title,
+                package_name,
+                package_family_name,
+                store_id,
+                remove_provisioned,
+            } = step
+            {
+                let _ = writeln!(
+                    out,
+                    "\n# [{}] {} | PackageFamilyName: {} | StoreId: {}",
+                    sanitize_comment(optimization_id),
+                    sanitize_comment(title),
+                    sanitize_comment(package_family_name),
+                    sanitize_comment(store_id)
+                );
+                let _ = writeln!(
+                    out,
+                    "# Restore command (online): winget install --id {} --source msstore --accept-package-agreements --accept-source-agreements",
+                    format_ps_bare_or_quoted(store_id)
+                );
+                let _ = writeln!(
+                    out,
+                    "# Get-AppxPackage -Name '{}' | Remove-AppxPackage",
+                    escape_ps_single_quoted(package_name)
+                );
+                if *remove_provisioned {
+                    let _ = writeln!(
+                        out,
+                        "# Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -eq '{}' }} | Remove-AppxProvisionedPackage -Online",
+                        escape_ps_single_quoted(package_name)
+                    );
+                }
+            }
+        }
+    }
+
+    if !optional_feature_steps.is_empty() {
+        emit_section_header(
+            &mut out,
+            "Phase 5D (Tier 1 Opt-In): Windows Optional Features (-Online -NoRestart)",
+        );
+        out.push_str(
+            "# TIER 1 NOTICE: Changes to WSL2, Windows Sandbox, or Hyper-V may require a system reboot.\n",
+        );
+        for step in optional_feature_steps {
+            if let PlanStep::ConfigureOptionalFeature {
+                optimization_id,
+                title,
+                feature_names,
+                desired_enabled,
+            } = step
+            {
+                let _ = writeln!(
+                    out,
+                    "\n# [{}] {}",
+                    sanitize_comment(optimization_id),
+                    sanitize_comment(title)
+                );
+                for feature_name in feature_names {
+                    if *desired_enabled {
+                        let _ = writeln!(
+                            out,
+                            "Enable-WindowsOptionalFeature -Online -FeatureName '{}' -All -NoRestart | Out-Null",
+                            escape_ps_single_quoted(feature_name)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "Disable-WindowsOptionalFeature -Online -FeatureName '{}' -NoRestart | Out-Null",
+                            escape_ps_single_quoted(feature_name)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     if !autostart_steps.is_empty() {
         emit_section_header(&mut out, "Phase 6: Managed HKCU Autostart");
         out.push_str(
@@ -624,6 +787,22 @@ fn format_autostart_args_suffix(args: &[String]) -> String {
         }
     }
     parts.join(" ")
+}
+
+fn split_scheduled_task_path(task_path: &str) -> (String, String) {
+    let normalized = task_path.trim().replace('/', "\\");
+    let with_leading = if normalized.starts_with('\\') {
+        normalized
+    } else {
+        format!("\\{normalized}")
+    };
+    if let Some(pos) = with_leading.rfind('\\') {
+        let dir = &with_leading[..=pos];
+        let name = &with_leading[pos + 1..];
+        (dir.to_owned(), name.to_owned())
+    } else {
+        ("\\".to_owned(), with_leading)
+    }
 }
 
 #[cfg(test)]

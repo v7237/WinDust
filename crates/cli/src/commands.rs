@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 use windust_catalog::{
@@ -9,16 +10,21 @@ use windust_catalog::{
     save_user_profile, sync_catalog, user_profile_from_builtin, validate_user_profile,
 };
 use windust_core::{
-    ApplyOptions, ApplyReport, CheckSeverity, CoreError, DoctorFixReport, DoctorReport, DriftItem,
-    Engine, ExecutionPlan, ExportFormat, LiveItemState, LiveStateSnapshot, PlanOptions, PlanSource,
-    PlanStep, PreflightOptions, PreflightReport, RollbackReport, SessionKind, SessionStatus,
-    StatusReport, WinDustPaths, export_plan_to_powershell,
+    ApplyOptions, ApplyReport, CheckSeverity, CoreError, DoctorFixReport, DoctorReport,
+    DriftGuardConfig, DriftGuardStatus, DriftItem, Engine, ExecutionPlan, ExportFormat,
+    LiveItemState, LiveStateSnapshot, MaintenanceTaskInfo, PlanOptions, PlanSource, PlanStep,
+    PreflightOptions, PreflightReport, RollbackReport, SessionKind, SessionStatus, StatusReport,
+    UpgradeOptions, UpgradeReport, UpgradeStatus, WinDustPaths, export_plan_to_powershell,
 };
-use windust_winops::{InstallProbe, RegValue, SystemBackend, WinOpsError};
+use windust_winops::{
+    InstallProbe, MaintenanceLogEvent, MaintenanceResult, RegValue, SystemBackend, WinOpsError,
+};
 
 use crate::cli::{
     ApplyArgs, CatalogArgs, CatalogCommands, CatalogStatusArgs, CatalogSyncArgs, Commands,
-    DEFAULT_PROFILE, DoctorArgs, ExportArgs, PlanArgs, RollbackArgs, StatusArgs,
+    DEFAULT_PROFILE, DoctorArgs, DriftGuardArgs, DriftGuardCommands, DriftGuardInstallArgs,
+    DriftGuardRemoveArgs, DriftGuardStatusArgs, ExportArgs, MaintainAction, MaintainArgs, PlanArgs,
+    RollbackArgs, StatusArgs, UpgradeArgs,
 };
 
 /// Process exit codes for clear CLI automation and scripting.
@@ -97,24 +103,38 @@ impl From<CatalogError> for CliError {
     }
 }
 
+fn cli_error_from_winops(err: &WinOpsError) -> CliError {
+    match err {
+        WinOpsError::Sha256Mismatch { .. }
+        | WinOpsError::DownloadRejected { .. }
+        | WinOpsError::DownloadTooLarge { .. }
+        | WinOpsError::ZipSlipDetected(_) => CliError::new(
+            ExitCode::PrefetchOrIntegrityError,
+            format!("Security/integrity check failed: {err}"),
+        )
+        .with_hint("Zero OS changes were made. Verify the catalog SHA-256 hash and asset URL."),
+        WinOpsError::AccessDenied(_) => CliError::new(
+            ExitCode::PreflightOrUacBlocked,
+            format!("Access denied: {err}"),
+        )
+        .with_hint("Re-run from an elevated Administrator terminal."),
+        WinOpsError::FileLocked(_) => CliError::new(
+            ExitCode::TransactionFailed,
+            format!("File locked by a running process: {err}"),
+        )
+        .with_hint("Close the running application and retry the command."),
+        WinOpsError::TaskNamespaceViolation(_) => {
+            CliError::new(ExitCode::ValidationOrPlanError, err.to_string()).with_hint(
+                "WinDust only creates or removes scheduled tasks strictly inside the \\WinDust\\ namespace.",
+            )
+        }
+        _ => CliError::new(ExitCode::GeneralError, err.to_string()),
+    }
+}
+
 impl From<WinOpsError> for CliError {
     fn from(err: WinOpsError) -> Self {
-        match &err {
-            WinOpsError::Sha256Mismatch { .. }
-            | WinOpsError::DownloadRejected { .. }
-            | WinOpsError::DownloadTooLarge { .. }
-            | WinOpsError::ZipSlipDetected(_) => Self::new(
-                ExitCode::PrefetchOrIntegrityError,
-                format!("Security/integrity check failed: {err}"),
-            )
-            .with_hint("Zero OS changes were made. Verify the catalog SHA-256 hash and asset URL."),
-            WinOpsError::AccessDenied(_) => Self::new(
-                ExitCode::PreflightOrUacBlocked,
-                format!("Access denied: {err}"),
-            )
-            .with_hint("Re-run from an elevated Administrator terminal."),
-            _ => Self::new(ExitCode::GeneralError, err.to_string()),
-        }
+        cli_error_from_winops(&err)
     }
 }
 
@@ -124,6 +144,20 @@ impl From<CoreError> for CliError {
             CoreError::Catalog(_) | CoreError::InvalidPlan(_) | CoreError::InvalidSessionId(_) => {
                 Self::new(ExitCode::ValidationOrPlanError, err.to_string())
             }
+            CoreError::Tier1NotAllowed(_) => Self::new(
+                ExitCode::ValidationOrPlanError,
+                err.to_string(),
+            )
+            .with_hint(
+                "Re-run with --allow-tier1 to opt in to Tier 1 actions (Appx removal requires online Microsoft Store/WinGet for rollback; Optional Features may require a reboot).",
+            ),
+            CoreError::EditionUnsupported(_) => Self::new(
+                ExitCode::PreflightOrUacBlocked,
+                err.to_string(),
+            )
+            .with_hint(
+                "WUfB Security-Only, Windows Sandbox, and Hyper-V require Windows 11 Pro, Enterprise, or Education (WSL2 remains supported on Windows 11 Home).",
+            ),
             CoreError::PreflightBlocked(report) => {
                 let mut hints = Vec::new();
                 if report
@@ -150,6 +184,15 @@ impl From<CoreError> for CliError {
                     .any(|c| c.id == "windows_build")
                 {
                     hints.push("WinDust requires Windows 11 (build >= 22000).");
+                }
+                if report
+                    .blocking_checks()
+                    .iter()
+                    .any(|c| c.id == "windows_edition")
+                {
+                    hints.push(
+                        "WUfB Security-Only, Windows Sandbox, and Hyper-V require Windows 11 Pro/Enterprise/Education (WSL2 remains supported on Windows 11 Home).",
+                    );
                 }
                 let mut cli_err = Self::new(ExitCode::PreflightOrUacBlocked, err.to_string());
                 if !hints.is_empty() {
@@ -217,6 +260,7 @@ impl From<CoreError> for CliError {
             CoreError::NoActiveSessions | CoreError::SessionNotFound(_) => {
                 Self::new(ExitCode::ValidationOrPlanError, err.to_string())
             }
+            CoreError::WinOps(winops_err) => cli_error_from_winops(winops_err),
             _ => Self::new(ExitCode::GeneralError, err.to_string()),
         }
     }
@@ -263,6 +307,21 @@ pub struct StatusJsonOutput {
     pub catalog_trust: CatalogTrustState,
     pub catalog_fallback_reason: Option<String>,
     pub live_state_summary: LiveStateSummary,
+    pub drift_guard: DriftGuardStatus,
+}
+
+/// JSON envelope returned by `windust maintain list --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintainListOutput {
+    pub tasks: Vec<MaintenanceTaskInfo>,
+}
+
+/// JSON envelope returned by `windust maintain <task> --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintainRunOutput {
+    pub dry_run: bool,
+    pub result: MaintenanceResult,
+    pub logs: Vec<MaintenanceLogEvent>,
 }
 
 /// JSON envelope returned by `windust catalog status --json`.
@@ -325,6 +384,9 @@ pub fn execute_command(
         Commands::Doctor(args) => run_doctor(args, backend, paths, out),
         Commands::Export(args) => run_export(args, backend, paths, out),
         Commands::Catalog(args) => run_catalog(args, paths, out),
+        Commands::Upgrade(args) => run_upgrade(args, backend, paths, out),
+        Commands::DriftGuard(args) => run_drift_guard(args, backend, paths, out),
+        Commands::Maintain(args) => run_maintain(args, backend, paths, out),
     }
 }
 
@@ -355,7 +417,13 @@ pub fn run_plan(
         args.profile_file.as_deref(),
         &loaded.catalog,
     )?;
-    let plan = engine.plan(&source, &PlanOptions::default())?;
+    let plan = engine.plan(
+        &source,
+        &PlanOptions {
+            skip_restore_point: false,
+            allow_tier1: args.allow_tier1,
+        },
+    )?;
     let preflight = engine.preflight(
         Some(&plan),
         PreflightOptions {
@@ -391,6 +459,7 @@ pub fn run_apply(
         &source,
         &PlanOptions {
             skip_restore_point: args.skip_restore_point,
+            allow_tier1: args.allow_tier1,
         },
     )?;
 
@@ -493,6 +562,7 @@ pub fn run_status(
     let report = engine.status()?;
     let live_snapshot = engine.inspect_live_state_with_probes(loaded.trust.clone(), false)?;
     let live_state_summary = LiveStateSummary::from_snapshot(&live_snapshot);
+    let drift_guard = engine.drift_guard_status()?;
 
     if args.json {
         write_json(
@@ -502,6 +572,7 @@ pub fn run_status(
                 catalog_trust: loaded.trust,
                 catalog_fallback_reason: loaded.fallback_reason,
                 live_state_summary,
+                drift_guard,
             },
         )?;
         return Ok(());
@@ -512,6 +583,7 @@ pub fn run_status(
         &loaded.trust,
         loaded.fallback_reason.as_deref(),
         &live_state_summary,
+        &drift_guard,
         out,
     )?;
     Ok(())
@@ -594,6 +666,7 @@ pub fn run_export(
                 &source,
                 &PlanOptions {
                     skip_restore_point: true,
+                    allow_tier1: args.allow_tier1,
                 },
             )?;
             let plan = if base_plan.requires_admin {
@@ -601,6 +674,7 @@ pub fn run_export(
                     &source,
                     &PlanOptions {
                         skip_restore_point: false,
+                        allow_tier1: args.allow_tier1,
                     },
                 )?
             } else {
@@ -729,6 +803,189 @@ pub fn run_catalog_sync(
     Ok(())
 }
 
+pub fn run_upgrade(
+    args: &UpgradeArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let loaded = load_catalog(args.catalog.as_deref(), &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
+    let options = UpgradeOptions {
+        dry_run: args.dry_run,
+        filter_app_id: args.app.clone(),
+    };
+    let report = engine.upgrade_managed_apps(loaded.trust, &options)?;
+
+    if args.json {
+        write_json(out, &report)?;
+        return Ok(());
+    }
+
+    render_upgrade_report(&report, out)?;
+    Ok(())
+}
+
+pub fn run_drift_guard(
+    args: &DriftGuardArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    match &args.command {
+        DriftGuardCommands::Install(install_args) => {
+            run_drift_guard_install(install_args, backend, paths, out)
+        }
+        DriftGuardCommands::Remove(remove_args) => {
+            run_drift_guard_remove(remove_args, backend, paths, out)
+        }
+        DriftGuardCommands::Status(status_args) => {
+            run_drift_guard_status(status_args, backend, paths, out)
+        }
+    }
+}
+
+fn run_drift_guard_install(
+    args: &DriftGuardInstallArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
+    let windust_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("windust.exe"));
+    let config = DriftGuardConfig {
+        auto_fix: args.auto_fix,
+        trigger: args.trigger.into(),
+    };
+    let status = engine.enable_drift_guard(&windust_exe, &config)?;
+
+    if args.json {
+        write_json(out, &status)?;
+        return Ok(());
+    }
+
+    write_line(out, "WinDust Drift Guard Installed")?;
+    write_line(out, "==================================================")?;
+    render_drift_guard_status_fields(&status, Some(config.trigger.as_str()), out)?;
+    Ok(())
+}
+
+fn run_drift_guard_remove(
+    args: &DriftGuardRemoveArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
+    let status = engine.disable_drift_guard()?;
+
+    if args.json {
+        write_json(out, &status)?;
+        return Ok(());
+    }
+
+    write_line(out, "WinDust Drift Guard Removed")?;
+    write_line(out, "==================================================")?;
+    render_drift_guard_status_fields(&status, None, out)?;
+    Ok(())
+}
+
+fn run_drift_guard_status(
+    args: &DriftGuardStatusArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
+    let status = engine.drift_guard_status()?;
+
+    if args.json {
+        write_json(out, &status)?;
+        return Ok(());
+    }
+
+    write_line(out, "WinDust Drift Guard Status")?;
+    write_line(out, "==================================================")?;
+    render_drift_guard_status_fields(&status, None, out)?;
+    Ok(())
+}
+
+pub fn run_maintain(
+    args: &MaintainArgs,
+    backend: &dyn SystemBackend,
+    paths: WinDustPaths,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.action == MaintainAction::List {
+        let tasks = Engine::maintenance_tasks();
+        if args.json {
+            write_json(out, &MaintainListOutput { tasks })?;
+            return Ok(());
+        }
+        render_maintenance_list(&tasks, out)?;
+        return Ok(());
+    }
+
+    let task = args
+        .action
+        .task_id()
+        .expect("non-list maintain action maps to MaintenanceTaskId");
+    let loaded = load_catalog(None, &paths)?;
+    let engine = Engine::new(backend, &loaded.catalog, paths);
+    let cancel = AtomicBool::new(false);
+
+    if args.json {
+        let mut logs = Vec::new();
+        let result = engine.run_maintenance_task(task, args.dry_run, &cancel, &mut |ev| {
+            logs.push(ev);
+        })?;
+        write_json(
+            out,
+            &MaintainRunOutput {
+                dry_run: args.dry_run,
+                result,
+                logs,
+            },
+        )?;
+        return Ok(());
+    }
+
+    let dry_tag = if args.dry_run { " [DRY-RUN]" } else { "" };
+    write_line(
+        out,
+        &format!("WinDust Maintain — {}{dry_tag}", task.title()),
+    )?;
+    write_line(out, "==================================================")?;
+    let result = engine.run_maintenance_task(task, args.dry_run, &cancel, &mut |ev| {
+        if ev.is_stderr {
+            let _ = writeln!(out, "[stderr] {}", ev.line);
+        } else {
+            let _ = writeln!(out, "{}", ev.line);
+        }
+        let _ = out.flush();
+    })?;
+    write_line(out, "--------------------------------------------------")?;
+    write_line(
+        out,
+        &format!(
+            "Result: {} (exit_code: {}, reboot_recommended: {})",
+            result.summary,
+            result
+                .exit_code
+                .map_or_else(|| "<none>".to_owned(), |c| c.to_string()),
+            if result.reboot_recommended {
+                "yes"
+            } else {
+                "no"
+            }
+        ),
+    )?;
+    Ok(())
+}
+
 fn prompt_yes_no(
     prompt: &str,
     out: &mut dyn Write,
@@ -773,11 +1030,12 @@ fn render_plan_text(
     write_line(
         out,
         &format!(
-            "Apps: {} | Optimizations: {} | Steps: {} | Requires Admin: {} | Suggests Default Apps: {}",
+            "Apps: {} | Optimizations: {} | Steps: {} | Requires Admin: {} | Tier 1: {} | Suggests Default Apps: {}",
             plan.apps.len(),
             plan.optimizations.len(),
             plan.steps.len(),
             if plan.requires_admin { "yes" } else { "no" },
+            if plan.has_tier1_steps { "yes" } else { "no" },
             if plan.suggests_default_apps {
                 "yes"
             } else {
@@ -798,6 +1056,7 @@ fn render_plan_text(
         write_line(out, "  (none)")?;
     } else {
         for (idx, step) in plan.steps.iter().enumerate() {
+            let tier1_tag = if step.is_tier1() { " [TIER 1]" } else { "" };
             let admin_tag = if step.requires_admin() {
                 " [ADMIN]"
             } else {
@@ -805,7 +1064,13 @@ fn render_plan_text(
             };
             write_line(
                 out,
-                &format!("  {}. {}{}", idx + 1, describe_plan_step(step), admin_tag),
+                &format!(
+                    "  {}. {}{}{}",
+                    idx + 1,
+                    describe_plan_step(step),
+                    tier1_tag,
+                    admin_tag
+                ),
             )?;
         }
     }
@@ -932,6 +1197,7 @@ fn render_status_report(
     catalog_trust: &CatalogTrustState,
     catalog_fallback_reason: Option<&str>,
     live_state: &LiveStateSummary,
+    drift_guard: &DriftGuardStatus,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     write_line(out, "WinDust Status")?;
@@ -947,6 +1213,14 @@ fn render_status_report(
     if let Some(reason) = catalog_fallback_reason {
         write_line(out, &format!("  Note:  {reason}"))?;
     }
+    let dg_summary = if !drift_guard.enabled {
+        "Disabled".to_owned()
+    } else if drift_guard.auto_fix {
+        format!("Enabled (Auto-Fix opt-in, task: {})", drift_guard.task_path)
+    } else {
+        format!("Enabled (Notify-Only, task: {})", drift_guard.task_path)
+    };
+    write_line(out, &format!("Guard:   {dg_summary}"))?;
 
     write_line(
         out,
@@ -1166,6 +1440,115 @@ fn render_doctor_fix_report(fix: &DoctorFixReport, out: &mut dyn Write) -> Resul
     Ok(())
 }
 
+fn render_upgrade_report(report: &UpgradeReport, out: &mut dyn Write) -> Result<(), CliError> {
+    let prefix = if report.dry_run { "[DRY-RUN] " } else { "" };
+    write_line(out, &format!("{prefix}WinDust Managed App Upgrade"))?;
+    write_line(out, "==================================================")?;
+    write_line(
+        out,
+        &format!("Catalog: {}", format_trust_state(&report.catalog_trust)),
+    )?;
+    if report.items.is_empty() {
+        write_line(out, "  (no WinDust-managed applications found)")?;
+    } else {
+        for item in &report.items {
+            let (badge, detail) = match &item.status {
+                UpgradeStatus::UpToDate => ("[UP-TO-DATE]         ", None),
+                UpgradeStatus::WouldUpgrade => ("[WOULD-UPGRADE]      ", None),
+                UpgradeStatus::Upgraded => ("[UPGRADED]           ", None),
+                UpgradeStatus::SkippedPreexisting => ("[SKIPPED-PREEXISTING]", None),
+                UpgradeStatus::Failed(msg) => ("[FAILED]             ", Some(msg.as_str())),
+            };
+            let version_info = match (&item.current_version, &item.target_version) {
+                (Some(cur), Some(tgt)) if cur != tgt => format!(" ({cur} -> {tgt})"),
+                (Some(cur), _) => format!(" ({cur})"),
+                (None, Some(tgt)) => format!(" (-> {tgt})"),
+                (None, None) => String::new(),
+            };
+            write_line(
+                out,
+                &format!(
+                    "  {badge} {} ({}) via {}{version_info}",
+                    item.app_name, item.app_id, item.provider
+                ),
+            )?;
+            if let Some(msg) = detail {
+                write_line(out, &format!("    Reason: {msg}"))?;
+            }
+        }
+    }
+    for warning in &report.warnings {
+        write_line(out, &format!("  [WARN] {warning}"))?;
+    }
+    Ok(())
+}
+
+fn render_drift_guard_status_fields(
+    status: &DriftGuardStatus,
+    trigger: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    write_line(
+        out,
+        &format!(
+            "State:       {}",
+            if status.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            }
+        ),
+    )?;
+    write_line(
+        out,
+        &format!(
+            "Mode:        {}",
+            if !status.enabled {
+                "Inactive"
+            } else if status.auto_fix {
+                "Auto-Fix (opt-in; runs `windust doctor --fix --json`)"
+            } else {
+                "Notify-Only (diagnostic default; runs `windust doctor --json` with zero OS mutations)"
+            }
+        ),
+    )?;
+    if let Some(trig) = trigger {
+        write_line(out, &format!("Trigger:     {trig}"))?;
+    }
+    write_line(out, &format!("Task Path:   {}", status.task_path))?;
+    write_line(
+        out,
+        &format!("Report Path: {}", status.last_report_path.display()),
+    )?;
+    Ok(())
+}
+
+fn render_maintenance_list(
+    tasks: &[MaintenanceTaskInfo],
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    write_line(out, "WinDust Maintenance Tasks")?;
+    write_line(out, "==================================================")?;
+    for task in tasks {
+        let admin = if task.requires_admin { " [ADMIN]" } else { "" };
+        let reboot = if task.reboot_recommended {
+            " [REBOOT RECOMMENDED]"
+        } else {
+            ""
+        };
+        write_line(
+            out,
+            &format!("  - {:<14} {}{admin}{reboot}", task.slug, task.title),
+        )?;
+        write_line(out, &format!("    {}", task.description))?;
+    }
+    write_line(
+        out,
+        "\nRun `windust maintain <action> [--dry-run] [--json]` to execute a task.",
+    )?;
+    Ok(())
+}
+
 #[must_use]
 pub fn describe_plan_step(step: &PlanStep) -> String {
     match step {
@@ -1219,6 +1602,48 @@ pub fn describe_plan_step(step: &PlanStep) -> String {
                 entries.len()
             )
         }
+        PlanStep::ConfigureScheduledTask {
+            optimization_id,
+            title,
+            task_path,
+            desired_enabled,
+        } => format!(
+            "[Scheduled Tasks] {title} ({optimization_id}: {task_path} -> {})",
+            if *desired_enabled {
+                "enable"
+            } else {
+                "disable"
+            }
+        ),
+        PlanStep::RemoveAppxPackage {
+            optimization_id,
+            title,
+            package_name,
+            package_family_name,
+            store_id,
+            remove_provisioned,
+        } => format!(
+            "[Appx Debloat] {title} ({optimization_id}: {package_name}, PFN={package_family_name}, StoreId={store_id}{})",
+            if *remove_provisioned {
+                ", +provisioned"
+            } else {
+                ""
+            }
+        ),
+        PlanStep::ConfigureOptionalFeature {
+            optimization_id,
+            title,
+            feature_names,
+            desired_enabled,
+        } => format!(
+            "[Optional Feature] {title} ({optimization_id}: {} -> {})",
+            feature_names.join(", "),
+            if *desired_enabled {
+                "enable"
+            } else {
+                "disable"
+            }
+        ),
         PlanStep::ConfigureAutostart {
             app_id,
             run_value_name,
@@ -1280,6 +1705,33 @@ pub fn describe_drift_item(item: &DriftItem) -> String {
         DriftItem::ManagedAppMissing {
             app_id, provider, ..
         } => format!("[App Missing] {app_id} (provider: {provider}){admin}"),
+        DriftItem::ScheduledTask {
+            task_path,
+            expected_enabled,
+            actual_enabled,
+            optimization_id,
+            ..
+        } => format!(
+            "[Scheduled Task] {task_path} ({optimization_id}) — expected enabled={expected_enabled}, actual enabled={actual_enabled}{admin}"
+        ),
+        DriftItem::AppxPackage {
+            package_name,
+            package_family_name,
+            store_id,
+            optimization_id,
+            ..
+        } => format!(
+            "[Appx] {package_name} ({optimization_id}, PFN={package_family_name}, StoreId={store_id}) — reappeared after removal [TIER 1]{admin}"
+        ),
+        DriftItem::OptionalFeature {
+            feature_name,
+            expected_enabled,
+            actual_enabled,
+            optimization_id,
+            ..
+        } => format!(
+            "[Optional Feature] {feature_name} ({optimization_id}) — expected enabled={expected_enabled}, actual enabled={actual_enabled} [TIER 1]{admin}"
+        ),
     }
 }
 
@@ -1351,6 +1803,7 @@ mod tests {
             profile: Some("stable".to_owned()),
             profile_file: None,
             catalog: None,
+            allow_tier1: false,
             json: true,
         });
 
@@ -1382,14 +1835,21 @@ mod tests {
         .expect("status --json should succeed");
         let status_json: serde_json::Value =
             serde_json::from_slice(&status_out).expect("valid status json");
+        let expected_total = windust_winops::all_optimizations().len();
+        assert_eq!(expected_total, 71);
         assert_eq!(status_json["active_sessions"].as_array().unwrap().len(), 0);
         assert!(status_json["paths"]["home"].is_string());
         assert_eq!(status_json["catalog_trust"]["source"], "embedded");
-        assert_eq!(status_json["live_state_summary"]["total"], 49);
-        assert_eq!(status_json["live_state_summary"]["windows_default"], 49);
+        assert_eq!(status_json["live_state_summary"]["total"], expected_total);
+        assert_eq!(
+            status_json["live_state_summary"]["windows_default"],
+            expected_total
+        );
         assert_eq!(status_json["live_state_summary"]["windust_applied"], 0);
         assert_eq!(status_json["live_state_summary"]["user_custom"], 0);
         assert_eq!(status_json["live_state_summary"]["drifted"], 0);
+        assert_eq!(status_json["drift_guard"]["enabled"], false);
+        assert_eq!(status_json["drift_guard"]["auto_fix"], false);
 
         let mut doctor_out = Vec::new();
         execute_command(
@@ -1440,6 +1900,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1465,6 +1926,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: false,
                 yes: true,
             }),
@@ -1490,6 +1952,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: false,
                 yes: true,
             }),
@@ -1519,6 +1982,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1548,6 +2012,7 @@ mod tests {
                 profile_file: None,
                 format: ExportFormat::Toml,
                 catalog: None,
+                allow_tier1: false,
             }),
             &backend,
             test_paths(&tmp),
@@ -1568,6 +2033,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1649,6 +2115,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1680,6 +2147,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1735,6 +2203,7 @@ mod tests {
                 profile_file: None,
                 format: ExportFormat::Toml,
                 catalog: None,
+                allow_tier1: false,
             }),
             &backend,
             test_paths(&tmp),
@@ -1764,6 +2233,7 @@ mod tests {
                 profile: None,
                 profile_file: Some(exported),
                 catalog: None,
+                allow_tier1: false,
                 json: false,
             }),
             &backend,
@@ -1824,6 +2294,7 @@ mod tests {
                 keep_partial: false,
                 skip_restore_point: true,
                 force_pending_reboot: false,
+                allow_tier1: false,
                 non_interactive: true,
                 yes: true,
             }),
@@ -1853,13 +2324,18 @@ mod tests {
         )
         .expect("status --json should succeed");
 
+        let expected_total = windust_winops::all_optimizations().len();
+        let expected_default = expected_total - 3;
         let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("valid JSON");
         assert_eq!(parsed["catalog_trust"]["source"], "embedded");
-        assert_eq!(parsed["live_state_summary"]["total"], 49);
+        assert_eq!(parsed["live_state_summary"]["total"], expected_total);
         assert_eq!(parsed["live_state_summary"]["windust_applied"], 1);
         assert_eq!(parsed["live_state_summary"]["drifted"], 1);
         assert_eq!(parsed["live_state_summary"]["user_custom"], 1);
-        assert_eq!(parsed["live_state_summary"]["windows_default"], 46);
+        assert_eq!(
+            parsed["live_state_summary"]["windows_default"],
+            expected_default
+        );
 
         // 5. Verify human-readable `windust status` includes Catalog trust and Live State summary
         let mut text_out = Vec::new();
@@ -1873,7 +2349,9 @@ mod tests {
         .expect("status text should succeed");
         let text = String::from_utf8(text_out).unwrap();
         assert!(text.contains("Catalog: Embedded"));
-        assert!(text.contains("DEFAULT=46 | WINDUST=1 | CUSTOM=1 | DRIFTED=1"));
+        assert!(text.contains(&format!(
+            "DEFAULT={expected_default} | WINDUST=1 | CUSTOM=1 | DRIFTED=1"
+        )));
     }
 
     #[test]
@@ -1993,6 +2471,7 @@ mod tests {
                 profile_file: None,
                 format: ExportFormat::PowerShell,
                 catalog: None,
+                allow_tier1: false,
             }),
             &backend,
             paths.clone(),
@@ -2026,6 +2505,7 @@ mod tests {
                 profile_file: None,
                 format: ExportFormat::PowerShell,
                 catalog: None,
+                allow_tier1: false,
             }),
             &backend,
             paths.clone(),
@@ -2058,6 +2538,7 @@ mod tests {
                 profile_file: Some(hkcu_profile_path),
                 format: ExportFormat::PowerShell,
                 catalog: None,
+                allow_tier1: false,
             }),
             &backend,
             paths,
@@ -2069,5 +2550,498 @@ mod tests {
         assert!(hkcu_script.contains("#Requires -Version 5.1"));
         assert!(!hkcu_script.contains("#Requires -RunAsAdministrator"));
         assert!(hkcu_script.contains("HKCU:"));
+    }
+
+    #[test]
+    fn tier1_gate_rejects_without_allow_tier1_and_allows_with_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let catalog = Catalog::load_embedded().unwrap();
+
+        let profile_path = tmp.path().join("tier1-appx.toml");
+        let user_profile = UserProfileFile {
+            schema_version: windust_catalog::SCHEMA_VERSION,
+            name: "tier1-test".to_owned(),
+            base_profile: None,
+            apps: vec![],
+            tweaks: vec![],
+            optimizations: vec![
+                "task_compat_appraiser".to_owned(),
+                "wu_security_only_wufb".to_owned(),
+                "appx_clipchamp".to_owned(),
+                "feature_wsl2".to_owned(),
+            ],
+            ifeo_taskmgr_app: None,
+        };
+        save_user_profile(&profile_path, &user_profile, &catalog).unwrap();
+
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+
+        // 1. `plan` without `--allow-tier1` must reject with clear hint
+        let plan_err = execute_command(
+            &Commands::Plan(PlanArgs {
+                profile: None,
+                profile_file: Some(profile_path.clone()),
+                catalog: None,
+                allow_tier1: false,
+                json: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect_err("Tier 1 plan without --allow-tier1 must fail");
+        assert_eq!(plan_err.code, ExitCode::ValidationOrPlanError);
+        assert!(
+            plan_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("--allow-tier1")
+        );
+
+        // 2. `apply --dry-run` without `--allow-tier1` must also reject
+        let apply_err = execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: None,
+                profile_file: Some(profile_path.clone()),
+                catalog: None,
+                dry_run: true,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: false,
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect_err("Tier 1 apply without --allow-tier1 must fail");
+        assert_eq!(apply_err.code, ExitCode::ValidationOrPlanError);
+
+        // 3. `export --format ps1` without `--allow-tier1` must reject
+        let export_err = execute_command(
+            &Commands::Export(ExportArgs {
+                output: PathBuf::from("-"),
+                profile: None,
+                profile_file: Some(profile_path.clone()),
+                format: ExportFormat::PowerShell,
+                catalog: None,
+                allow_tier1: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect_err("Tier 1 ps1 export without --allow-tier1 must fail");
+        assert_eq!(export_err.code, ExitCode::ValidationOrPlanError);
+
+        // 4. `plan --allow-tier1` succeeds and renders Scheduled Tasks, WUfB, and [TIER 1] badges
+        let mut allowed_out = Vec::new();
+        execute_command(
+            &Commands::Plan(PlanArgs {
+                profile: None,
+                profile_file: Some(profile_path.clone()),
+                catalog: None,
+                allow_tier1: true,
+                json: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut allowed_out,
+            &mut input,
+        )
+        .expect("plan --allow-tier1 should succeed");
+        let plan_text = String::from_utf8(allowed_out).unwrap();
+        assert!(plan_text.contains("Tier 1: yes"));
+        assert!(plan_text.contains("[TIER 1]"));
+        assert!(plan_text.contains("[Scheduled Tasks]"));
+        assert!(plan_text.contains("wu_security_only_wufb"));
+        assert!(plan_text.contains("appx_clipchamp"));
+        assert!(plan_text.contains("feature_wsl2"));
+
+        // 5. `export --format ps1 --allow-tier1` succeeds
+        let mut ps1_out = Vec::new();
+        execute_command(
+            &Commands::Export(ExportArgs {
+                output: PathBuf::from("-"),
+                profile: None,
+                profile_file: Some(profile_path),
+                format: ExportFormat::PowerShell,
+                catalog: None,
+                allow_tier1: true,
+            }),
+            &backend,
+            paths,
+            &mut ps1_out,
+            &mut input,
+        )
+        .expect("export --format ps1 --allow-tier1 should succeed");
+        let ps1 = String::from_utf8(ps1_out).unwrap();
+        assert!(ps1.contains("Disable-ScheduledTask"));
+        assert!(ps1.contains("Remove-AppxPackage"));
+        assert!(ps1.contains("Enable-WindowsOptionalFeature"));
+    }
+
+    #[test]
+    fn windows_home_edition_blocks_wufb_and_sandbox_while_allowing_wsl2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_windows_edition(windust_winops::WindowsEdition::Home);
+        let catalog = Catalog::load_embedded().unwrap();
+
+        let sandbox_profile = tmp.path().join("sandbox.toml");
+        save_user_profile(
+            &sandbox_profile,
+            &UserProfileFile {
+                schema_version: windust_catalog::SCHEMA_VERSION,
+                name: "sandbox-home".to_owned(),
+                base_profile: None,
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec!["feature_windows_sandbox".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+        let err = execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: None,
+                profile_file: Some(sandbox_profile),
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: true,
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect_err("Windows Sandbox must be blocked on Windows 11 Home");
+        assert_eq!(err.code, ExitCode::PreflightOrUacBlocked);
+        assert!(err.hint.as_deref().unwrap_or("").contains("WSL2"));
+
+        // WSL2 remains allowed on Windows 11 Home
+        let wsl_profile = tmp.path().join("wsl2.toml");
+        save_user_profile(
+            &wsl_profile,
+            &UserProfileFile {
+                schema_version: windust_catalog::SCHEMA_VERSION,
+                name: "wsl2-home".to_owned(),
+                base_profile: None,
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec!["feature_wsl2".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+
+        let mut wsl_out = Vec::new();
+        execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: None,
+                profile_file: Some(wsl_profile),
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: true,
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            paths,
+            &mut wsl_out,
+            &mut input,
+        )
+        .expect("WSL2 should succeed on Windows 11 Home with --allow-tier1");
+    }
+
+    #[test]
+    fn upgrade_dry_run_and_json_work_against_mock_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false); // upgrade --dry-run must never require Admin
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Fresh home -> 0 managed apps
+        let mut empty_json = Vec::new();
+        execute_command(
+            &Commands::Upgrade(UpgradeArgs {
+                dry_run: true,
+                app: None,
+                catalog: None,
+                json: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut empty_json,
+            &mut input,
+        )
+        .expect("upgrade --dry-run --json should succeed");
+        let parsed_empty: serde_json::Value = serde_json::from_slice(&empty_json).unwrap();
+        assert_eq!(parsed_empty["dry_run"], true);
+        assert_eq!(parsed_empty["items"].as_array().unwrap().len(), 0);
+        assert_eq!(parsed_empty["catalog_trust"]["source"], "embedded");
+
+        // 2. Seed a managed portable app (`krokiet`) with an older metadata digest -> WouldUpgrade
+        let app_dir = paths.app_dir("krokiet");
+        fs::create_dir_all(&app_dir).unwrap();
+        windust_winops::write_portable_meta(
+            &app_dir,
+            &windust_winops::PortableAppMeta {
+                app_id: "krokiet".to_owned(),
+                tag: "v0.0.1-old".to_owned(),
+                sha256: "0".repeat(64),
+            },
+        )
+        .unwrap();
+
+        let mut json_out = Vec::new();
+        execute_command(
+            &Commands::Upgrade(UpgradeArgs {
+                dry_run: true,
+                app: Some("krokiet".to_owned()),
+                catalog: None,
+                json: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut json_out,
+            &mut input,
+        )
+        .expect("upgrade --dry-run --app krokiet --json should succeed");
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["items"][0]["app_id"], "krokiet");
+        assert_eq!(parsed["items"][0]["status"]["status"], "would_upgrade");
+
+        let mut text_out = Vec::new();
+        execute_command(
+            &Commands::Upgrade(UpgradeArgs {
+                dry_run: true,
+                app: Some("krokiet".to_owned()),
+                catalog: None,
+                json: false,
+            }),
+            &backend,
+            paths,
+            &mut text_out,
+            &mut input,
+        )
+        .expect("upgrade --dry-run text should succeed");
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains("[DRY-RUN]"));
+        assert!(text.contains("[WOULD-UPGRADE]"));
+        assert!(text.contains("krokiet"));
+    }
+
+    #[test]
+    fn drift_guard_status_install_and_remove_work_in_text_and_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. Initial status: disabled, zero files created
+        let mut status_out = Vec::new();
+        execute_command(
+            &Commands::DriftGuard(DriftGuardArgs {
+                command: DriftGuardCommands::Status(DriftGuardStatusArgs { json: true }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut status_out,
+            &mut input,
+        )
+        .expect("drift-guard status --json should succeed");
+        let status_json: serde_json::Value = serde_json::from_slice(&status_out).unwrap();
+        assert_eq!(status_json["enabled"], false);
+        assert_eq!(status_json["auto_fix"], false);
+        assert_eq!(status_json["task_path"], r"\WinDust\DriftGuard");
+
+        // 2. Install with default notify-only (auto_fix: false)
+        let mut install_out = Vec::new();
+        execute_command(
+            &Commands::DriftGuard(DriftGuardArgs {
+                command: DriftGuardCommands::Install(DriftGuardInstallArgs {
+                    auto_fix: false,
+                    trigger: crate::cli::CliDriftGuardTrigger::WindowsUpdate,
+                    json: true,
+                }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut install_out,
+            &mut input,
+        )
+        .expect("drift-guard install --json should succeed");
+        let install_json: serde_json::Value = serde_json::from_slice(&install_out).unwrap();
+        assert_eq!(install_json["enabled"], true);
+        assert_eq!(install_json["auto_fix"], false);
+
+        // 3. Upgrade to opt-in --auto-fix and inspect text status
+        let mut autofix_out = Vec::new();
+        execute_command(
+            &Commands::DriftGuard(DriftGuardArgs {
+                command: DriftGuardCommands::Install(DriftGuardInstallArgs {
+                    auto_fix: true,
+                    trigger: crate::cli::CliDriftGuardTrigger::Both,
+                    json: false,
+                }),
+            }),
+            &backend,
+            paths.clone(),
+            &mut autofix_out,
+            &mut input,
+        )
+        .expect("drift-guard install --auto-fix should succeed");
+        let autofix_text = String::from_utf8(autofix_out).unwrap();
+        assert!(autofix_text.contains("Auto-Fix (opt-in"));
+        assert!(autofix_text.contains(r"\WinDust\DriftGuard"));
+
+        // 4. Remove
+        let mut remove_out = Vec::new();
+        execute_command(
+            &Commands::DriftGuard(DriftGuardArgs {
+                command: DriftGuardCommands::Remove(DriftGuardRemoveArgs { json: true }),
+            }),
+            &backend,
+            paths,
+            &mut remove_out,
+            &mut input,
+        )
+        .expect("drift-guard remove --json should succeed");
+        let remove_json: serde_json::Value = serde_json::from_slice(&remove_out).unwrap();
+        assert_eq!(remove_json["enabled"], false);
+        assert_eq!(remove_json["auto_fix"], false);
+    }
+
+    #[test]
+    fn maintain_list_and_dism_dry_run_work_in_text_and_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false); // list and --dry-run must never require Admin
+        let mut input = Cursor::new(Vec::new());
+
+        // 1. `maintain list` text & JSON
+        let mut list_text_out = Vec::new();
+        execute_command(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::List,
+                dry_run: false,
+                json: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut list_text_out,
+            &mut input,
+        )
+        .expect("maintain list should succeed");
+        let list_text = String::from_utf8(list_text_out).unwrap();
+        assert!(list_text.contains("dism"));
+        assert!(list_text.contains("sfc"));
+        assert!(list_text.contains("net-reset"));
+        assert!(list_text.contains("wu-cache"));
+        assert!(list_text.contains("store-winget"));
+
+        let mut list_json_out = Vec::new();
+        execute_command(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::List,
+                dry_run: false,
+                json: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut list_json_out,
+            &mut input,
+        )
+        .expect("maintain list --json should succeed");
+        let list_json: serde_json::Value = serde_json::from_slice(&list_json_out).unwrap();
+        assert_eq!(list_json["tasks"].as_array().unwrap().len(), 5);
+
+        // 2. `maintain dism --dry-run` text streaming & JSON
+        let mut dism_text_out = Vec::new();
+        execute_command(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::Dism,
+                dry_run: true,
+                json: false,
+            }),
+            &backend,
+            paths.clone(),
+            &mut dism_text_out,
+            &mut input,
+        )
+        .expect("maintain dism --dry-run text should succeed");
+        let dism_text = String::from_utf8(dism_text_out).unwrap();
+        assert!(dism_text.contains("[DRY-RUN]"));
+        assert!(dism_text.contains("DISM /RestoreHealth"));
+
+        let mut dism_json_out = Vec::new();
+        execute_command(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::Dism,
+                dry_run: true,
+                json: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut dism_json_out,
+            &mut input,
+        )
+        .expect("maintain dism --dry-run --json should succeed");
+        let dism_json: serde_json::Value = serde_json::from_slice(&dism_json_out).unwrap();
+        assert_eq!(dism_json["dry_run"], true);
+        assert_eq!(dism_json["result"]["succeeded"], true);
+        assert!(!dism_json["logs"].as_array().unwrap().is_empty());
+
+        // 3. `maintain dism` without `--dry-run` when non-elevated must block on UAC
+        let mut uac_out = Vec::new();
+        let uac_err = execute_command(
+            &Commands::Maintain(MaintainArgs {
+                action: MaintainAction::Dism,
+                dry_run: false,
+                json: false,
+            }),
+            &backend,
+            paths,
+            &mut uac_out,
+            &mut input,
+        )
+        .expect_err("non-elevated maintain dism must fail UAC check");
+        assert_eq!(uac_err.code, ExitCode::PreflightOrUacBlocked);
+        assert!(
+            uac_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("Administrator")
+        );
     }
 }

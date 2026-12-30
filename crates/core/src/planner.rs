@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use windust_catalog::{AppEntry, Catalog, TweakId, UserProfileFile};
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem, RegHive,
-    RegistryPolicyEntry, ServiceStartType, SystemBackend, all_optimizations, find_optimization,
-    is_allowed_ifeo_target, optimization_ids_for_tweak,
+    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem, OptimizationTier,
+    RegHive, RegistryPolicyEntry, ServiceStartType, SystemBackend, all_optimizations,
+    find_optimization, is_allowed_ifeo_target, optimization_ids_for_tweak,
+    wufb_security_only_entries,
 };
 
 use crate::error::CoreError;
@@ -32,6 +33,9 @@ pub enum PlanSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlanOptions {
     pub skip_restore_point: bool,
+    /// Explicit opt-in required to include Tier 1 optimizations (Appx removal / Optional Features).
+    /// Always `false` by default to keep Tier 0 presets strictly offline-reversible.
+    pub allow_tier1: bool,
 }
 
 /// Concrete package provider chosen by the planner for an `InstallApp` step.
@@ -86,6 +90,26 @@ pub enum PlanStep {
         category: OptimizationCategory,
         entries: Vec<RegistryPolicyEntry>,
     },
+    ConfigureScheduledTask {
+        optimization_id: String,
+        title: String,
+        task_path: String,
+        desired_enabled: bool,
+    },
+    RemoveAppxPackage {
+        optimization_id: String,
+        title: String,
+        package_name: String,
+        package_family_name: String,
+        store_id: String,
+        remove_provisioned: bool,
+    },
+    ConfigureOptionalFeature {
+        optimization_id: String,
+        title: String,
+        feature_names: Vec<String>,
+        desired_enabled: bool,
+    },
     ConfigureAutostart {
         app_id: String,
         run_value_name: String,
@@ -114,6 +138,24 @@ impl PlanStep {
             Self::ApplyOptimization {
                 optimization_id, ..
             } => format!("apply_optimization:{optimization_id}"),
+            Self::ConfigureScheduledTask {
+                optimization_id,
+                task_path,
+                ..
+            } => format!("configure_scheduled_task:{optimization_id}({task_path})"),
+            Self::RemoveAppxPackage {
+                optimization_id,
+                package_name,
+                ..
+            } => format!("remove_appx:{optimization_id}({package_name})"),
+            Self::ConfigureOptionalFeature {
+                optimization_id,
+                feature_names,
+                ..
+            } => format!(
+                "configure_optional_feature:{optimization_id}({})",
+                feature_names.join(",")
+            ),
             Self::ConfigureAutostart {
                 app_id,
                 run_value_name,
@@ -128,12 +170,26 @@ impl PlanStep {
         match self {
             Self::CreateRestorePoint { .. }
             | Self::ApplyIfeo { .. }
-            | Self::ConfigureService { .. } => true,
+            | Self::ConfigureService { .. }
+            | Self::ConfigureScheduledTask { .. }
+            | Self::ConfigureOptionalFeature { .. } => true,
             Self::ApplyOptimization { entries, .. } => {
                 entries.iter().any(|entry| entry.key.hive == RegHive::Hklm)
             }
+            Self::RemoveAppxPackage {
+                remove_provisioned, ..
+            } => *remove_provisioned,
             Self::InstallApp { .. } | Self::ConfigureAutostart { .. } => false,
         }
+    }
+
+    /// Returns true if this step belongs to explicit opt-in Tier 1 operations.
+    #[must_use]
+    pub const fn is_tier1(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoveAppxPackage { .. } | Self::ConfigureOptionalFeature { .. }
+        )
     }
 }
 
@@ -147,6 +203,8 @@ pub struct ExecutionPlan {
     pub optimizations: Vec<String>,
     pub steps: Vec<PlanStep>,
     pub requires_admin: bool,
+    #[serde(default)]
+    pub has_tier1_steps: bool,
     pub suggests_default_apps: bool,
     pub warnings: Vec<String>,
 }
@@ -201,6 +259,17 @@ pub fn build_plan(
         .iter()
         .filter(|item| selected_opt_set.contains(item.id))
         .collect();
+
+    // Strict Tier 1 Gate: NEVER allow Tier 1 optimizations unless explicitly opted in.
+    let tier1_ids: Vec<&str> = resolved_optimizations
+        .iter()
+        .filter(|item| item.tier() == OptimizationTier::Tier1)
+        .map(|item| item.id)
+        .collect();
+    if !tier1_ids.is_empty() && !options.allow_tier1 {
+        return Err(CoreError::Tier1NotAllowed(tier1_ids.join(", ")));
+    }
+
     let optimizations: Vec<String> = resolved_optimizations
         .iter()
         .map(|item| item.id.to_owned())
@@ -320,18 +389,110 @@ pub fn build_plan(
         }
     }
 
-    // Step 5: ApplyOptimization (registry-based optimizations in canonical order)
+    // Step 5: ApplyOptimization (registry-based & dynamic WUfB optimizations in canonical order)
     for opt in &resolved_optimizations {
-        if let OptimizationAction::Registry(entries) = &opt.action {
-            if !entries.is_empty() {
+        match &opt.action {
+            OptimizationAction::Registry(entries) => {
+                if !entries.is_empty() {
+                    body_steps.push(PlanStep::ApplyOptimization {
+                        optimization_id: opt.id.to_owned(),
+                        title: opt.title.to_owned(),
+                        category: opt.category,
+                        entries: entries.clone(),
+                    });
+                }
+            }
+            OptimizationAction::WufbSecurityOnly {
+                defer_feature_days,
+                defer_quality_days,
+            } => {
+                let display_version = backend.inspector().windows_display_version()?;
+                let trimmed = display_version.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidPlan(format!(
+                        "cannot resolve WUfB policy '{}': detected empty Windows DisplayVersion",
+                        opt.id
+                    )));
+                }
+                let entries =
+                    wufb_security_only_entries(trimmed, *defer_feature_days, *defer_quality_days);
                 body_steps.push(PlanStep::ApplyOptimization {
                     optimization_id: opt.id.to_owned(),
                     title: opt.title.to_owned(),
                     category: opt.category,
-                    entries: entries.clone(),
+                    entries,
                 });
             }
+            _ => {}
         }
+    }
+
+    // Step 5B: ConfigureScheduledTask (Tier 0 reversible telemetry tasks, never deleted)
+    for opt in &resolved_optimizations {
+        if let OptimizationAction::ScheduledTask {
+            task_path,
+            desired_enabled,
+        } = &opt.action
+        {
+            body_steps.push(PlanStep::ConfigureScheduledTask {
+                optimization_id: opt.id.to_owned(),
+                title: opt.title.to_owned(),
+                task_path: (*task_path).to_owned(),
+                desired_enabled: *desired_enabled,
+            });
+        }
+    }
+
+    // Step 5C: Tier 1 Appx Debloat (explicit opt-in; rollback requires online Store/WinGet)
+    let mut has_appx_steps = false;
+    for opt in &resolved_optimizations {
+        if let OptimizationAction::AppxDebloat {
+            package_name,
+            package_family_name,
+            store_id,
+            remove_provisioned,
+        } = &opt.action
+        {
+            has_appx_steps = true;
+            body_steps.push(PlanStep::RemoveAppxPackage {
+                optimization_id: opt.id.to_owned(),
+                title: opt.title.to_owned(),
+                package_name: (*package_name).to_owned(),
+                package_family_name: (*package_family_name).to_owned(),
+                store_id: (*store_id).to_owned(),
+                remove_provisioned: *remove_provisioned,
+            });
+        }
+    }
+    if has_appx_steps {
+        warnings.push(
+            "Tier 1 Appx removal selected: rolling back removed Appx packages requires an online connection to Microsoft Store / WinGet."
+                .to_owned(),
+        );
+    }
+
+    // Step 5D: Tier 1 Windows Optional Features (explicit opt-in; may require reboot)
+    let mut has_optional_feature_steps = false;
+    for opt in &resolved_optimizations {
+        if let OptimizationAction::OptionalFeature {
+            feature_names,
+            desired_enabled,
+        } = &opt.action
+        {
+            has_optional_feature_steps = true;
+            body_steps.push(PlanStep::ConfigureOptionalFeature {
+                optimization_id: opt.id.to_owned(),
+                title: opt.title.to_owned(),
+                feature_names: feature_names.iter().map(|s| (*s).to_owned()).collect(),
+                desired_enabled: *desired_enabled,
+            });
+        }
+    }
+    if has_optional_feature_steps {
+        warnings.push(
+            "Tier 1 Windows Optional Features selected: enabling or disabling WSL2, Windows Sandbox, or Hyper-V may require a system reboot."
+                .to_owned(),
+        );
     }
 
     // Step 6: ConfigureAutostart
@@ -355,6 +516,7 @@ pub fn build_plan(
     steps.extend(body_steps);
 
     let requires_admin = steps.iter().any(PlanStep::requires_admin);
+    let has_tier1_steps = steps.iter().any(PlanStep::is_tier1);
     let suggests_default_apps = resolved_apps.iter().any(|app| app.suggests_default_apps);
 
     Ok(ExecutionPlan {
@@ -364,6 +526,7 @@ pub fn build_plan(
         optimizations,
         steps,
         requires_admin,
+        has_tier1_steps,
         suggests_default_apps,
         warnings,
     })

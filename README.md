@@ -56,7 +56,17 @@ windust status --json
 
 ## Key Features
 
-- **49 Granular, 100% Reversible Optimizations (7 Categories):** Individually toggleable policies & safe SCM services across *Privacy & Telemetry*, *AI, Copilot & Recall*, *Shell & Explorer UX*, *Performance & Gaming*, *Safe Services* (including `WSearch` strictly gated on `everything`, `DiagTrack`, `WerSvc`, `MapsBroker`, `SysMain`, `Fax`, `RemoteRegistry`), *Browser Hardening (`Just the Browser` for Chrome, Edge, Brave, and Firefox)*, and *Network & Updates UX*.
+- **71 Granular, Reversible Optimizations (11 Categories — Strict Tier 0 vs. Tier 1 Separation):**
+  - **Tier 0 (58 optimizations, 100% offline-reversible):** Individually toggleable policies, safe SCM services, **7 Scheduled Telemetry Tasks** (disabled with `prior_enabled` saved; never deleted), and **2 Windows Update for Business (WUfB) Security-Only policies** (`ProductVersion="Windows 11"`, `TargetReleaseVersion=1`, dynamic `TargetReleaseVersionInfo=<DisplayVersion>`, `DeferFeatureUpdates`, `DeferQualityUpdates`, and `ExcludeWUDriversInQualityUpdate` — never disables Windows Update or stops `wuauserv`).
+  - **Tier 1 (13 opt-in optimizations, strictly behind `--allow-tier1` / GUI confirmation):** **10 consumer Appx bloatware removals** (recording `PackageFamilyName` + `StoreId` in WAL with explicit notice that rollback restores online via Microsoft Store/WinGet) and **3 Windows Optional Features** (**WSL2**, **Windows Sandbox**, **Hyper-V** via DISM `/NoRestart`). Tier 1 items are **never** included in default Tier 0 presets.
+- **Windows 11 Edition Awareness (`Home` vs `Pro`/`Enterprise`/`Education`):**
+  - Reads `EditionID` automatically in pre-flight and GUI: on **Windows 11 Home**, cleanly gates **WUfB Security-Only**, **Windows Sandbox**, and **Hyper-V** with actionable guidance while keeping **WSL2** fully available.
+- **Safe Managed App Upgrades (`windust upgrade`):**
+  - Upgrades only WinDust-managed applications (`preexisting: true` apps are always skipped). Portable GitHub Release apps verify SHA-256 against the active signed/embedded catalog, extract to `apps/<id>.new`, and perform an atomic swap via `apps/<id>.bak` (restoring `.bak` and reporting a clear `FileLocked` message if the executable is currently running); WinGet-managed apps run `winget upgrade --exact --source winget` handling `0x8A15002B` cleanly.
+- **Optional Lightweight Drift Guard (`windust drift-guard`):**
+  - Registers a user-controlled scheduled task strictly inside `\WinDust\DriftGuard` triggered at `logon`, after `windows-update` (Event ID 19), or `both`. Runs in **notify/diagnostic-only mode by default** (`windust doctor --json`, zero OS mutations); `--auto-fix` is strictly opt-in.
+- **1-Click Non-Destructive Maintenance (`windust maintain` & GUI `Maintenance` tab):**
+  - Runs `dism` (`DISM /RestoreHealth`), `sfc` (`SFC /scannow`), `net-reset` (DNS/Winsock/TCP-IP reset), `wu-cache` (stops `wuauserv`/`bits`, **non-destructively renames** `SoftwareDistribution` and `catroot2` to `.bak.<timestamp>`, and guarantees restarting services via RAII guard), and `store-winget` (WinGet/Store cache refresh) — all with `CREATE_NO_WINDOW` and live streaming output.
 - **39 Ranked Native Replacement Apps (18 Windows Bottleneck Categories):** Curated `#1`/`#2`/`#3` replacements with live-verified authors, GitHub star counts, tech stacks, and impact notes covering File Managers (`Arke`, `File Pilot`, `Yazi`), Photo Viewers (`IrfanView`, `Oculante`, `qView`), Task Managers (`System Informer`, `Argus`), Search & Launchers (`Everything (1.4 estable)`, `Flux Launcher`, `Flow Launcher`), Context Menu, PDF, Media, Archive, Screenshot, Clipboard, Calculator, Editors, Storage Cleaners, Network/Firewall, Uninstallers, Terminals, Window Tiling, and Hardware Utilities.
 - **Read-Only Live State Inspection (`DEFAULT` / `WINDUST` / `CUSTOM` / `DRIFTED`):**
   - Crosses live Registry/Service reads against active WinDust journal sessions without mutating the OS or journal:
@@ -89,8 +99,8 @@ windust status --json
 
 ## Non-Negotiable Safety Guarantees
 
-1. **OS Protections Stay Intact:** WinDust **never** disables or modifies Windows Defender, SmartScreen, Windows Firewall, or Windows Update.
-2. **Shell & UserChoice Stay Intact:** WinDust **never** deletes, patches, or replaces `explorer.exe`, **never** mutates `UserChoice` (`UCPD.sys`), and **never** uninstalls Appx packages. (In interactive `apply`, WinDust may ask `[y/N]` to open `ms-settings:defaultapps`—never auto-opened and never prompted under `--non-interactive`.)
+1. **OS Protections Stay Intact:** WinDust **never** disables or modifies Windows Defender, SmartScreen, Windows Firewall, or Windows Update (`wuauserv` / `NoAutoUpdate` / `AUOptions` are strictly forbidden; WUfB Security-Only uses official deferral keys only).
+2. **Shell & UserChoice Stay Intact (Strict Tier 0 vs. Tier 1 Boundary):** WinDust **never** deletes, patches, or replaces `explorer.exe`, **never** mutates `UserChoice` (`UCPD.sys`), and **never** deletes Windows system scheduled tasks (telemetry tasks are only disabled with `prior_enabled` saved). Tier 1 actions (Appx consumer bloatware removal & Optional Features) are **never** included in default Tier 0 presets and require explicit `--allow-tier1` in CLI or reinforced confirmation in GUI. (In interactive `apply`, WinDust may ask `[y/N]` to open `ms-settings:defaultapps`—never auto-opened and never prompted under `--non-interactive`.)
 3. **Restricted IFEO & Quoted Paths:** IFEO redirection is strictly allowlisted to `taskmgr.exe` (opt-in only for packages declaring an `argv[1]`-compatible launcher), and all IFEO/Autostart paths are always quoted (`"..."`).
 4. **Best-Effort Restore Points:** `CreateRestorePoint` failures (24-hour cooldown, disabled System Protection, or Windows Sandbox) are logged as warnings and never abort `apply` or trigger rollback.
 5. **Zero Silent Network & Zero Obfuscation:** Catalog sync only runs on explicit user action (`catalog sync` / GUI button) with Ed25519 signature verification and automatic fallback to the embedded catalog; exported `.ps1` scripts are strictly plain, readable, deterministic PowerShell.
@@ -125,10 +135,34 @@ windust apply --profile stable --dry-run
 windust apply --profile stable
 windust apply --profile safe-debloat --non-interactive --yes
 
+# Explicit Tier 1 opt-in (required for custom profiles containing Appx removal or Optional Features)
+windust plan --profile-file .\tier1-profile.toml --allow-tier1
+windust apply --profile-file .\tier1-profile.toml --allow-tier1 --dry-run
+windust export --profile-file .\tier1-profile.toml --format ps1 --allow-tier1 -o .\tier1.ps1
+
+# Upgrade WinDust-managed apps (SHA-256 atomic .new/.bak swap for portables; WinGet exact upgrade)
+windust upgrade --dry-run
+windust upgrade --app krokiet
+windust upgrade --json
+
 # Detect and repair configuration drift (e.g., after Windows Update)
 windust doctor
 windust doctor --json
 windust doctor --fix
+
+# Optional \WinDust\DriftGuard scheduled task (notify-only by default; --auto-fix is strictly opt-in)
+windust drift-guard status
+windust drift-guard install --trigger windows-update
+windust drift-guard install --trigger both --auto-fix
+windust drift-guard remove
+
+# Non-destructive 1-click Windows maintenance (live streaming output; --dry-run requires no Admin)
+windust maintain list
+windust maintain dism --dry-run
+windust maintain sfc
+windust maintain net-reset
+windust maintain wu-cache
+windust maintain store-winget --json
 
 # Roll back changes cleanly in LIFO order
 windust rollback --last --dry-run
@@ -146,7 +180,7 @@ windust export --profile-file .\my-profile.toml --format ps1 --output -
 
 ## Native Dark GUI (`windust-gui.exe`)
 
-WinDust ships an event-driven, **0%-idle-CPU** 5-view native dark GUI (`crates/gui`: *Optimizations*, *App Replacements*, *Plan & Apply*, *Doctor*, *Rollback*) with native Windows Segoe UI / Consolas typography, live state badges (`DEFAULT`, `WINDUST`, `CUSTOM`, `DRIFTED`), `Ctrl+K` quick-search palette across all 49 optimizations and 39 apps, explicit **Sync Catalog** and **Export .ps1** controls, and background `windust-core::Engine` execution:
+WinDust ships an event-driven, **0%-idle-CPU** 6-view native dark GUI (`crates/gui`: *Optimizations* with Tier 0 + opt-in Tier 1 section, *App Replacements* with *Upgrade Managed Apps*, *Plan & Apply*, *Doctor* with *Drift Guard*, *Rollback*, and *Maintenance* with a live streaming log console), native Windows Segoe UI / Consolas typography, live state badges (`DEFAULT`, `WINDUST`, `CUSTOM`, `DRIFTED`), `Ctrl+K` quick-search palette across all 71 optimizations, 39 apps, and maintenance tasks, explicit **Sync Catalog** and **Export .ps1** controls, and background `windust-core::Engine` execution:
 
 ```powershell
 # Default OpenGL backend (`glow`, lightweight binary for desktop Windows 11 GPUs)

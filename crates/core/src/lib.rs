@@ -6,17 +6,26 @@ pub use windust_catalog as catalog;
 pub use windust_winops as winops;
 
 pub mod doctor;
+pub mod drift_guard;
 pub mod engine;
 pub mod error;
 pub mod journal;
 pub mod live_state;
+pub mod maintenance;
 pub mod paths;
 pub mod planner;
 pub mod prefetch;
 pub mod preflight;
 pub mod ps1_export;
+pub mod upgrade;
+pub mod v03_contracts;
 
 pub use doctor::{DoctorFixReport, DoctorReport, DriftItem, fix_drift, run_doctor};
+pub use drift_guard::{
+    DRIFT_GUARD_CONFIG_FILENAME, DRIFT_GUARD_REPORT_FILENAME, disable_drift_guard,
+    drift_guard_config_path, drift_guard_report_path, enable_drift_guard, query_drift_guard_status,
+    save_drift_guard_report,
+};
 pub use engine::{
     ApplyOptions, ApplyReport, Engine, ManagedAppStatus, RollbackActionSummary, RollbackReport,
     SessionSummary, StatusReport,
@@ -27,6 +36,7 @@ pub use live_state::{
     LiveItemState, LiveOptimizationStatus, LiveStateSnapshot, inspect_live_state,
     inspect_live_state_with_probes,
 };
+pub use maintenance::{list_maintenance_tasks, run_maintenance_task};
 pub use paths::{WINDUST_HOME_ENV, WinDustPaths};
 pub use planner::{ExecutionPlan, PlanOptions, PlanSource, PlanStep, ResolvedProvider, build_plan};
 pub use prefetch::{PrefetchResult, compute_file_sha256, prefetch_apps, prefetch_plan_artifacts};
@@ -35,6 +45,11 @@ pub use preflight::{
     PreflightOptions, PreflightReport, run_preflight, uac_blocking_report,
 };
 pub use ps1_export::export_plan_to_powershell;
+pub use upgrade::upgrade_managed_apps;
+pub use v03_contracts::{
+    DRIFT_GUARD_TASK_PATH, DriftGuardConfig, DriftGuardStatus, MaintenanceTaskInfo, UpgradeAppItem,
+    UpgradeOptions, UpgradeReport, UpgradeStatus,
+};
 
 /// Output format for `windust export`.
 ///

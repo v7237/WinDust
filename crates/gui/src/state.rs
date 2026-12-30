@@ -1,24 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windust_catalog::{
     AppCategory, Catalog, CatalogTrustState, SCHEMA_VERSION, Tier, TweakId, UserProfileFile,
 };
 use windust_core::{
-    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, ExecutionPlan, LiveItemState,
-    LiveOptimizationStatus, LiveStateSnapshot, PlanOptions, PlanSource, PreflightReport,
-    RollbackReport, RollbackTarget, SessionSummary, StatusReport, WinDustPaths,
+    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, DriftGuardConfig, DriftGuardStatus,
+    ExecutionPlan, LiveItemState, LiveOptimizationStatus, LiveStateSnapshot, PlanOptions,
+    PlanSource, PlanStep, PreflightReport, RollbackReport, RollbackTarget, SessionSummary,
+    StatusReport, UpgradeReport, UpgradeStatus, WinDustPaths,
 };
 use windust_winops::{
-    InstallProbe, OptimizationCategory, OptimizationItem, OptimizationSafety, all_optimizations,
+    DriftGuardTrigger, InstallProbe, MaintenanceResult, MaintenanceTaskId, OptimizationCategory,
+    OptimizationItem, OptimizationSafety, OptimizationTier, WindowsEdition, all_optimizations,
     optimization_ids_for_tweak, optimizations_by_category,
 };
 
 use crate::theme::{NavIcon, Tone};
 use crate::worker::{SystemSnapshot, WorkerCmd, WorkerEvent};
 
-/// Active top-level navigation view (5 dedicated executive views).
+/// Active top-level navigation view (6 dedicated executive views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Optimizations,
@@ -26,6 +29,7 @@ pub enum NavTab {
     PlanApply,
     Doctor,
     Rollback,
+    Maintenance,
 }
 
 impl NavTab {
@@ -37,6 +41,7 @@ impl NavTab {
             Self::PlanApply => "Plan & Apply",
             Self::Doctor => "Doctor",
             Self::Rollback => "Rollback",
+            Self::Maintenance => "Maintenance",
         }
     }
 
@@ -44,7 +49,7 @@ impl NavTab {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Optimizations => {
-                "Granular, 100% reversible Windows 11 privacy, AI, UX, service, and browser tweaks."
+                "Granular Tier 0 privacy, task, WUfB, UX, service, browser tweaks plus opt-in Tier 1 controls."
             }
             Self::AppReplacements => {
                 "Ranked native replacements grouped by the Windows 11 bottlenecks they solve."
@@ -52,9 +57,14 @@ impl NavTab {
             Self::PlanApply => {
                 "Review pre-flight readiness and ordered steps before mutating the OS."
             }
-            Self::Doctor => "Detect and repair configuration drift across active WinDust sessions.",
+            Self::Doctor => {
+                "Detect and repair configuration drift and manage optional Drift Guard monitoring."
+            }
             Self::Rollback => {
                 "Inspect journal history and revert sessions cleanly in strict LIFO order."
+            }
+            Self::Maintenance => {
+                "1-click non-destructive Windows health, network, update cache, and Store repair with live logs."
             }
         }
     }
@@ -67,6 +77,7 @@ impl NavTab {
             Self::PlanApply => NavIcon::PlanApply,
             Self::Doctor => NavIcon::Doctor,
             Self::Rollback => NavIcon::Rollback,
+            Self::Maintenance => NavIcon::Maintenance,
         }
     }
 }
@@ -117,6 +128,8 @@ pub enum PendingConfirm {
         step_count: usize,
         requires_admin: bool,
         custom_overrides: Vec<String>,
+        has_tier1_steps: bool,
+        tier1_warnings: Vec<String>,
     },
     RepairDrift {
         drift_count: usize,
@@ -126,6 +139,14 @@ pub enum PendingConfirm {
         target: RollbackTarget,
         description: String,
     },
+}
+
+/// Single streamed output line displayed inside the `Maintenance` Live Log Console.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceLogEntry {
+    pub task: MaintenanceTaskId,
+    pub line: String,
+    pub is_stderr: bool,
 }
 
 /// Inline modal for importing/exporting `profile.toml` or exporting an auditable `.ps1` plan.
@@ -152,6 +173,9 @@ pub enum PaletteTarget {
     App {
         id: String,
         category: AppCategory,
+    },
+    Maintenance {
+        task: MaintenanceTaskId,
     },
 }
 
@@ -200,6 +224,7 @@ pub struct GuiState {
     pub ifeo_taskmgr_app: Option<String>,
 
     // Optimizations view UI state
+    pub allow_tier1: bool,
     pub opt_search_query: String,
     pub opt_safety_filter: OptSafetyFilter,
     pub expanded_opt_categories: BTreeSet<String>,
@@ -212,6 +237,8 @@ pub struct GuiState {
     pub app_tier_filter: AppTierFilter,
     pub app_search_query: String,
     pub app_probes: BTreeMap<String, InstallProbe>,
+    pub last_upgrade: Option<UpgradeReport>,
+    pub upgrade_error: Option<String>,
 
     // Quick search palette (`Ctrl+K`) and jump-to-target navigation state
     pub palette: QuickSearchState,
@@ -219,6 +246,8 @@ pub struct GuiState {
     pub scroll_to_opt_id: Option<String>,
     pub highlighted_app_id: Option<String>,
     pub scroll_to_app_id: Option<String>,
+    pub highlighted_maintenance_task: Option<MaintenanceTaskId>,
+    pub scroll_to_maintenance_task: Option<MaintenanceTaskId>,
 
     // Plan & Apply options and results
     pub skip_restore_point: bool,
@@ -229,16 +258,27 @@ pub struct GuiState {
     pub preflight: Option<PreflightReport>,
     pub last_apply: Option<ApplyReport>,
 
-    // Doctor state
+    // Doctor & Drift Guard state
     pub doctor_report: Option<DoctorReport>,
     pub doctor_error: Option<String>,
     pub last_doctor_fix: Option<DoctorFixReport>,
+    pub drift_guard_status: Option<DriftGuardStatus>,
+    pub drift_guard_error: Option<String>,
+    pub drift_guard_trigger: DriftGuardTrigger,
+    pub drift_guard_auto_fix: bool,
 
     // Rollback & Status state
     pub status_report: Option<StatusReport>,
     pub status_error: Option<String>,
     pub selected_session_id: Option<String>,
     pub last_rollback: Option<RollbackReport>,
+
+    // Maintenance view state (strict 0% idle CPU: live log updates via worker events only)
+    pub maintenance_running: Option<MaintenanceTaskId>,
+    pub maintenance_cancel: Option<Arc<AtomicBool>>,
+    pub maintenance_logs: Vec<MaintenanceLogEntry>,
+    pub last_maintenance_result: Option<MaintenanceResult>,
+    pub maintenance_error: Option<String>,
 
     // Left rail static system telemetry
     pub system: SystemSnapshot,
@@ -277,6 +317,7 @@ impl GuiState {
             selected_optimizations: BTreeSet::new(),
             selected_apps: BTreeSet::new(),
             ifeo_taskmgr_app: None,
+            allow_tier1: false,
             opt_search_query: String::new(),
             opt_safety_filter: OptSafetyFilter::All,
             expanded_opt_categories: expanded,
@@ -287,11 +328,15 @@ impl GuiState {
             app_tier_filter: AppTierFilter::All,
             app_search_query: String::new(),
             app_probes: BTreeMap::new(),
+            last_upgrade: None,
+            upgrade_error: None,
             palette: QuickSearchState::default(),
             highlighted_opt_id: None,
             scroll_to_opt_id: None,
             highlighted_app_id: None,
             scroll_to_app_id: None,
+            highlighted_maintenance_task: None,
+            scroll_to_maintenance_task: None,
             skip_restore_point: false,
             keep_partial: false,
             force_pending_reboot: false,
@@ -302,12 +347,23 @@ impl GuiState {
             doctor_report: None,
             doctor_error: None,
             last_doctor_fix: None,
+            drift_guard_status: None,
+            drift_guard_error: None,
+            drift_guard_trigger: DriftGuardTrigger::Logon,
+            drift_guard_auto_fix: false,
             status_report: None,
             status_error: None,
             selected_session_id: None,
             last_rollback: None,
+            maintenance_running: None,
+            maintenance_cancel: None,
+            maintenance_logs: Vec::new(),
+            last_maintenance_result: None,
+            maintenance_error: None,
             system: SystemSnapshot {
                 windows_build: None,
+                windows_display_version: None,
+                windows_edition: None,
                 elevated: None,
                 winget_available: false,
             },
@@ -526,12 +582,166 @@ impl GuiState {
         }
     }
 
-    /// Builds `PlanOptions` matching current GUI toggles.
+    /// Toggles explicit Tier 1 opt-in. Disabling Tier 1 immediately clears any selected Tier 1 items
+    /// while leaving Tier 0 selections intact.
+    pub fn set_allow_tier1(&mut self, allow: bool) {
+        self.allow_tier1 = allow;
+        if !allow {
+            for item in all_optimizations() {
+                if item.tier() == OptimizationTier::Tier1 {
+                    self.selected_optimizations.remove(item.id);
+                }
+            }
+            self.sync_active_preset_match();
+        }
+    }
+
+    /// Returns currently selected Tier 1 optimization IDs in canonical order.
+    #[must_use]
+    pub fn selected_tier1_optimization_ids(&self) -> Vec<String> {
+        all_optimizations()
+            .iter()
+            .filter(|item| {
+                item.tier() == OptimizationTier::Tier1
+                    && self.selected_optimizations.contains(item.id)
+            })
+            .map(|item| item.id.to_owned())
+            .collect()
+    }
+
+    /// Returns `true` when the detected host OS edition is Windows 11 Home.
+    #[must_use]
+    pub fn is_windows_home(&self) -> bool {
+        self.system.windows_edition == Some(WindowsEdition::Home)
+    }
+
+    /// Returns an inline Windows 11 Home edition notice for features gated to Pro/Enterprise/Education.
+    /// WSL2 (`feature_wsl2`) intentionally returns `None` so it remains selectable on Windows 11 Home.
+    #[must_use]
+    pub fn home_edition_warning_for_opt(&self, opt_id: &str) -> Option<&'static str> {
+        if !self.is_windows_home() {
+            return None;
+        }
+        match opt_id {
+            "wu_security_only_wufb" => Some(
+                "Windows 11 Home detected: Windows Update for Business (WUfB) deferral policies require Pro, Enterprise, or Education and are blocked in pre-flight on Home.",
+            ),
+            "feature_windows_sandbox" => Some(
+                "Windows 11 Home detected: Windows Sandbox requires Windows 11 Pro, Enterprise, or Education and is unavailable on Home.",
+            ),
+            "feature_hyper_v" => Some(
+                "Windows 11 Home detected: Hyper-V requires Windows 11 Pro, Enterprise, or Education and is unavailable on Home.",
+            ),
+            _ => None,
+        }
+    }
+
+    /// Collects explicit Tier 1 confirmation warnings (online Store restore / reboot required) for `plan`.
+    #[must_use]
+    pub fn tier1_warnings_for_plan(&self, plan: &ExecutionPlan) -> Vec<String> {
+        if !plan.has_tier1_steps {
+            return Vec::new();
+        }
+        let mut warnings = Vec::new();
+        let appx_steps: Vec<(&str, &str)> = plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::RemoveAppxPackage {
+                    package_family_name,
+                    store_id,
+                    ..
+                } => Some((package_family_name.as_str(), store_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        if !appx_steps.is_empty() {
+            warnings.push(format!(
+                "Appx Bloatware Removal ({} package(s)): rollback requires online Microsoft Store / WinGet connectivity using saved StoreId metadata (offline restore is not possible).",
+                appx_steps.len()
+            ));
+        }
+
+        let feature_count = plan
+            .steps
+            .iter()
+            .filter(|step| matches!(step, PlanStep::ConfigureOptionalFeature { .. }))
+            .count();
+        if feature_count > 0 {
+            warnings.push(format!(
+                "Windows Optional Features ({feature_count} feature group(s)): enabling or disabling features via DISM (/NoRestart) may require a Windows reboot to complete."
+            ));
+        }
+
+        for w in &plan.warnings {
+            if !warnings.iter().any(|existing| existing == w) {
+                warnings.push(w.clone());
+            }
+        }
+        warnings
+    }
+
+    /// Builds the reinforced `PendingConfirm::ApplyPlan` payload including custom override and Tier 1 warnings.
+    #[must_use]
+    pub fn build_apply_confirm(&self, plan: &ExecutionPlan) -> PendingConfirm {
+        PendingConfirm::ApplyPlan {
+            profile_name: plan.profile_name.clone(),
+            step_count: plan.steps.len(),
+            requires_admin: plan.requires_admin,
+            custom_overrides: self.custom_override_optimizations_for_plan(plan),
+            has_tier1_steps: plan.has_tier1_steps,
+            tier1_warnings: self.tier1_warnings_for_plan(plan),
+        }
+    }
+
+    /// Builds `PlanOptions` matching current GUI toggles (Tier 1 remains false unless explicitly opted in).
     #[must_use]
     pub fn plan_options(&self) -> PlanOptions {
         PlanOptions {
             skip_restore_point: self.skip_restore_point,
+            allow_tier1: self.allow_tier1,
         }
+    }
+
+    /// Builds the `DriftGuardConfig` matching the Doctor Drift Guard card controls (notify-only by default).
+    #[must_use]
+    pub fn drift_guard_config(&self) -> DriftGuardConfig {
+        DriftGuardConfig {
+            auto_fix: self.drift_guard_auto_fix,
+            trigger: self.drift_guard_trigger,
+        }
+    }
+
+    /// Prepares shared cancellation state and builds `WorkerCmd::RunMaintenance` for `task`.
+    pub fn start_maintenance_cmd(&mut self, task: MaintenanceTaskId, dry_run: bool) -> WorkerCmd {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.maintenance_running = Some(task);
+        self.maintenance_cancel = Some(Arc::clone(&cancel));
+        self.maintenance_error = None;
+        WorkerCmd::RunMaintenance {
+            task,
+            dry_run,
+            cancel,
+        }
+    }
+
+    /// Signals cooperative cancellation to the currently running maintenance task (if any).
+    pub fn cancel_maintenance(&mut self) -> bool {
+        if let Some(flag) = &self.maintenance_cancel {
+            flag.store(true, Ordering::SeqCst);
+            self.notice = StatusNotice {
+                tone: Tone::Warn,
+                message: "Cancellation requested for active maintenance task...".to_owned(),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the monospace Live Log Console buffer.
+    pub fn clear_maintenance_logs(&mut self) {
+        self.maintenance_logs.clear();
     }
 
     /// Builds `ApplyOptions` matching current GUI toggles.
@@ -736,6 +946,11 @@ impl GuiState {
             };
 
             if let Some(rank_score) = score {
+                let badge = if item.tier() == OptimizationTier::Tier1 {
+                    "TIER 1".to_owned()
+                } else {
+                    "OPT".to_owned()
+                };
                 ranked.push((
                     rank_score,
                     0,
@@ -746,7 +961,7 @@ impl GuiState {
                         },
                         title: item.title.to_owned(),
                         subtitle: format!("{}  |  {}", item.category.title(), item.id),
-                        badge: "OPT".to_owned(),
+                        badge,
                         id: item.id.to_owned(),
                     },
                 ));
@@ -811,6 +1026,42 @@ impl GuiState {
             }
         }
 
+        for &task in MaintenanceTaskId::ALL {
+            let slug_lower = task.as_str().to_ascii_lowercase();
+            let title_lower = task.title().to_ascii_lowercase();
+            let desc_lower = task.description().to_ascii_lowercase();
+
+            let score = if query.is_empty() {
+                Some(2)
+            } else if slug_lower == query || title_lower == query {
+                Some(0)
+            } else if slug_lower.starts_with(&query) || title_lower.starts_with(&query) {
+                Some(1)
+            } else if title_lower.contains(&query) || slug_lower.contains(&query) {
+                Some(2)
+            } else if "maintenance".contains(&query) {
+                Some(3)
+            } else if desc_lower.contains(&query) {
+                Some(4)
+            } else {
+                None
+            };
+
+            if let Some(rank_score) = score {
+                ranked.push((
+                    rank_score,
+                    2,
+                    PaletteResult {
+                        target: PaletteTarget::Maintenance { task },
+                        title: task.title().to_owned(),
+                        subtitle: format!("Maintenance  |  {}", task.description()),
+                        badge: "MAINT".to_owned(),
+                        id: task.as_str().to_owned(),
+                    },
+                ));
+            }
+        }
+
         ranked.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
@@ -835,6 +1086,8 @@ impl GuiState {
                 self.scroll_to_opt_id = Some(id.clone());
                 self.highlighted_app_id = None;
                 self.scroll_to_app_id = None;
+                self.highlighted_maintenance_task = None;
+                self.scroll_to_maintenance_task = None;
             }
             PaletteTarget::App { id, .. } => {
                 self.active_tab = NavTab::AppReplacements;
@@ -845,6 +1098,17 @@ impl GuiState {
                 self.scroll_to_app_id = Some(id.clone());
                 self.highlighted_opt_id = None;
                 self.scroll_to_opt_id = None;
+                self.highlighted_maintenance_task = None;
+                self.scroll_to_maintenance_task = None;
+            }
+            PaletteTarget::Maintenance { task } => {
+                self.active_tab = NavTab::Maintenance;
+                self.highlighted_maintenance_task = Some(*task);
+                self.scroll_to_maintenance_task = Some(*task);
+                self.highlighted_opt_id = None;
+                self.scroll_to_opt_id = None;
+                self.highlighted_app_id = None;
+                self.scroll_to_app_id = None;
             }
         }
         self.close_palette();
@@ -952,9 +1216,26 @@ impl GuiState {
     /// Deterministic state transition for every `WorkerEvent`.
     /// Returns an optional follow-up command (e.g. refreshing plan right after importing a profile).
     pub fn apply_event(&mut self, event: WorkerEvent) -> Option<WorkerCmd> {
+        if let WorkerEvent::MaintenanceLogLine {
+            task,
+            line,
+            is_stderr,
+        } = event
+        {
+            // Streaming log line: preserve busy_label and active cancel token while task runs.
+            self.maintenance_logs.push(MaintenanceLogEntry {
+                task,
+                line,
+                is_stderr,
+            });
+            return None;
+        }
+
         self.busy_label = None;
 
         match event {
+            WorkerEvent::MaintenanceLogLine { .. } => unreachable!(),
+
             WorkerEvent::AllRefreshed {
                 system,
                 probes,
@@ -962,6 +1243,7 @@ impl GuiState {
                 plan,
                 preflight,
                 doctor,
+                drift_guard,
                 status,
             } => {
                 self.system = system;
@@ -969,6 +1251,7 @@ impl GuiState {
                 self.store_live_state(live_state);
                 self.store_plan(plan, preflight);
                 self.store_doctor(doctor);
+                self.store_drift_guard(drift_guard);
                 self.store_status(status);
                 self.notice = StatusNotice {
                     tone: Tone::Ok,
@@ -1297,6 +1580,143 @@ impl GuiState {
                 }
             },
 
+            WorkerEvent::UpgradeAppsFinished { result, probes } => {
+                self.store_probes(probes);
+                match result {
+                    Ok(report) => {
+                        let failed_count = report
+                            .items
+                            .iter()
+                            .filter(|i| matches!(i.status, UpgradeStatus::Failed(_)))
+                            .count();
+                        let upgraded_count = report
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                matches!(
+                                    i.status,
+                                    UpgradeStatus::Upgraded | UpgradeStatus::WouldUpgrade
+                                )
+                            })
+                            .count();
+                        let tone = if failed_count > 0 {
+                            Tone::Warn
+                        } else {
+                            Tone::Ok
+                        };
+                        let msg = if report.dry_run {
+                            format!(
+                                "Upgrade check complete: {} app(s) checked, {} upgrade(s) available.",
+                                report.items.len(),
+                                upgraded_count
+                            )
+                        } else {
+                            format!(
+                                "Managed app upgrade finished: {} upgraded, {} failed ({} checked).",
+                                upgraded_count,
+                                failed_count,
+                                report.items.len()
+                            )
+                        };
+                        self.last_upgrade = Some(report);
+                        self.upgrade_error = None;
+                        self.notice = StatusNotice { tone, message: msg };
+                    }
+                    Err(err) => {
+                        self.upgrade_error = Some(err.clone());
+                        self.notice = StatusNotice {
+                            tone: Tone::Error,
+                            message: format!("Managed app upgrade failed: {err}"),
+                        };
+                    }
+                }
+                None
+            }
+
+            WorkerEvent::DriftGuardRefreshed { result } => {
+                self.store_drift_guard(result);
+                if let Some(err) = &self.drift_guard_error {
+                    self.notice = StatusNotice {
+                        tone: Tone::Error,
+                        message: format!("Drift Guard status check failed: {err}"),
+                    };
+                } else if let Some(status) = &self.drift_guard_status {
+                    self.notice = StatusNotice {
+                        tone: Tone::Ok,
+                        message: if status.enabled {
+                            if status.auto_fix {
+                                "Drift Guard is Active (Auto-Fix Opt-In).".to_owned()
+                            } else {
+                                "Drift Guard is Active (Notify-Only).".to_owned()
+                            }
+                        } else {
+                            "Drift Guard is Inactive.".to_owned()
+                        },
+                    };
+                }
+                None
+            }
+
+            WorkerEvent::DriftGuardUpdated {
+                enabled_action,
+                result,
+            } => {
+                self.store_drift_guard(result);
+                if let Some(err) = &self.drift_guard_error {
+                    self.notice = StatusNotice {
+                        tone: Tone::Error,
+                        message: format!("Drift Guard update failed: {err}"),
+                    };
+                } else if let Some(status) = &self.drift_guard_status {
+                    let msg = if enabled_action && status.enabled {
+                        if status.auto_fix {
+                            "Drift Guard enabled in Auto-Fix (Opt-In) mode.".to_owned()
+                        } else {
+                            "Drift Guard enabled in Notify-Only mode.".to_owned()
+                        }
+                    } else {
+                        "Drift Guard disabled and \\WinDust\\DriftGuard task removed.".to_owned()
+                    };
+                    self.notice = StatusNotice {
+                        tone: Tone::Ok,
+                        message: msg,
+                    };
+                }
+                None
+            }
+
+            WorkerEvent::MaintenanceFinished { task, result } => {
+                self.maintenance_running = None;
+                self.maintenance_cancel = None;
+                match result {
+                    Ok(res) => {
+                        let tone = if !res.succeeded {
+                            Tone::Error
+                        } else if res.reboot_recommended {
+                            Tone::Warn
+                        } else {
+                            Tone::Ok
+                        };
+                        let msg = if res.succeeded {
+                            format!("{} completed: {}", task.title(), res.summary)
+                        } else {
+                            format!("{} finished with error: {}", task.title(), res.summary)
+                        };
+                        self.last_maintenance_result = Some(res);
+                        self.maintenance_error = None;
+                        self.notice = StatusNotice { tone, message: msg };
+                    }
+                    Err(err) => {
+                        self.maintenance_error = Some(err.clone());
+                        self.notice = StatusNotice {
+                            tone: Tone::Warn,
+                            message: format!("{}: {err}", task.title()),
+                        };
+                    }
+                }
+                None
+            }
+
             WorkerEvent::DefaultAppsOpened { result } => {
                 self.notice = match result {
                     Ok(()) => StatusNotice {
@@ -1358,6 +1778,21 @@ impl GuiState {
             }
             Err(err) => {
                 self.doctor_error = Some(err);
+            }
+        }
+    }
+
+    fn store_drift_guard(&mut self, result: Result<DriftGuardStatus, String>) {
+        match result {
+            Ok(status) => {
+                if status.enabled {
+                    self.drift_guard_auto_fix = status.auto_fix;
+                }
+                self.drift_guard_status = Some(status);
+                self.drift_guard_error = None;
+            }
+            Err(err) => {
+                self.drift_guard_error = Some(err);
             }
         }
     }

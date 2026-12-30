@@ -118,6 +118,30 @@ pub enum JournalEntry {
         #[serde(default)]
         reason: Option<String>,
     },
+    ScheduledTaskChange {
+        task_path: String,
+        prior_enabled: bool,
+        applied_enabled: bool,
+        #[serde(default)]
+        optimization_id: String,
+    },
+    AppxRemoval {
+        #[serde(default)]
+        optimization_id: String,
+        package_name: String,
+        package_family_name: String,
+        store_id: String,
+        prior_installed: bool,
+        prior_provisioned: bool,
+    },
+    OptionalFeatureChange {
+        #[serde(default)]
+        optimization_id: String,
+        feature_name: String,
+        prior_enabled: bool,
+        applied_enabled: bool,
+        reboot_required: bool,
+    },
 }
 
 impl JournalEntry {
@@ -126,7 +150,13 @@ impl JournalEntry {
     pub const fn rollback_requires_admin(&self) -> bool {
         match self {
             Self::RegistryChange { key, .. } => matches!(key.hive, windust_winops::RegHive::Hklm),
-            Self::ServiceChange { .. } | Self::IfeoChange { .. } => true,
+            Self::ServiceChange { .. }
+            | Self::IfeoChange { .. }
+            | Self::ScheduledTaskChange { .. }
+            | Self::OptionalFeatureChange { .. } => true,
+            Self::AppxRemoval {
+                prior_provisioned, ..
+            } => *prior_provisioned,
             Self::PackageInstall { .. }
             | Self::AutostartChange { .. }
             | Self::RestorePoint { .. } => false,

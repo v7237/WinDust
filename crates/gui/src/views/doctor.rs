@@ -1,8 +1,12 @@
-use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
+use egui::{Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+use windust_winops::DriftGuardTrigger;
 
-use crate::present::describe_drift_item;
+use crate::present::{describe_drift_item, format_drift_guard_status, format_drift_guard_trigger};
 use crate::state::{GuiState, PendingConfirm};
-use crate::theme::{self, BG_BASE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone};
+use crate::theme::{
+    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+};
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
 
@@ -37,8 +41,8 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
     }
 }
 
-/// Main body for the `Doctor` view (Hero health status banner + side-by-side Expected vs Actual diff cards).
-pub fn draw(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
+/// Main body for the `Doctor` view (Hero health status banner, Drift Guard card, and Expected vs Actual diff cards).
+pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     ScrollArea::vertical()
         .id_salt("doctor_scroll")
         .auto_shrink([false, false])
@@ -106,7 +110,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
             }
 
             // Hero Health Status Banner.
-            if let Some(report) = &state.doctor_report {
+            if let Some(report) = state.doctor_report.clone() {
                 let hero_tone = if report.is_clean() {
                     Tone::Ok
                 } else {
@@ -166,6 +170,10 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
 
                 ui.add_space(12.0);
 
+                // Optional Drift Guard scheduled task card (\WinDust\DriftGuard, notify-only by default).
+                draw_drift_guard_card(ui, state, queue);
+                ui.add_space(12.0);
+
                 if report.items.is_empty() {
                     theme::card_frame().show(ui, |ui| {
                         ui.label(
@@ -212,6 +220,8 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
                     }
                 }
             } else {
+                draw_drift_guard_card(ui, state, queue);
+                ui.add_space(10.0);
                 theme::card_frame().show(ui, |ui| {
                     ui.label(
                         RichText::new("No doctor report yet. Click Scan Drift.")
@@ -220,6 +230,139 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
                 });
             }
         });
+}
+
+fn draw_drift_guard_card(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
+    let busy = state.is_busy();
+    let (status_label, status_tone) = format_drift_guard_status(state.drift_guard_status.as_ref());
+    let is_enabled = state.drift_guard_status.as_ref().is_some_and(|s| s.enabled);
+
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("DRIFT GUARD")
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            theme::pill_badge(ui, status_label, status_tone);
+            theme::pill_badge(ui, windust_core::DRIFT_GUARD_TASK_PATH, Tone::Neutral);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::micro_button(ui, "Refresh Status", false, !busy).clicked() {
+                    queue.push(QueuedCmd::new(
+                        "Checking Drift Guard...",
+                        WorkerCmd::RefreshDriftGuard,
+                    ));
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Optional lightweight scheduled task under \\WinDust\\DriftGuard that runs 'windust doctor' after Logon or Windows Update (Event ID 19). Operates in Notify-Only diagnostic mode by default.",
+            )
+            .size(11.5)
+            .color(TEXT_SECONDARY),
+        );
+
+        if let Some(err) = &state.drift_guard_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(11.5).color(Tone::Error.fg()));
+        }
+
+        ui.add_space(8.0);
+        theme::hairline_divider(ui);
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Trigger:")
+                    .size(11.8)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            for trigger in [
+                DriftGuardTrigger::Logon,
+                DriftGuardTrigger::WindowsUpdate,
+                DriftGuardTrigger::Both,
+            ] {
+                let active = state.drift_guard_trigger == trigger;
+                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
+                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
+                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                if ui
+                    .add_enabled(
+                        !busy,
+                        Button::new(
+                            RichText::new(format_drift_guard_trigger(trigger))
+                                .size(11.2)
+                                .color(text),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .corner_radius(CornerRadius::same(5)),
+                    )
+                    .clicked()
+                {
+                    state.drift_guard_trigger = trigger;
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Auto-Fix (Opt-In):")
+                    .size(11.8)
+                    .color(if state.drift_guard_auto_fix {
+                        Tone::Warn.fg()
+                    } else {
+                        TEXT_SECONDARY
+                    })
+                    .strong(),
+            );
+            theme::toggle_switch(ui, &mut state.drift_guard_auto_fix, !busy);
+            if state.drift_guard_auto_fix {
+                theme::pill_badge(ui, "MUTATES ON DRIFT", Tone::Warn);
+            } else {
+                theme::pill_badge(ui, "NOTIFY-ONLY DEFAULT", Tone::Ok);
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            let enable_label = if is_enabled {
+                "Update Drift Guard"
+            } else {
+                "Enable Drift Guard"
+            };
+            if theme::primary_button(ui, enable_label, !busy).clicked() {
+                let config = state.drift_guard_config();
+                queue.push(QueuedCmd::new(
+                    "Configuring Drift Guard...",
+                    WorkerCmd::EnableDriftGuard { config },
+                ));
+            }
+            if theme::secondary_button(ui, "Disable", !busy && is_enabled).clicked() {
+                queue.push(QueuedCmd::new(
+                    "Disabling Drift Guard...",
+                    WorkerCmd::DisableDriftGuard,
+                ));
+            }
+            if let Some(status) = &state.drift_guard_status {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Report: {}", status.last_report_path.display()))
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            }
+        });
+    });
 }
 
 fn diff_value_box(ui: &mut Ui, label: &str, value: &str, tone: Tone) {

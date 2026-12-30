@@ -10,7 +10,8 @@ use windust_core::{
     PreflightReport, RollbackTarget, SessionSummary, StatusReport, WinDustPaths,
 };
 use windust_winops::{
-    InstallProbe, OptimizationSafety, SystemBackend, all_optimizations, optimization_ids_for_tweak,
+    InstallProbe, OptimizationSafety, OptimizationTier, SystemBackend, all_optimizations,
+    optimization_ids_for_tweak,
 };
 
 use crate::commands::format_tier_badge;
@@ -67,6 +68,7 @@ pub enum CatalogRow {
         title: &'static str,
         description: &'static str,
         safety: OptimizationSafety,
+        tier: OptimizationTier,
         requires_admin: bool,
     },
     App {
@@ -97,6 +99,7 @@ pub struct TuiApp<'a> {
 
     // Tab 2: Plan & Apply
     pub skip_restore_point: bool,
+    pub allow_tier1: bool,
     pub current_plan: Option<ExecutionPlan>,
     pub plan_error: Option<String>,
     pub current_preflight: PreflightReport,
@@ -141,6 +144,7 @@ impl<'a> TuiApp<'a> {
             catalog_rows: Vec::new(),
             catalog_cursor: 0,
             skip_restore_point: false,
+            allow_tier1: false,
             current_plan: None,
             plan_error: None,
             current_preflight: initial_preflight,
@@ -208,6 +212,7 @@ impl<'a> TuiApp<'a> {
                 title: opt.title,
                 description: opt.description,
                 safety: opt.safety,
+                tier: opt.tier(),
                 requires_admin: opt.requires_admin(),
             });
         }
@@ -264,6 +269,7 @@ impl<'a> TuiApp<'a> {
         let source = self.build_plan_source();
         let opts = PlanOptions {
             skip_restore_point: self.skip_restore_point,
+            allow_tier1: self.allow_tier1,
         };
         match self.engine.plan(&source, &opts) {
             Ok(plan) => {
@@ -488,6 +494,14 @@ impl<'a> TuiApp<'a> {
                 self.status_message = format!(
                     "Skip restore point: {}",
                     if self.skip_restore_point { "ON" } else { "OFF" }
+                );
+            }
+            KeyCode::Char('t') => {
+                self.allow_tier1 = !self.allow_tier1;
+                self.refresh_plan();
+                self.status_message = format!(
+                    "Allow Tier 1 (Appx / Optional Features): {}",
+                    if self.allow_tier1 { "ON" } else { "OFF" }
                 );
             }
             KeyCode::Char('d') => {

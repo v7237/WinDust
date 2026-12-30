@@ -1,10 +1,11 @@
 use windust_catalog::{AppEntry, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftItem, LiveItemState, PlanStep, ResolvedProvider, SessionKind, SessionStatus,
+    CheckSeverity, DriftGuardStatus, DriftItem, LiveItemState, PlanStep, ResolvedProvider,
+    SessionKind, SessionStatus, UpgradeStatus,
 };
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptimizationItem, OptimizationSafety, RegHive, RegValue,
-    ServiceStartType,
+    DriftGuardTrigger, InstallProbe, OptimizationAction, OptimizationItem, OptimizationSafety,
+    OptimizationTier, RegHive, RegValue, ServiceStartType, WINDOWS_UPDATE_POLICY_PATH,
 };
 
 use crate::theme::Tone;
@@ -15,6 +16,54 @@ pub const fn format_safety(safety: OptimizationSafety) -> (&'static str, Tone) {
         OptimizationSafety::Safe => ("SAFE", Tone::Ok),
         OptimizationSafety::OptIn => ("OPT-IN", Tone::Warn),
     }
+}
+
+#[must_use]
+pub const fn format_optimization_tier(tier: OptimizationTier) -> (&'static str, Tone) {
+    match tier {
+        OptimizationTier::Tier0 => ("TIER 0", Tone::Ok),
+        OptimizationTier::Tier1 => ("TIER 1", Tone::Warn),
+    }
+}
+
+#[must_use]
+pub const fn format_upgrade_status(status: &UpgradeStatus) -> (&'static str, Tone) {
+    match status {
+        UpgradeStatus::UpToDate => ("UP TO DATE", Tone::Ok),
+        UpgradeStatus::Upgraded => ("UPGRADED", Tone::Accent),
+        UpgradeStatus::WouldUpgrade => ("WOULD UPGRADE", Tone::Warn),
+        UpgradeStatus::SkippedPreexisting => ("PREEXISTING", Tone::Neutral),
+        UpgradeStatus::Failed(_) => ("FAILED", Tone::Error),
+    }
+}
+
+#[must_use]
+pub const fn format_drift_guard_trigger(trigger: DriftGuardTrigger) -> &'static str {
+    match trigger {
+        DriftGuardTrigger::Logon => "Logon",
+        DriftGuardTrigger::WindowsUpdate => "Windows Update",
+        DriftGuardTrigger::Both => "Both",
+    }
+}
+
+#[must_use]
+pub const fn format_drift_guard_status(status: Option<&DriftGuardStatus>) -> (&'static str, Tone) {
+    match status {
+        Some(s) if s.enabled && s.auto_fix => ("Active (Auto-Fix Opt-In)", Tone::Warn),
+        Some(s) if s.enabled => ("Active (Notify-Only)", Tone::Ok),
+        Some(_) => ("Inactive", Tone::Neutral),
+        None => ("Unknown", Tone::Neutral),
+    }
+}
+
+/// Returns `true` if `opt_id` requires Windows 11 Pro, Enterprise, or Education (gated on Home).
+/// Note: `feature_wsl2` is intentionally NOT gated and remains selectable on Windows 11 Home.
+#[must_use]
+pub fn is_home_gated_optimization(opt_id: &str) -> bool {
+    matches!(
+        opt_id,
+        "wu_security_only_wufb" | "feature_windows_sandbox" | "feature_hyper_v"
+    )
 }
 
 #[must_use]
@@ -195,6 +244,68 @@ pub fn describe_optimization_details(item: &OptimizationItem) -> Vec<String> {
             }
             lines
         }
+        OptimizationAction::ScheduledTask {
+            task_path,
+            desired_enabled,
+        } => vec![
+            format!(
+                "Scheduled Task '{task_path}' -> enabled={}",
+                if *desired_enabled { "true" } else { "false" }
+            ),
+            "Non-destructive: system task is never deleted; prior_enabled is saved in WAL."
+                .to_owned(),
+        ],
+        OptimizationAction::WufbSecurityOnly {
+            defer_feature_days,
+            defer_quality_days,
+        } => vec![
+            format!(r#"HKLM\{WINDOWS_UPDATE_POLICY_PATH}\ProductVersion = REG_SZ("Windows 11")"#),
+            format!(r#"HKLM\{WINDOWS_UPDATE_POLICY_PATH}\TargetReleaseVersion = REG_DWORD(1)"#),
+            format!(
+                r#"HKLM\{WINDOWS_UPDATE_POLICY_PATH}\TargetReleaseVersionInfo = <installed DisplayVersion>"#
+            ),
+            format!(
+                r#"HKLM\{WINDOWS_UPDATE_POLICY_PATH}\DeferFeatureUpdatesPeriodInDays = REG_DWORD({defer_feature_days})"#
+            ),
+            format!(
+                r#"HKLM\{WINDOWS_UPDATE_POLICY_PATH}\DeferQualityUpdatesPeriodInDays = REG_DWORD({defer_quality_days})"#
+            ),
+            "Security updates remain enabled; Windows Update is never disabled. Requires Windows 11 Pro/Enterprise/Education."
+                .to_owned(),
+        ],
+        OptimizationAction::AppxDebloat {
+            package_name,
+            package_family_name,
+            store_id,
+            remove_provisioned,
+        } => vec![
+            format!("Package: {package_name}"),
+            format!("PackageFamilyName: {package_family_name}"),
+            format!("StoreId: {store_id}"),
+            format!(
+                "Remove provisioned package: {}",
+                if *remove_provisioned { "yes" } else { "no" }
+            ),
+            format!(
+                "Tier 1 rollback note: restores online via Microsoft Store / WinGet (store_id={store_id}); requires internet access."
+            ),
+        ],
+        OptimizationAction::OptionalFeature {
+            feature_names,
+            desired_enabled,
+        } => vec![
+            format!(
+                "DISM Optional Feature(s): {} -> {} (/NoRestart)",
+                feature_names.join(", "),
+                if *desired_enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }
+            ),
+            "Tier 1 reboot note: a Windows restart may be required to finalize optional feature changes."
+                .to_owned(),
+        ],
     }
 }
 
@@ -206,6 +317,9 @@ pub const fn plan_step_group(step: &PlanStep) -> &'static str {
         PlanStep::InstallApp { .. } => "APPLICATIONS",
         PlanStep::ApplyIfeo { .. } | PlanStep::ConfigureService { .. } => "SERVICES & INTEGRATIONS",
         PlanStep::ApplyOptimization { .. } => "SYSTEM OPTIMIZATIONS",
+        PlanStep::ConfigureScheduledTask { .. } => "SCHEDULED TELEMETRY TASKS",
+        PlanStep::RemoveAppxPackage { .. } => "TIER 1: APPX BLOATWARE REMOVAL",
+        PlanStep::ConfigureOptionalFeature { .. } => "TIER 1: WINDOWS OPTIONAL FEATURES",
         PlanStep::ConfigureAutostart { .. } => "AUTOSTART",
     }
 }
@@ -267,6 +381,49 @@ pub fn describe_plan_step(step: &PlanStep) -> (String, String) {
                 "{} | {optimization_id} ({} registry value(s))",
                 category.title(),
                 entries.len()
+            ),
+        ),
+        PlanStep::ConfigureScheduledTask {
+            optimization_id,
+            title,
+            task_path,
+            desired_enabled,
+        } => (
+            title.clone(),
+            format!(
+                "{optimization_id} | task={task_path}, enabled={}",
+                if *desired_enabled { "true" } else { "false" }
+            ),
+        ),
+        PlanStep::RemoveAppxPackage {
+            optimization_id,
+            title,
+            package_family_name,
+            store_id,
+            remove_provisioned,
+            ..
+        } => (
+            title.clone(),
+            format!(
+                "{optimization_id} | PFN={package_family_name} | StoreId={store_id} | provisioned={} (online Store/WinGet restore)",
+                if *remove_provisioned { "yes" } else { "no" }
+            ),
+        ),
+        PlanStep::ConfigureOptionalFeature {
+            optimization_id,
+            title,
+            feature_names,
+            desired_enabled,
+        } => (
+            title.clone(),
+            format!(
+                "{optimization_id} | features={} -> {} (reboot may be required)",
+                feature_names.join(", "),
+                if *desired_enabled {
+                    "Enable"
+                } else {
+                    "Disable"
+                }
             ),
         ),
         PlanStep::ConfigureAutostart {
@@ -364,6 +521,55 @@ pub fn describe_drift_item(item: &DriftItem) -> (&'static str, String, String, S
             format!("Managed application '{app_id}' ({provider})"),
             "Installed".to_owned(),
             "Missing".to_owned(),
+        ),
+        DriftItem::ScheduledTask {
+            task_path,
+            expected_enabled,
+            actual_enabled,
+            ..
+        } => (
+            "TASK",
+            format!("Scheduled Task '{task_path}'"),
+            if *expected_enabled {
+                "Enabled".to_owned()
+            } else {
+                "Disabled".to_owned()
+            },
+            if *actual_enabled {
+                "Enabled".to_owned()
+            } else {
+                "Disabled".to_owned()
+            },
+        ),
+        DriftItem::AppxPackage {
+            package_name,
+            package_family_name,
+            store_id,
+            ..
+        } => (
+            "APPX",
+            format!("Appx Package '{package_name}' ({package_family_name}, StoreId={store_id})"),
+            "Removed".to_owned(),
+            "Installed".to_owned(),
+        ),
+        DriftItem::OptionalFeature {
+            feature_name,
+            expected_enabled,
+            actual_enabled,
+            ..
+        } => (
+            "FEATURE",
+            format!("Windows Optional Feature '{feature_name}'"),
+            if *expected_enabled {
+                "Enabled".to_owned()
+            } else {
+                "Disabled".to_owned()
+            },
+            if *actual_enabled {
+                "Enabled".to_owned()
+            } else {
+                "Disabled".to_owned()
+            },
         ),
     }
 }

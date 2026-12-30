@@ -1,19 +1,22 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use windust_catalog::{AppCategory, AppEntry, Catalog, CatalogTrustState, Tier, WinGetSource};
 use windust_winops::{
-    InstallProbe, InstalledArtifact, RegValue, RestorePointOutcome, SystemBackend,
-    format_command_line,
+    InstallProbe, InstalledArtifact, MaintenanceLogEvent, MaintenanceResult, MaintenanceTaskId,
+    OptionalFeatureState, RegValue, RestorePointOutcome, SystemBackend, format_command_line,
     ifeo::{format_ifeo_debugger_value, ifeo_debugger_key},
 };
 
 use crate::doctor::{DoctorFixReport, DoctorReport};
+use crate::drift_guard::{disable_drift_guard, enable_drift_guard, query_drift_guard_status};
 use crate::error::CoreError;
 use crate::journal::{JournalEntry, JournalSession, JournalStore};
 use crate::live_state::LiveStateSnapshot;
+use crate::maintenance::{list_maintenance_tasks, run_maintenance_task};
 use crate::paths::WinDustPaths;
 use crate::planner::{
     ExecutionPlan, PlanOptions, PlanSource, PlanStep, build_plan, probe_app_across_providers,
@@ -22,6 +25,10 @@ use crate::prefetch::prefetch_plan_artifacts;
 use crate::preflight::{
     DEFAULT_MIN_FREE_DISK_BYTES, PreflightOptions, PreflightReport, run_preflight,
     uac_blocking_report,
+};
+use crate::upgrade::upgrade_managed_apps;
+use crate::v03_contracts::{
+    DriftGuardConfig, DriftGuardStatus, MaintenanceTaskInfo, UpgradeOptions, UpgradeReport,
 };
 use crate::{RollbackTarget, SessionKind, SessionStatus};
 
@@ -560,6 +567,52 @@ impl<'a> Engine<'a> {
         crate::ps1_export::export_plan_to_powershell(plan, self.catalog)
     }
 
+    /// Queries the status of the optional `\WinDust\DriftGuard` scheduled task (read-only).
+    pub fn drift_guard_status(&self) -> Result<DriftGuardStatus, CoreError> {
+        query_drift_guard_status(self.backend, &self.paths)
+    }
+
+    /// Enables or updates `\WinDust\DriftGuard` (defaults to notify/diagnostic-only; `--auto-fix` opt-in).
+    pub fn enable_drift_guard(
+        &self,
+        windust_exe: &Path,
+        config: &DriftGuardConfig,
+    ) -> Result<DriftGuardStatus, CoreError> {
+        enable_drift_guard(self.backend, &self.paths, windust_exe, config)
+    }
+
+    /// Disables and deletes `\WinDust\DriftGuard`.
+    pub fn disable_drift_guard(&self) -> Result<DriftGuardStatus, CoreError> {
+        disable_drift_guard(self.backend, &self.paths)
+    }
+
+    /// Inspects and upgrades ONLY WinDust-managed applications (never mutating preexisting apps).
+    pub fn upgrade_managed_apps(
+        &self,
+        catalog_trust: CatalogTrustState,
+        options: &UpgradeOptions,
+    ) -> Result<UpgradeReport, CoreError> {
+        upgrade_managed_apps(self, catalog_trust, options)
+    }
+
+    /// Returns metadata for all curated 1-click maintenance tasks.
+    #[must_use]
+    pub fn maintenance_tasks() -> Vec<MaintenanceTaskInfo> {
+        list_maintenance_tasks()
+    }
+
+    /// Runs a curated 1-click maintenance task with granular UAC enforcement, optional `dry_run`,
+    /// cooperative cancellation, and live log streaming.
+    pub fn run_maintenance_task(
+        &self,
+        task: MaintenanceTaskId,
+        dry_run: bool,
+        cancel: &AtomicBool,
+        on_log: &mut dyn FnMut(MaintenanceLogEvent),
+    ) -> Result<MaintenanceResult, CoreError> {
+        run_maintenance_task(self.backend, task, dry_run, cancel, on_log)
+    }
+
     fn execute_step(
         &self,
         step: &PlanStep,
@@ -763,6 +816,113 @@ impl<'a> Engine<'a> {
                     self.backend
                         .registry()
                         .write_value(&policy.key, &policy.desired)?;
+                }
+                Ok(())
+            }
+
+            PlanStep::ConfigureScheduledTask {
+                optimization_id,
+                task_path,
+                desired_enabled,
+                ..
+            } => {
+                let state = self.backend.tasks().query_task(task_path)?;
+                if !state.exists {
+                    session.warnings.push(format!(
+                        "Task '{task_path}' not present on this Windows build; skipped"
+                    ));
+                    self.journal.save_atomic(session)?;
+                    return Ok(());
+                }
+
+                session.entries.push(JournalEntry::ScheduledTaskChange {
+                    task_path: task_path.clone(),
+                    prior_enabled: state.enabled,
+                    applied_enabled: *desired_enabled,
+                    optimization_id: optimization_id.clone(),
+                });
+                self.journal.save_atomic(session)?;
+
+                self.backend
+                    .tasks()
+                    .set_task_enabled(task_path, *desired_enabled)?;
+                Ok(())
+            }
+
+            PlanStep::RemoveAppxPackage {
+                optimization_id,
+                package_name,
+                package_family_name,
+                store_id,
+                remove_provisioned,
+                ..
+            } => {
+                let state = self.backend.appx().query_appx(package_name)?;
+                session.entries.push(JournalEntry::AppxRemoval {
+                    optimization_id: optimization_id.clone(),
+                    package_name: package_name.clone(),
+                    package_family_name: package_family_name.clone(),
+                    store_id: store_id.clone(),
+                    prior_installed: state.installed_for_user,
+                    prior_provisioned: state.provisioned,
+                });
+                session.warnings.push(format!(
+                    "Tier 1 Appx '{package_name}' ({package_family_name}, StoreId {store_id}): rollback requires online Microsoft Store / WinGet access"
+                ));
+                self.journal.save_atomic(session)?;
+
+                if state.is_present() {
+                    self.backend
+                        .appx()
+                        .remove_appx(package_name, *remove_provisioned)?;
+                }
+                Ok(())
+            }
+
+            PlanStep::ConfigureOptionalFeature {
+                optimization_id,
+                feature_names,
+                desired_enabled,
+                ..
+            } => {
+                for feature_name in feature_names {
+                    let prior_state = self
+                        .backend
+                        .optional_features()
+                        .query_feature(feature_name)?;
+                    if prior_state == OptionalFeatureState::NotAvailable {
+                        session.warnings.push(format!(
+                            "Optional feature '{feature_name}' is not available on this Windows edition/build; skipped"
+                        ));
+                        self.journal.save_atomic(session)?;
+                        continue;
+                    }
+                    let prior_enabled = prior_state.is_enabled_or_pending();
+                    session.entries.push(JournalEntry::OptionalFeatureChange {
+                        optimization_id: optimization_id.clone(),
+                        feature_name: feature_name.clone(),
+                        prior_enabled,
+                        applied_enabled: *desired_enabled,
+                        reboot_required: false,
+                    });
+                    self.journal.save_atomic(session)?;
+
+                    let outcome = self
+                        .backend
+                        .optional_features()
+                        .set_feature_enabled(feature_name, *desired_enabled)?;
+                    if let Some(JournalEntry::OptionalFeatureChange {
+                        reboot_required, ..
+                    }) = session.entries.last_mut()
+                    {
+                        *reboot_required = outcome.reboot_required;
+                    }
+                    if outcome.reboot_required {
+                        session.warnings.push(format!(
+                            "Optional feature '{feature_name}' requires a system reboot to complete changes"
+                        ));
+                    }
+                    self.journal.save_atomic(session)?;
                 }
                 Ok(())
             }
@@ -1010,6 +1170,81 @@ pub(crate) fn revert_single_entry(
                 skipped: true,
             });
         }
+
+        JournalEntry::ScheduledTaskChange {
+            task_path,
+            prior_enabled,
+            ..
+        } => {
+            if let Err(err) = backend.tasks().set_task_enabled(task_path, *prior_enabled) {
+                errors.push(format!(
+                    "failed to restore scheduled task '{task_path}' to enabled={prior_enabled}: {err}"
+                ));
+            } else {
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "scheduled_task".to_owned(),
+                    detail: format!("{task_path} -> enabled={prior_enabled}"),
+                    skipped: false,
+                });
+            }
+        }
+
+        JournalEntry::AppxRemoval {
+            package_name,
+            store_id,
+            prior_installed,
+            prior_provisioned,
+            ..
+        } => {
+            if !*prior_installed && !*prior_provisioned {
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "appx".to_owned(),
+                    detail: format!("skip {package_name} (was not installed before apply)"),
+                    skipped: true,
+                });
+            } else if let Err(err) = backend.appx().restore_appx_online(store_id) {
+                errors.push(format!(
+                    "failed to restore Tier 1 Appx '{package_name}' online (StoreId {store_id}): {err}"
+                ));
+            } else {
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "appx".to_owned(),
+                    detail: format!("restored {package_name} online via StoreId {store_id}"),
+                    skipped: false,
+                });
+            }
+        }
+
+        JournalEntry::OptionalFeatureChange {
+            feature_name,
+            prior_enabled,
+            ..
+        } => match backend
+            .optional_features()
+            .set_feature_enabled(feature_name, *prior_enabled)
+        {
+            Ok(outcome) => {
+                let reboot_suffix = if outcome.reboot_required {
+                    " (reboot required)"
+                } else {
+                    ""
+                };
+                actions.push(RollbackActionSummary {
+                    session_id: session_id.to_owned(),
+                    kind: "optional_feature".to_owned(),
+                    detail: format!("{feature_name} -> enabled={prior_enabled}{reboot_suffix}"),
+                    skipped: false,
+                });
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "failed to restore optional feature '{feature_name}' to enabled={prior_enabled}: {err}"
+                ));
+            }
+        },
     }
 }
 
@@ -1117,6 +1352,51 @@ fn describe_rollback_entry(
                 kind: "restore_point".to_owned(),
                 detail: format!("preserve restore point record ({description})"),
                 skipped: true,
+            },
+            None,
+        ),
+        JournalEntry::ScheduledTaskChange {
+            task_path,
+            prior_enabled,
+            ..
+        } => (
+            RollbackActionSummary {
+                session_id: session_id.to_owned(),
+                kind: "scheduled_task".to_owned(),
+                detail: format!("{task_path} -> enabled={prior_enabled}"),
+                skipped: false,
+            },
+            None,
+        ),
+        JournalEntry::AppxRemoval {
+            package_name,
+            store_id,
+            prior_installed,
+            prior_provisioned,
+            ..
+        } => (
+            RollbackActionSummary {
+                session_id: session_id.to_owned(),
+                kind: "appx".to_owned(),
+                detail: if !*prior_installed && !*prior_provisioned {
+                    format!("skip {package_name} (not installed before apply)")
+                } else {
+                    format!("restore {package_name} online via StoreId {store_id}")
+                },
+                skipped: !*prior_installed && !*prior_provisioned,
+            },
+            None,
+        ),
+        JournalEntry::OptionalFeatureChange {
+            feature_name,
+            prior_enabled,
+            ..
+        } => (
+            RollbackActionSummary {
+                session_id: session_id.to_owned(),
+                kind: "optional_feature".to_owned(),
+                detail: format!("{feature_name} -> enabled={prior_enabled}"),
+                skipped: false,
             },
             None,
         ),

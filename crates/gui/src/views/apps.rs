@@ -1,8 +1,10 @@
 use egui::{Align, Button, CornerRadius, Layout, RichText, ScrollArea, Stroke, TextEdit, Ui};
 use windust_catalog::{AppCategory, AppEntry};
+use windust_core::UpgradeStatus;
 
 use crate::present::{
-    format_app_sources, format_probe, format_rank_badge, format_stars, format_tier,
+    format_app_sources, format_catalog_trust, format_probe, format_rank_badge, format_stars,
+    format_tier, format_upgrade_status,
 };
 use crate::state::{AppTierFilter, GuiState};
 use crate::theme::{
@@ -15,6 +17,18 @@ use crate::worker::WorkerCmd;
 /// Header actions for the `App Replacements` view.
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let enabled = !state.is_busy();
+    if theme::secondary_button(ui, "Upgrade Managed Apps", enabled).clicked() {
+        queue.push(QueuedCmd::new(
+            "Upgrading managed apps...",
+            WorkerCmd::UpgradeApps { dry_run: false },
+        ));
+    }
+    if theme::secondary_button(ui, "Check Upgrades", enabled).clicked() {
+        queue.push(QueuedCmd::new(
+            "Checking managed app upgrades...",
+            WorkerCmd::UpgradeApps { dry_run: true },
+        ));
+    }
     if theme::secondary_button(ui, "Re-probe Installed", enabled).clicked() {
         queue.push(QueuedCmd::new("Probing apps...", WorkerCmd::ProbeAll));
     }
@@ -102,6 +116,9 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     });
 
     ui.add_space(10.0);
+
+    // Compact managed-app upgrade result panel when present.
+    draw_upgrade_result_panel(ui, state);
 
     // Grouped bottleneck sections with ranked app cards.
     ScrollArea::vertical()
@@ -197,6 +214,119 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     if selection_changed {
         queue.push(QueuedCmd::new("Updating plan...", state.refresh_plan_cmd()));
     }
+}
+
+fn draw_upgrade_result_panel(ui: &mut Ui, state: &mut GuiState) {
+    if let Some(err) = state.upgrade_error.clone() {
+        theme::banner_frame(Tone::Error).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::pill_badge(ui, "UPGRADE ERROR", Tone::Error);
+                ui.label(RichText::new(err).size(12.0).color(Tone::Error.fg()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::micro_button(ui, "Dismiss", false, true).clicked() {
+                        state.upgrade_error = None;
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        return;
+    }
+
+    let Some(report) = state.last_upgrade.clone() else {
+        return;
+    };
+
+    let has_failures = report
+        .items
+        .iter()
+        .any(|i| matches!(i.status, UpgradeStatus::Failed(_)));
+    let tone = if has_failures || !report.warnings.is_empty() {
+        Tone::Warn
+    } else {
+        Tone::Ok
+    };
+
+    theme::banner_frame(tone).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            theme::pill_badge(
+                ui,
+                if report.dry_run {
+                    "UPGRADE DRY-RUN"
+                } else {
+                    "MANAGED APP UPGRADES"
+                },
+                tone,
+            );
+            let (trust_label, trust_tone) = format_catalog_trust(&report.catalog_trust);
+            theme::pill_badge(ui, &trust_label, trust_tone);
+            ui.label(
+                RichText::new(format!("{} app(s) inspected", report.items.len()))
+                    .monospace()
+                    .size(10.8)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::micro_button(ui, "Dismiss", false, true).clicked() {
+                    state.last_upgrade = None;
+                }
+            });
+        });
+
+        for warning in &report.warnings {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(format!("Warning: {warning}"))
+                    .size(11.2)
+                    .color(Tone::Warn.fg()),
+            );
+        }
+
+        if report.items.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("No WinDust-managed applications found to upgrade.")
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            );
+        } else {
+            ui.add_space(6.0);
+            for item in &report.items {
+                let (status_label, status_tone) = format_upgrade_status(&item.status);
+                theme::row_frame(false).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        theme::pill_badge(ui, status_label, status_tone);
+                        ui.label(
+                            RichText::new(&item.app_name)
+                                .size(12.2)
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                        theme::pill_badge(ui, &item.provider, Tone::Neutral);
+                        if let (Some(curr), Some(target)) =
+                            (&item.current_version, &item.target_version)
+                        {
+                            ui.label(
+                                RichText::new(format!("{curr} -> {target}"))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if let UpgradeStatus::Failed(reason) = &item.status {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(reason).size(11.2).color(Tone::Error.fg()));
+                    }
+                });
+                ui.add_space(3.0);
+            }
+        }
+    });
+    ui.add_space(10.0);
 }
 
 fn category_chip(ui: &mut Ui, label: &str, active: bool, mut on_click: impl FnMut()) {

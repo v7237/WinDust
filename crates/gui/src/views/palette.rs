@@ -113,7 +113,7 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                                 .frame(false)
                                 .desired_width(ui.available_width() - 46.0)
                                 .hint_text(
-                                    "Jump to optimization, app, category, or replaced Windows tool...",
+                                    "Jump to optimization, Tier 1 item, app, or maintenance task...",
                                 ),
                         );
                         if state.palette.needs_focus {
@@ -171,9 +171,14 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                                             ui.horizontal(|ui| {
                                                 let kind_tone = match item.target {
                                                     PaletteTarget::Optimization { .. } => {
-                                                        Tone::Accent
+                                                        if item.badge == "TIER 1" {
+                                                            Tone::Warn
+                                                        } else {
+                                                            Tone::Accent
+                                                        }
                                                     }
                                                     PaletteTarget::App { .. } => Tone::Neutral,
+                                                    PaletteTarget::Maintenance { .. } => Tone::Ok,
                                                 };
                                                 theme::pill_badge(ui, &item.badge, kind_tone);
 
@@ -218,6 +223,24 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                                                                     ui,
                                                                     "SELECTED",
                                                                     Tone::Accent,
+                                                                );
+                                                            }
+                                                        }
+                                                        PaletteTarget::Maintenance { task } => {
+                                                            if state.maintenance_running
+                                                                == Some(*task)
+                                                            {
+                                                                theme::pill_badge(
+                                                                    ui,
+                                                                    "RUNNING",
+                                                                    Tone::Accent,
+                                                                );
+                                                            }
+                                                            if task.requires_admin() {
+                                                                theme::pill_badge(
+                                                                    ui,
+                                                                    "ADMIN",
+                                                                    Tone::Warn,
                                                                 );
                                                             }
                                                         }

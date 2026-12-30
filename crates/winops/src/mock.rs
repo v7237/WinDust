@@ -1,21 +1,28 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use windust_catalog::AppEntry;
 
-use crate::providers::github::GITHUB_PROVIDER_NAME;
+use crate::policies::{OptimizationAction, all_optimizations};
+use crate::providers::github::{
+    GITHUB_PROVIDER_NAME, PortableAppMeta, read_portable_meta, write_portable_meta,
+};
 use crate::providers::winget::WINGET_PROVIDER_NAME;
 use crate::real_windows::{ensure_quoted_run_command, stream_and_verify, validate_download_url};
 use crate::traits::{
-    AutostartOps, DownloadedFile, Downloader, InstallProbe, InstalledArtifact, MAX_DOWNLOAD_BYTES,
-    PackageProvider, PendingRebootStatus, RegHive, RegValue, RegistryKeySpec, RegistryOps,
-    RestorePointOutcome, ServiceOps, ServiceStartType, ServiceState, SystemBackend,
-    SystemInspector, WinOpsError,
+    AppxOps, AppxPackageState, AutostartOps, DownloadedFile, Downloader, InstallProbe,
+    InstalledArtifact, MAX_DOWNLOAD_BYTES, MaintenanceLogEvent, MaintenanceResult,
+    MaintenanceRunner, MaintenanceTaskId, OptionalFeatureOps, OptionalFeatureOutcome,
+    OptionalFeatureState, PackageProvider, PendingRebootStatus, RegHive, RegValue, RegistryKeySpec,
+    RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps, ServiceStartType,
+    ServiceState, SystemBackend, SystemInspector, TaskSchedulerOps, TaskState, UpgradeOutcome,
+    WinOpsError, WindowsEdition, is_windust_owned_task,
 };
 
 /// Case-insensitive normalized key for virtual Registry storage and deterministic snapshots.
@@ -93,6 +100,20 @@ pub enum MockFaultRule {
     FailPackageInstall { app_id: String, message: String },
     /// Fail when writing a specific autostart Run entry.
     FailAutostartWrite { value_name: String, message: String },
+    /// Fail when toggling a specific scheduled task.
+    FailTaskOp { task_path: String, message: String },
+    /// Fail when removing a specific Appx package.
+    FailAppxOp {
+        package_name: String,
+        message: String,
+    },
+    /// Fail when toggling a specific Windows Optional Feature.
+    FailOptionalFeatureOp {
+        feature_name: String,
+        message: String,
+    },
+    /// Fail when upgrading a specific application ID.
+    FailUpgrade { app_id: String, message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +129,9 @@ pub struct MockStateSnapshot {
     pub registry: BTreeMap<NormalizedRegKey, RegValue>,
     pub services: BTreeMap<String, ServiceState>,
     pub autostart: BTreeMap<String, String>,
+    pub tasks: BTreeMap<String, TaskState>,
+    pub appx_packages: BTreeMap<String, AppxPackageState>,
+    pub optional_features: BTreeMap<String, OptionalFeatureState>,
     pub managed_apps: BTreeMap<String, InstalledArtifact>,
     pub preexisting_apps: BTreeSet<String>,
 }
@@ -120,6 +144,8 @@ struct MockState {
     downloads: BTreeMap<String, MockDownloadBehavior>,
     preexisting_apps: BTreeSet<String>,
     winget_already_present_apps: BTreeSet<String>,
+    winget_up_to_date_apps: BTreeSet<String>,
+    upgrade_file_locks: BTreeSet<String>,
     managed_apps: BTreeMap<String, InstalledArtifact>,
     /// Apps installed by WinDust whose managed binary was externally deleted (for `doctor` drift tests).
     missing_managed_binaries: BTreeSet<String>,
@@ -128,7 +154,17 @@ struct MockState {
     /// Explicitly removed virtual paths forced to report `false` by `SystemInspector::path_exists`.
     removed_paths: BTreeSet<String>,
     windows_build: u32,
+    windows_display_version: String,
+    windows_edition: WindowsEdition,
     is_elevated: bool,
+    tasks: BTreeMap<String, TaskState>,
+    windust_tasks: BTreeMap<String, ScheduledTaskSpec>,
+    appx_packages: BTreeMap<String, AppxPackageState>,
+    appx_store_to_pkg: BTreeMap<String, String>,
+    appx_restore_calls: Vec<String>,
+    appx_offline: bool,
+    optional_features: BTreeMap<String, OptionalFeatureState>,
+    maintenance_lines: HashMap<MaintenanceTaskId, Vec<String>>,
     free_disk_bytes: u64,
     pending_reboot: PendingRebootStatus,
     winget_available: bool,
@@ -200,6 +236,52 @@ impl Default for MockState {
             },
         );
 
+        let mut tasks = BTreeMap::new();
+        let mut appx_packages = BTreeMap::new();
+        let mut appx_store_to_pkg = BTreeMap::new();
+        let mut optional_features = BTreeMap::new();
+
+        for item in all_optimizations() {
+            match &item.action {
+                OptimizationAction::ScheduledTask { task_path, .. } => {
+                    tasks.insert(
+                        task_path.to_ascii_lowercase(),
+                        TaskState {
+                            exists: true,
+                            enabled: true,
+                        },
+                    );
+                }
+                OptimizationAction::AppxDebloat {
+                    package_name,
+                    store_id,
+                    ..
+                } => {
+                    let pkg_key = package_name.to_ascii_lowercase();
+                    appx_packages.insert(
+                        pkg_key.clone(),
+                        AppxPackageState {
+                            installed_for_user: true,
+                            provisioned: true,
+                            package_full_name: Some(format!("{package_name}_1.0.0.0_x64")),
+                        },
+                    );
+                    appx_store_to_pkg.insert(store_id.to_ascii_lowercase(), pkg_key);
+                }
+                OptimizationAction::OptionalFeature { feature_names, .. } => {
+                    for feature_name in *feature_names {
+                        optional_features.insert(
+                            feature_name.to_ascii_lowercase(),
+                            OptionalFeatureState::Disabled,
+                        );
+                    }
+                }
+                OptimizationAction::Registry(_)
+                | OptimizationAction::Service { .. }
+                | OptimizationAction::WufbSecurityOnly { .. } => {}
+            }
+        }
+
         Self {
             registry: BTreeMap::new(),
             services,
@@ -207,12 +289,24 @@ impl Default for MockState {
             downloads: BTreeMap::new(),
             preexisting_apps: BTreeSet::new(),
             winget_already_present_apps: BTreeSet::new(),
+            winget_up_to_date_apps: BTreeSet::new(),
+            upgrade_file_locks: BTreeSet::new(),
             managed_apps: BTreeMap::new(),
             missing_managed_binaries: BTreeSet::new(),
             existing_paths: BTreeSet::new(),
             removed_paths: BTreeSet::new(),
             windows_build: 22631,
+            windows_display_version: "25H2".to_owned(),
+            windows_edition: WindowsEdition::Pro,
             is_elevated: true,
+            tasks,
+            windust_tasks: BTreeMap::new(),
+            appx_packages,
+            appx_store_to_pkg,
+            appx_restore_calls: Vec::new(),
+            appx_offline: false,
+            optional_features,
+            maintenance_lines: HashMap::new(),
             free_disk_bytes: 50 * 1024 * 1024 * 1024,
             pending_reboot: PendingRebootStatus::none(),
             winget_available: true,
@@ -487,6 +581,24 @@ impl SystemInspector for MockInspector {
             .windows_build)
     }
 
+    fn windows_display_version(&self) -> Result<String, WinOpsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .windows_display_version
+            .clone())
+    }
+
+    fn windows_edition(&self) -> Result<WindowsEdition, WinOpsError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("mock state poisoned")
+            .windows_edition
+            .clone())
+    }
+
     fn is_elevated(&self) -> Result<bool, WinOpsError> {
         Ok(self.state.lock().expect("mock state poisoned").is_elevated)
     }
@@ -665,6 +777,64 @@ impl PackageProvider for MockWinGetProvider {
         guard.managed_apps.remove(&app.id);
         Ok(())
     }
+
+    fn upgrade(
+        &self,
+        app: &AppEntry,
+        _apps_root: &Path,
+        _staged_artifact: Option<&DownloadedFile>,
+    ) -> Result<UpgradeOutcome, WinOpsError> {
+        let Some(winget) = app.winget.as_ref() else {
+            return Err(WinOpsError::Other(format!(
+                "app '{}' has no winget source",
+                app.id
+            )));
+        };
+
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        if !guard.winget_available {
+            return Err(WinOpsError::ProviderUnavailable(
+                WINGET_PROVIDER_NAME.to_owned(),
+            ));
+        }
+
+        if guard.upgrade_file_locks.contains(&app.id) {
+            return Err(WinOpsError::FileLocked(format!(
+                "cannot upgrade '{}': application is currently running; please close the running application and retry",
+                app.id
+            )));
+        }
+
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailUpgrade { app_id, message } if app_id == &app.id => {
+                Some(message.clone())
+            }
+            _ => None,
+        })?;
+
+        if guard.winget_up_to_date_apps.contains(&app.id) {
+            return Ok(UpgradeOutcome::AlreadyUpToDate);
+        }
+
+        let artifact = InstalledArtifact {
+            provider: WINGET_PROVIDER_NAME.to_owned(),
+            winget_id: Some(winget.id.clone()),
+            install_dir: None,
+            executable_path: None,
+            already_present_at_install_time: false,
+        };
+        guard.managed_apps.insert(app.id.clone(), artifact.clone());
+
+        Ok(UpgradeOutcome::Upgraded {
+            previous_version: None,
+            new_version: None,
+            artifact,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -754,10 +924,18 @@ impl PackageProvider for MockGitHubProvider {
         let install_dir = apps_root.join(&app.id);
         let executable_path = install_dir.join(&gh.executable);
 
-        // Best-effort create a stub file in temp `apps_root` so filesystem checks succeed if used.
+        // Best-effort create a stub file and `.windust-meta.json` in temp `apps_root`.
         if let Some(parent) = executable_path.parent() {
             let _ = fs::create_dir_all(parent);
             let _ = fs::write(&executable_path, b"mock-portable-binary");
+            let _ = write_portable_meta(
+                &install_dir,
+                &PortableAppMeta {
+                    app_id: app.id.clone(),
+                    tag: gh.tag.clone(),
+                    sha256: gh.sha256.to_ascii_lowercase(),
+                },
+            );
         }
 
         let norm_exe = normalize_virtual_path(&executable_path);
@@ -790,6 +968,335 @@ impl PackageProvider for MockGitHubProvider {
         guard.missing_managed_binaries.remove(&app.id);
         Ok(())
     }
+
+    fn upgrade(
+        &self,
+        app: &AppEntry,
+        apps_root: &Path,
+        staged_artifact: Option<&DownloadedFile>,
+    ) -> Result<UpgradeOutcome, WinOpsError> {
+        let Some(gh) = app.github_release.as_ref() else {
+            return Err(WinOpsError::Other(format!(
+                "app '{}' has no github_release source",
+                app.id
+            )));
+        };
+
+        let staged = staged_artifact.ok_or_else(|| {
+            WinOpsError::Other(format!(
+                "missing staged artifact for github_release upgrade '{}'",
+                app.id
+            ))
+        })?;
+
+        let expected_sha = gh.sha256.to_ascii_lowercase();
+        if !staged.sha256.eq_ignore_ascii_case(&expected_sha) {
+            return Err(WinOpsError::Sha256Mismatch {
+                expected: expected_sha,
+                actual: staged.sha256.to_ascii_lowercase(),
+            });
+        }
+
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        if guard.upgrade_file_locks.contains(&app.id) {
+            return Err(WinOpsError::FileLocked(format!(
+                "cannot replace '{}': executable is currently in use; please close the running application and retry",
+                app.id
+            )));
+        }
+
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailUpgrade { app_id, message } if app_id == &app.id => {
+                Some(message.clone())
+            }
+            _ => None,
+        })?;
+
+        let install_dir = apps_root.join(&app.id);
+        let executable_path = install_dir.join(&gh.executable);
+        let existing_meta = read_portable_meta(&install_dir).ok().flatten();
+        if let Some(meta) = existing_meta.as_ref()
+            && meta.sha256.eq_ignore_ascii_case(&expected_sha)
+            && meta.tag == gh.tag
+        {
+            return Ok(UpgradeOutcome::AlreadyUpToDate);
+        }
+        let previous_version = existing_meta.map(|m| m.tag);
+
+        if let Some(parent) = executable_path.parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::write(&executable_path, format!("mock-portable-{}", gh.tag));
+            let _ = write_portable_meta(
+                &install_dir,
+                &PortableAppMeta {
+                    app_id: app.id.clone(),
+                    tag: gh.tag.clone(),
+                    sha256: expected_sha,
+                },
+            );
+        }
+
+        let norm_exe = normalize_virtual_path(&executable_path);
+        let artifact = InstalledArtifact {
+            provider: GITHUB_PROVIDER_NAME.to_owned(),
+            winget_id: None,
+            install_dir: Some(install_dir),
+            executable_path: Some(executable_path),
+            already_present_at_install_time: false,
+        };
+
+        guard.removed_paths.remove(&norm_exe);
+        guard.missing_managed_binaries.remove(&app.id);
+        guard.managed_apps.insert(app.id.clone(), artifact.clone());
+
+        Ok(UpgradeOutcome::Upgraded {
+            previous_version,
+            new_version: Some(gh.tag.clone()),
+            artifact,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockTasks {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl TaskSchedulerOps for MockTasks {
+    fn query_task(&self, task_path: &str) -> Result<TaskState, WinOpsError> {
+        let key = task_path.to_ascii_lowercase();
+        let guard = self.state.lock().expect("mock state poisoned");
+        Ok(guard
+            .tasks
+            .get(&key)
+            .copied()
+            .unwrap_or_else(TaskState::not_present))
+    }
+
+    fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<(), WinOpsError> {
+        let key = task_path.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailTaskOp {
+                task_path: target,
+                message,
+            } if target.eq_ignore_ascii_case(task_path) => Some(message.clone()),
+            _ => None,
+        })?;
+        let entry = guard.tasks.get_mut(&key).ok_or_else(|| {
+            WinOpsError::ScheduledTask(format!("scheduled task '{task_path}' not found"))
+        })?;
+        entry.enabled = enabled;
+        Ok(())
+    }
+
+    fn create_or_update_windust_task(&self, spec: &ScheduledTaskSpec) -> Result<(), WinOpsError> {
+        if !is_windust_owned_task(&spec.task_path) {
+            return Err(WinOpsError::TaskNamespaceViolation(spec.task_path.clone()));
+        }
+        let key = spec.task_path.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.windust_tasks.insert(key.clone(), spec.clone());
+        guard.tasks.insert(
+            key,
+            TaskState {
+                exists: true,
+                enabled: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn delete_windust_task(&self, task_path: &str) -> Result<(), WinOpsError> {
+        if !is_windust_owned_task(task_path) {
+            return Err(WinOpsError::TaskNamespaceViolation(task_path.to_owned()));
+        }
+        let key = task_path.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.windust_tasks.remove(&key);
+        guard.tasks.remove(&key);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockAppx {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl AppxOps for MockAppx {
+    fn query_appx(&self, package_name: &str) -> Result<AppxPackageState, WinOpsError> {
+        let key = package_name.to_ascii_lowercase();
+        let guard = self.state.lock().expect("mock state poisoned");
+        Ok(guard
+            .appx_packages
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(AppxPackageState::absent))
+    }
+
+    fn remove_appx(&self, package_name: &str, remove_provisioned: bool) -> Result<(), WinOpsError> {
+        let key = package_name.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailAppxOp {
+                package_name: target,
+                message,
+            } if target.eq_ignore_ascii_case(package_name) => Some(message.clone()),
+            _ => None,
+        })?;
+        if let Some(pkg) = guard.appx_packages.get_mut(&key) {
+            pkg.installed_for_user = false;
+            if remove_provisioned {
+                pkg.provisioned = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_appx_online(&self, store_id: &str) -> Result<(), WinOpsError> {
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.appx_restore_calls.push(store_id.to_owned());
+        if guard.appx_offline {
+            return Err(WinOpsError::Appx(format!(
+                "cannot restore Microsoft Store package '{store_id}' while offline"
+            )));
+        }
+        let store_key = store_id.to_ascii_lowercase();
+        let pkg_key = guard
+            .appx_store_to_pkg
+            .get(&store_key)
+            .cloned()
+            .unwrap_or(store_key);
+        guard.appx_packages.insert(
+            pkg_key,
+            AppxPackageState {
+                installed_for_user: true,
+                provisioned: false,
+                package_full_name: Some(format!("restored:{store_id}")),
+            },
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockOptionalFeatures {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl OptionalFeatureOps for MockOptionalFeatures {
+    fn query_feature(&self, feature_name: &str) -> Result<OptionalFeatureState, WinOpsError> {
+        let key = feature_name.to_ascii_lowercase();
+        let guard = self.state.lock().expect("mock state poisoned");
+        Ok(guard
+            .optional_features
+            .get(&key)
+            .copied()
+            .unwrap_or(OptionalFeatureState::Disabled))
+    }
+
+    fn set_feature_enabled(
+        &self,
+        feature_name: &str,
+        enabled: bool,
+    ) -> Result<OptionalFeatureOutcome, WinOpsError> {
+        let key = feature_name.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.check_mutation_fault(|rule, count| match rule {
+            MockFaultRule::FailOnMutationCount {
+                target_count,
+                message,
+            } if *target_count == count => Some(message.clone()),
+            MockFaultRule::FailOptionalFeatureOp {
+                feature_name: target,
+                message,
+            } if target.eq_ignore_ascii_case(feature_name) => Some(message.clone()),
+            _ => None,
+        })?;
+        let prev = guard
+            .optional_features
+            .get(&key)
+            .copied()
+            .unwrap_or(OptionalFeatureState::Disabled);
+        let desired = if enabled {
+            OptionalFeatureState::Enabled
+        } else {
+            OptionalFeatureState::Disabled
+        };
+        let changed = prev != desired;
+        guard.optional_features.insert(key, desired);
+        Ok(OptionalFeatureOutcome {
+            changed,
+            reboot_required: changed,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockMaintenance {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl MaintenanceRunner for MockMaintenance {
+    fn run_maintenance(
+        &self,
+        task: MaintenanceTaskId,
+        cancel: &AtomicBool,
+        on_log: &mut dyn FnMut(MaintenanceLogEvent),
+    ) -> Result<MaintenanceResult, WinOpsError> {
+        let lines = {
+            let guard = self.state.lock().expect("mock state poisoned");
+            guard.maintenance_lines.get(&task).cloned()
+        }
+        .unwrap_or_else(|| {
+            vec![
+                format!("Starting {}", task.title()),
+                format!("Completed {}", task.title()),
+            ]
+        });
+
+        for line in lines {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                return Err(WinOpsError::Maintenance(format!(
+                    "{} cancelled",
+                    task.title()
+                )));
+            }
+            on_log(MaintenanceLogEvent {
+                task,
+                line,
+                is_stderr: false,
+            });
+        }
+
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(WinOpsError::Maintenance(format!(
+                "{} cancelled",
+                task.title()
+            )));
+        }
+
+        Ok(MaintenanceResult {
+            task,
+            succeeded: true,
+            exit_code: Some(0),
+            reboot_recommended: task.reboot_recommended(),
+            summary: format!("{} completed successfully", task.title()),
+        })
+    }
 }
 
 /// Complete thread-safe in-memory `SystemBackend` for deterministic unit and integration tests.
@@ -801,6 +1308,10 @@ pub struct MockSystemBackend {
     registry: MockRegistry,
     services: MockServices,
     autostart: MockAutostart,
+    tasks: MockTasks,
+    appx: MockAppx,
+    optional_features: MockOptionalFeatures,
+    maintenance: MockMaintenance,
     downloader: MockDownloader,
     inspector: MockInspector,
     winget: MockWinGetProvider,
@@ -829,6 +1340,18 @@ impl MockSystemBackend {
             autostart: MockAutostart {
                 state: Arc::clone(&state),
             },
+            tasks: MockTasks {
+                state: Arc::clone(&state),
+            },
+            appx: MockAppx {
+                state: Arc::clone(&state),
+            },
+            optional_features: MockOptionalFeatures {
+                state: Arc::clone(&state),
+            },
+            maintenance: MockMaintenance {
+                state: Arc::clone(&state),
+            },
             downloader: MockDownloader {
                 state: Arc::clone(&state),
             },
@@ -852,6 +1375,20 @@ impl MockSystemBackend {
             .lock()
             .expect("mock state poisoned")
             .windows_build = build;
+    }
+
+    pub fn set_windows_display_version(&self, version: impl Into<String>) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .windows_display_version = version.into();
+    }
+
+    pub fn set_windows_edition(&self, edition: WindowsEdition) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .windows_edition = edition;
     }
 
     pub fn set_elevated(&self, elevated: bool) {
@@ -966,6 +1503,99 @@ impl MockSystemBackend {
             .insert(value_name.to_ascii_lowercase(), command_line.to_owned());
     }
 
+    pub fn seed_task(&self, task_path: &str, enabled: bool) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .tasks
+            .insert(
+                task_path.to_ascii_lowercase(),
+                TaskState {
+                    exists: true,
+                    enabled,
+                },
+            );
+    }
+
+    pub fn remove_task(&self, task_path: &str) {
+        let key = task_path.to_ascii_lowercase();
+        let mut guard = self.state.lock().expect("mock state poisoned");
+        guard.tasks.remove(&key);
+        guard.windust_tasks.remove(&key);
+    }
+
+    pub fn seed_appx(&self, package_name: &str, state: AppxPackageState) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .appx_packages
+            .insert(package_name.to_ascii_lowercase(), state);
+    }
+
+    pub fn set_appx_offline(&self, offline: bool) {
+        self.state.lock().expect("mock state poisoned").appx_offline = offline;
+    }
+
+    #[must_use]
+    pub fn appx_restore_calls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .appx_restore_calls
+            .clone()
+    }
+
+    pub fn set_optional_feature(&self, feature_name: &str, state: OptionalFeatureState) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .optional_features
+            .insert(feature_name.to_ascii_lowercase(), state);
+    }
+
+    pub fn simulate_upgrade_file_lock(&self, app_id: &str) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .upgrade_file_locks
+            .insert(app_id.to_owned());
+    }
+
+    pub fn clear_upgrade_file_lock(&self, app_id: &str) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .upgrade_file_locks
+            .remove(app_id);
+    }
+
+    pub fn mark_winget_up_to_date(&self, app_id: &str) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .winget_up_to_date_apps
+            .insert(app_id.to_owned());
+    }
+
+    pub fn set_maintenance_lines(&self, task: MaintenanceTaskId, lines: Vec<String>) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .maintenance_lines
+            .insert(task, lines);
+    }
+
+    #[must_use]
+    pub fn windust_tasks(&self) -> Vec<ScheduledTaskSpec> {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .windust_tasks
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub fn mark_app_preexisting(&self, app_id: &str) {
         self.state
             .lock()
@@ -1053,6 +1683,9 @@ impl MockSystemBackend {
             registry: guard.registry.clone(),
             services: guard.services.clone(),
             autostart: guard.autostart.clone(),
+            tasks: guard.tasks.clone(),
+            appx_packages: guard.appx_packages.clone(),
+            optional_features: guard.optional_features.clone(),
             managed_apps: guard.managed_apps.clone(),
             preexisting_apps: guard.preexisting_apps.clone(),
         }
@@ -1115,6 +1748,22 @@ impl SystemBackend for MockSystemBackend {
 
     fn autostart(&self) -> &dyn AutostartOps {
         &self.autostart
+    }
+
+    fn tasks(&self) -> &dyn TaskSchedulerOps {
+        &self.tasks
+    }
+
+    fn appx(&self) -> &dyn AppxOps {
+        &self.appx
+    }
+
+    fn optional_features(&self) -> &dyn OptionalFeatureOps {
+        &self.optional_features
+    }
+
+    fn maintenance(&self) -> &dyn MaintenanceRunner {
+        &self.maintenance
     }
 
     fn downloader(&self) -> &dyn Downloader {
@@ -1450,5 +2099,207 @@ mod tests {
                 "expected mock service '{svc}' to be pre-seeded"
             );
         }
+    }
+
+    #[test]
+    fn mock_preseeds_telemetry_tasks_appx_features_and_handles_not_present() {
+        let mock = MockSystemBackend::new();
+
+        // All 7 telemetry tasks pre-seeded as enabled=true.
+        let task_paths: Vec<&str> = all_optimizations()
+            .iter()
+            .filter_map(|item| match item.action {
+                OptimizationAction::ScheduledTask { task_path, .. } => Some(task_path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(task_paths.len(), 7);
+        for path in &task_paths {
+            assert_eq!(
+                mock.tasks().query_task(path).unwrap(),
+                TaskState {
+                    exists: true,
+                    enabled: true,
+                }
+            );
+        }
+
+        // Removing a task yields NotPresent (never an error).
+        mock.remove_task(task_paths[0]);
+        assert_eq!(
+            mock.tasks().query_task(task_paths[0]).unwrap(),
+            TaskState::not_present()
+        );
+
+        // WinDust task creation/deletion enforces \WinDust\ namespace and exposes windust_tasks().
+        let drift_spec = ScheduledTaskSpec {
+            task_path: r"\WinDust\DriftGuard".to_owned(),
+            executable: PathBuf::from(r"C:\Tools\windust.exe"),
+            args: vec!["doctor".to_owned(), "--json".to_owned()],
+            trigger: crate::traits::DriftGuardTrigger::WindowsUpdate,
+            run_elevated: false,
+        };
+        mock.tasks()
+            .create_or_update_windust_task(&drift_spec)
+            .unwrap();
+        assert_eq!(mock.windust_tasks(), vec![drift_spec]);
+        assert!(matches!(
+            mock.tasks().delete_windust_task(task_paths[1]),
+            Err(WinOpsError::TaskNamespaceViolation(_))
+        ));
+        mock.tasks()
+            .delete_windust_task(r"\WinDust\DriftGuard")
+            .unwrap();
+        assert!(mock.windust_tasks().is_empty());
+
+        // Pre-seeded Appx package remove + online restore by store_id.
+        let clipchamp = mock.appx().query_appx("Clipchamp.Clipchamp").unwrap();
+        assert!(clipchamp.installed_for_user && clipchamp.provisioned);
+        mock.appx()
+            .remove_appx("Clipchamp.Clipchamp", true)
+            .unwrap();
+        assert!(
+            !mock
+                .appx()
+                .query_appx("Clipchamp.Clipchamp")
+                .unwrap()
+                .is_present()
+        );
+        mock.appx().restore_appx_online("9P1J8S7CCWWT").unwrap();
+        assert!(
+            mock.appx()
+                .query_appx("Clipchamp.Clipchamp")
+                .unwrap()
+                .installed_for_user
+        );
+        assert_eq!(mock.appx_restore_calls(), vec!["9P1J8S7CCWWT".to_owned()]);
+
+        // Pre-seeded Optional Features toggle cleanly.
+        assert_eq!(
+            mock.optional_features()
+                .query_feature("Microsoft-Windows-Subsystem-Linux")
+                .unwrap(),
+            OptionalFeatureState::Disabled
+        );
+        let outcome = mock
+            .optional_features()
+            .set_feature_enabled("Microsoft-Windows-Subsystem-Linux", true)
+            .unwrap();
+        assert!(outcome.changed && outcome.reboot_required);
+        assert_eq!(
+            mock.optional_features()
+                .query_feature("Microsoft-Windows-Subsystem-Linux")
+                .unwrap(),
+            OptionalFeatureState::Enabled
+        );
+    }
+
+    #[test]
+    fn mock_upgrade_file_lock_edition_and_maintenance_streaming_work() {
+        let mock = MockSystemBackend::new();
+        let dir = tempdir().unwrap();
+
+        // EditionID Home vs Pro/Enterprise gating helpers.
+        assert!(!WindowsEdition::from_edition_id("Core").supports_wufb());
+        assert!(
+            !WindowsEdition::from_edition_id("CoreSingleLanguage").supports_sandbox_and_hyperv()
+        );
+        assert!(WindowsEdition::from_edition_id("Core").supports_wsl2());
+        assert!(WindowsEdition::from_edition_id("Professional").supports_wufb());
+        assert!(WindowsEdition::from_edition_id("Enterprise").supports_sandbox_and_hyperv());
+
+        mock.set_windows_edition(WindowsEdition::Home);
+        assert_eq!(
+            mock.inspector().windows_edition().unwrap(),
+            WindowsEdition::Home
+        );
+
+        // Simulated upgrade file lock returns FileLocked without mutating existing install.
+        let sha_v1 = "1".repeat(64);
+        let sha_v2 = "2".repeat(64);
+        let make_gh = |tag: &str, sha: &str| AppEntry {
+            id: "tool".to_owned(),
+            name: "Tool".to_owned(),
+            description: "Tool".to_owned(),
+            tier: Tier::Stable,
+            category: AppCategory::HardwareUtility,
+            homepage: "https://github.com/org/repo".to_owned(),
+            license: "MIT".to_owned(),
+            author: "org".to_owned(),
+            github_repo: Some("org/repo".to_owned()),
+            github_stars: Some(100),
+            stack: "Rust".to_owned(),
+            rank: 1,
+            impact_note: "Fast".to_owned(),
+            replaces: None,
+            winget: None,
+            github_release: Some(GitHubReleaseSource {
+                repo: "org/repo".to_owned(),
+                tag: tag.to_owned(),
+                url: "https://github.com/org/repo/releases/download/v1/tool.exe".to_owned(),
+                sha256: sha.to_owned(),
+                install_kind: InstallKind::PortableExe,
+                executable: "tool.exe".to_owned(),
+            }),
+            suggests_default_apps: false,
+            autostart: None,
+            ifeo: None,
+        };
+
+        let gh = mock.provider(GITHUB_PROVIDER_NAME).unwrap();
+        let f1 = DownloadedFile {
+            path: dir.path().join("v1.exe"),
+            sha256: sha_v1.clone(),
+            size_bytes: 10,
+        };
+        let f2 = DownloadedFile {
+            path: dir.path().join("v2.exe"),
+            sha256: sha_v2.clone(),
+            size_bytes: 10,
+        };
+        gh.install(&make_gh("v1.0.0", &sha_v1), dir.path(), Some(&f1))
+            .unwrap();
+
+        mock.simulate_upgrade_file_lock("tool");
+        let locked_err = gh
+            .upgrade(&make_gh("v2.0.0", &sha_v2), dir.path(), Some(&f2))
+            .unwrap_err();
+        assert!(matches!(locked_err, WinOpsError::FileLocked(_)));
+
+        mock.clear_upgrade_file_lock("tool");
+        let upgraded = gh
+            .upgrade(&make_gh("v2.0.0", &sha_v2), dir.path(), Some(&f2))
+            .unwrap();
+        assert!(matches!(
+            upgraded,
+            UpgradeOutcome::Upgraded {
+                previous_version: Some(ref prev),
+                new_version: Some(ref next),
+                ..
+            } if prev == "v1.0.0" && next == "v2.0.0"
+        ));
+
+        // Maintenance custom lines + cancellation.
+        mock.set_maintenance_lines(
+            MaintenanceTaskId::DismRestoreHealth,
+            vec![
+                "Step 1".to_owned(),
+                "Step 2".to_owned(),
+                "Step 3".to_owned(),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let mut received = Vec::new();
+        let err = mock
+            .maintenance()
+            .run_maintenance(MaintenanceTaskId::DismRestoreHealth, &cancel, &mut |evt| {
+                received.push(evt.line.clone());
+                if evt.line == "Step 2" {
+                    cancel.store(true, AtomicOrdering::Relaxed);
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(err, WinOpsError::Maintenance(_)));
+        assert_eq!(received, vec!["Step 1".to_owned(), "Step 2".to_owned()]);
     }
 }

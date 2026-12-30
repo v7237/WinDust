@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use windust_core::{CheckSeverity, SessionKind, SessionStatus};
-use windust_winops::{InstallProbe, OptimizationSafety};
+use windust_winops::{InstallProbe, OptimizationSafety, OptimizationTier};
 
 use crate::commands::{
     describe_drift_item, describe_plan_step, format_probe, format_session_kind,
@@ -106,6 +106,7 @@ fn draw_catalog_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
                     category_title,
                     title,
                     safety,
+                    tier,
                     requires_admin,
                     ..
                 } => {
@@ -118,12 +119,23 @@ fn draw_catalog_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
                         OptimizationSafety::Safe => ("[SAFE]  ", Color::Green),
                         OptimizationSafety::OptIn => ("[OPT-IN]", Color::Yellow),
                     };
+                    let tier_span = if *tier == OptimizationTier::Tier1 {
+                        Span::styled(
+                            " [TIER 1]",
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Span::raw("")
+                    };
                     let admin_tag = if *requires_admin { " [ADMIN]" } else { "" };
                     Line::from(vec![
                         Span::raw(prefix),
                         Span::styled(checked, Style::default().fg(Color::Cyan)),
                         Span::raw(" "),
                         Span::styled(safety_badge, Style::default().fg(safety_color)),
+                        tier_span,
                         Span::raw(" "),
                         Span::styled(
                             format!("[{category_title}] "),
@@ -267,6 +279,16 @@ fn draw_plan_apply_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
                 .iter()
                 .enumerate()
                 .map(|(i, step)| {
+                    let tier1_span = if step.is_tier1() {
+                        Span::styled(
+                            " [TIER 1]",
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Span::raw("")
+                    };
                     let admin_span = if step.requires_admin() {
                         Span::styled(" [ADMIN]", Style::default().fg(Color::Yellow))
                     } else {
@@ -274,6 +296,7 @@ fn draw_plan_apply_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
                     };
                     ListItem::new(Line::from(vec![
                         Span::raw(format!("{}. {}", i + 1, describe_plan_step(step))),
+                        tier1_span,
                         admin_span,
                     ]))
                 })
@@ -285,8 +308,9 @@ fn draw_plan_apply_tab(frame: &mut Frame<'_>, app: &TuiApp<'_>, area: Rect) {
     };
 
     let plan_title = format!(
-        " Plan Preview (skip-restore-point={} | d=dry-run | a=apply | s=toggle restore point | r=refresh) ",
-        if app.skip_restore_point { "ON" } else { "OFF" }
+        " Plan Preview (skip-restore-point={} | tier1={} | d=dry-run | a=apply | s=restore-pt | t=tier1 | r=refresh) ",
+        if app.skip_restore_point { "ON" } else { "OFF" },
+        if app.allow_tier1 { "ON" } else { "OFF" }
     );
     frame.render_widget(
         plan_widget.block(Block::default().borders(Borders::ALL).title(plan_title)),

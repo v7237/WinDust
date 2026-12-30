@@ -99,6 +99,7 @@ pub enum NavIcon {
     PlanApply,
     Doctor,
     Rollback,
+    Maintenance,
 }
 
 /// Loads native Windows Segoe UI and Consolas fonts when present, falling back to egui defaults.
@@ -469,7 +470,7 @@ pub fn draw_star_icon(ui: &mut Ui, color: Color32) {
     }
 }
 
-/// Draws a crisp 14px monochrome geometric icon for each of the 5 sidebar tabs.
+/// Draws a crisp 14px monochrome geometric icon for each of the 6 sidebar tabs.
 pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let p = ui.painter();
@@ -588,6 +589,33 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                 s,
             );
         }
+        NavIcon::Maintenance => {
+            // Crisp geometric console frame with `>_` prompt (live maintenance log).
+            let box_r = rect.shrink(1.5);
+            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            let c = rect.center();
+            p.line_segment(
+                [
+                    Pos2::new(box_r.left() + 2.5, c.y - 2.2),
+                    Pos2::new(box_r.left() + 5.0, c.y),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(box_r.left() + 5.0, c.y),
+                    Pos2::new(box_r.left() + 2.5, c.y + 2.2),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(box_r.left() + 6.5, c.y + 2.0),
+                    Pos2::new(box_r.right() - 2.5, c.y + 2.0),
+                ],
+                s,
+            );
+        }
     }
 }
 
@@ -682,6 +710,71 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             for pt in [top, bl, br] {
                 p.circle_filled(pt, 1.8, color);
             }
+        }
+        OptimizationCategory::ScheduledTasks => {
+            // Minimal geometric clock face with two hands.
+            p.circle_stroke(c, 5.2, s);
+            p.line_segment([c, Pos2::new(c.x, c.y - 3.2)], s);
+            p.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.2)], s);
+        }
+        OptimizationCategory::WindowsUpdatePolicy => {
+            // Geometric shield-frame with horizontal deferral bar.
+            let box_r = rect.shrink(1.8);
+            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.line_segment(
+                [
+                    Pos2::new(c.x, box_r.top() + 2.0),
+                    Pos2::new(c.x, box_r.bottom() - 2.0),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 2.5, box_r.top() + 4.3),
+                    Pos2::new(c.x, box_r.top() + 2.0),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 2.5, box_r.top() + 4.3),
+                    Pos2::new(c.x, box_r.top() + 2.0),
+                ],
+                s,
+            );
+        }
+        OptimizationCategory::Tier1AppxDebloat => {
+            // Geometric package outline with diagonal strike.
+            let box_r = rect.shrink(2.0);
+            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.line_segment([box_r.left_top(), box_r.right_bottom()], s);
+        }
+        OptimizationCategory::Tier1OptionalFeatures => {
+            // Geometric modular blocks with plus indicator.
+            let top_left = Rect::from_min_size(
+                Pos2::new(rect.left() + 1.5, rect.top() + 1.5),
+                Vec2::splat(5.0),
+            );
+            let bot_right = Rect::from_min_size(
+                Pos2::new(rect.right() - 6.5, rect.bottom() - 6.5),
+                Vec2::splat(5.0),
+            );
+            p.rect_stroke(top_left, CornerRadius::same(1), s, StrokeKind::Inside);
+            p.rect_stroke(bot_right, CornerRadius::same(1), s, StrokeKind::Inside);
+            p.line_segment(
+                [
+                    Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
+                    Pos2::new(rect.right() - 4.0, rect.top() + 6.0),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(rect.right() - 6.0, rect.top() + 4.0),
+                    Pos2::new(rect.right() - 2.0, rect.top() + 4.0),
+                ],
+                s,
+            );
         }
     }
 }

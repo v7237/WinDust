@@ -182,6 +182,7 @@ fn inspect_live_state_classifies_all_four_states_and_is_strictly_read_only() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .expect("build plan");
@@ -287,9 +288,9 @@ fn inspect_live_state_classifies_all_four_states_and_is_strictly_read_only() {
         .collect();
     assert_eq!(journal_entries_after, journal_entries_before);
 
-    // Verify all 49 granular optimizations are inspected and catalog metadata matches.
+    // Verify all 71 granular optimizations (Tier 0 + Tier 1) are inspected and catalog metadata matches.
     assert_eq!(snapshot.optimizations.len(), all_optimizations().len());
-    assert_eq!(snapshot.optimizations.len(), 49);
+    assert_eq!(snapshot.optimizations.len(), 71);
     assert_eq!(snapshot.catalog_trust, CatalogTrustState::Embedded);
     assert_eq!(
         snapshot.active_apply_session_id.as_deref(),
@@ -400,7 +401,7 @@ fn inspect_live_state_classifies_all_four_states_and_is_strictly_read_only() {
         false,
     )
     .expect("fast inspect");
-    assert_eq!(fast_snapshot.optimizations.len(), 49);
+    assert_eq!(fast_snapshot.optimizations.len(), all_optimizations().len());
     assert!(fast_snapshot.app_probes.is_empty());
 
     // Engine delegation matches directly.
@@ -440,7 +441,10 @@ fn inspect_live_state_does_not_create_journal_directory_on_clean_machine() {
         snapshot.optimization_state("shell_show_file_extensions"),
         Some(LiveItemState::WindowsDefault)
     );
-    assert_eq!(snapshot.count_by_state(LiveItemState::WindowsDefault), 49);
+    assert_eq!(
+        snapshot.count_by_state(LiveItemState::WindowsDefault),
+        all_optimizations().len()
+    );
 }
 
 #[test]
@@ -468,6 +472,7 @@ fn export_plan_to_powershell_admin_plan_is_deterministic_plain_and_complete() {
             },
             &PlanOptions {
                 skip_restore_point: false,
+                ..PlanOptions::default()
             },
         )
         .expect("build admin plan");
@@ -579,6 +584,7 @@ fn export_plan_to_powershell_omits_admin_requires_for_user_only_plan() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .expect("build user-only plan");

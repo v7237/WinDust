@@ -773,6 +773,7 @@ fn granular_preflight_and_planner_guards() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -826,6 +827,7 @@ fn granular_preflight_and_planner_guards() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -901,6 +903,7 @@ fn granular_preflight_and_planner_guards() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -933,6 +936,7 @@ fn granular_preflight_and_planner_guards() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1135,6 +1139,7 @@ fn rollback_session_by_id_reverts_dependent_repairs_without_touching_earlier_app
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1148,6 +1153,7 @@ fn rollback_session_by_id_reverts_dependent_repairs_without_touching_earlier_app
             &PlanSource::BuiltinProfile("safe-debloat".to_owned()),
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1226,6 +1232,7 @@ fn pending_file_rename_operations_warns_without_blocking_while_cbs_wu_blocks() {
             &PlanSource::BuiltinProfile("safe-debloat".to_owned()),
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1309,6 +1316,7 @@ fn two_apply_sessions_with_repair_and_rollback_last_preserves_earlier_apply_stat
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1332,6 +1340,7 @@ fn two_apply_sessions_with_repair_and_rollback_last_preserves_earlier_apply_stat
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1425,6 +1434,7 @@ fn standalone_repair_session_rollback_by_id_reverts_repair_entries_normally() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1476,6 +1486,7 @@ fn autostart_rollback_restores_exact_unquoted_prior_entry_with_args() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1527,6 +1538,7 @@ fn apply_ifeo_validates_launcher_path_exists_before_writing() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1588,6 +1600,7 @@ fn granular_privacy_selection_applies_only_selected_items_and_rolls_back_cleanly
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1663,6 +1676,7 @@ fn safe_services_diagtrack_and_sysmain_apply_doctor_repair_and_rollback() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();
@@ -1741,6 +1755,7 @@ fn wsearch_granular_optimization_id_blocks_without_everything() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .expect_err("svc_wsearch_disable without everything must be rejected");
@@ -1758,6 +1773,7 @@ fn wsearch_granular_optimization_id_blocks_without_everything() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .expect_err("unknown optimization ID must be rejected");
@@ -1775,6 +1791,7 @@ fn wsearch_granular_optimization_id_blocks_without_everything() {
             },
             &PlanOptions {
                 skip_restore_point: true,
+                ..PlanOptions::default()
             },
         )
         .unwrap();

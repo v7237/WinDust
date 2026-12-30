@@ -4,12 +4,13 @@ use egui::{
 };
 use windust_core::LiveItemState;
 use windust_winops::{
-    InstallProbe, OptimizationAction, OptimizationCategory, all_optimizations,
+    InstallProbe, OptimizationAction, OptimizationCategory, OptimizationTier, all_optimizations,
     optimizations_by_category,
 };
 
 use crate::present::{
-    describe_optimization_details, format_live_state, format_preset_title, format_safety,
+    describe_optimization_details, format_live_state, format_optimization_tier,
+    format_preset_title, format_safety, is_home_gated_optimization,
 };
 use crate::state::{GuiState, OptSafetyFilter, ProfileIoMode};
 use crate::theme::{
@@ -216,7 +217,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
 
             ui.add_space(12.0);
 
-            // 3. Collapsible Category Accordions across all 7 OptimizationCategory groups.
+            // 3. Collapsible Category Accordions split cleanly into Tier 0 (Safe/Offline) and Tier 1 (Opt-in).
             let search_active = !state.opt_search_query.trim().is_empty();
             let everything_available = state.is_app_selected("everything")
                 || matches!(
@@ -224,262 +225,129 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                     Some(InstallProbe::Preexisting { .. } | InstallProbe::ManagedByWinDust { .. })
                 );
 
+            let tier0_categories: Vec<OptimizationCategory> = OptimizationCategory::ALL
+                .iter()
+                .copied()
+                .filter(|cat| {
+                    !matches!(
+                        cat,
+                        OptimizationCategory::Tier1AppxDebloat
+                            | OptimizationCategory::Tier1OptionalFeatures
+                    )
+                })
+                .collect();
+            let tier1_categories: Vec<OptimizationCategory> = OptimizationCategory::ALL
+                .iter()
+                .copied()
+                .filter(|cat| {
+                    matches!(
+                        cat,
+                        OptimizationCategory::Tier1AppxDebloat
+                            | OptimizationCategory::Tier1OptionalFeatures
+                    )
+                })
+                .collect();
+
             let mut any_visible = false;
 
-            for &category in OptimizationCategory::ALL {
-                let matching_items: Vec<_> = optimizations_by_category(category)
-                    .into_iter()
-                    .filter(|item| state.optimization_matches_filter(item))
-                    .collect();
+            theme::section_header(
+                ui,
+                "TIER 0 -- OFFLINE-REVERSIBLE POLICIES & TELEMETRY TASKS",
+                Some("Defender, SmartScreen, Firewall, explorer.exe, UserChoice & Windows Update intact"),
+            );
+            ui.add_space(6.0);
 
-                if matching_items.is_empty() {
-                    continue;
+            for category in tier0_categories {
+                if draw_category_accordion(
+                    ui,
+                    state,
+                    category,
+                    false,
+                    search_active,
+                    everything_available,
+                    &mut selection_changed,
+                ) {
+                    any_visible = true;
                 }
-                any_visible = true;
+            }
 
-                let (cat_selected, cat_total) = state.category_selection_counts(category);
-                let expanded = search_active || state.is_category_expanded(category);
+            ui.add_space(10.0);
+            theme::hairline_divider(ui);
+            ui.add_space(10.0);
 
-                theme::card_frame().show(ui, |ui| {
-                    // Accordion Header Row
-                    ui.horizontal(|ui| {
-                        let header_click = ui
-                            .horizontal(|ui| {
-                                theme::draw_chevron(
-                                    ui,
-                                    expanded,
-                                    if expanded { ACCENT } else { TEXT_MUTED },
-                                );
-                                theme::draw_category_icon(
-                                    ui,
-                                    category,
-                                    if cat_selected > 0 {
-                                        ACCENT
-                                    } else {
-                                        TEXT_SECONDARY
-                                    },
-                                );
-                                ui.label(
-                                    RichText::new(category.title())
-                                        .size(13.5)
-                                        .color(TEXT_PRIMARY)
-                                        .strong(),
-                                );
-                                theme::pill_badge(
-                                    ui,
-                                    &format!("{cat_selected} / {cat_total}"),
-                                    if cat_selected > 0 {
-                                        Tone::Accent
-                                    } else {
-                                        Tone::Neutral
-                                    },
-                                );
-                            })
-                            .response
-                            .interact(Sense::click());
-
-                        if header_click.clicked() && !search_active {
-                            state.toggle_category_expanded(category);
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::micro_button(ui, "None", false, !state.is_busy() && cat_selected > 0)
-                                .clicked()
-                            {
-                                state.set_category_optimizations(category, false);
-                                selection_changed = true;
-                            }
-                            if theme::micro_button(
-                                ui,
-                                "All",
-                                false,
-                                !state.is_busy() && cat_selected < cat_total,
-                            )
-                            .clicked()
-                            {
-                                state.set_category_optimizations(category, true);
-                                selection_changed = true;
-                            }
-                        });
-                    });
-
+            // Clearly separated Tier 1 (Opt-in) section header & explicit opt-in toggle.
+            let tier1_selected_count = state.selected_tier1_optimization_ids().len();
+            theme::banner_frame(Tone::Warn).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    theme::pill_badge(ui, "TIER 1", Tone::Warn);
                     ui.label(
-                        RichText::new(category.description())
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                        RichText::new("Tier 1 (Opt-in) -- Appx Debloat & Windows Optional Features")
+                            .size(13.5)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
                     );
-
-                    if expanded {
-                        ui.add_space(8.0);
-                        theme::hairline_divider(ui);
-                        ui.add_space(6.0);
-
-                        for item in matching_items {
-                            let mut checked = state.is_optimization_selected(item.id);
-                            let details_open = state.is_opt_details_expanded(item.id);
-                            let (safety_label, safety_tone) = format_safety(item.safety);
-                            let live_status = state.live_optimization_status(item.id).cloned();
-                            let live_state = live_status.as_ref().map(|s| s.state);
-                            let is_custom_override = state.is_selected_custom_override(item.id);
-                            let is_highlighted =
-                                state.highlighted_opt_id.as_deref() == Some(item.id);
-                            let needs_everything = matches!(
-                                item.action,
-                                OptimizationAction::Service {
-                                    requires_app: Some("everything"),
-                                    ..
-                                }
-                            );
-
-                            let row_resp = theme::highlighted_row_frame(checked, is_highlighted)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if theme::toggle_switch(ui, &mut checked, !state.is_busy())
-                                            .changed()
-                                        {
-                                            state.set_optimization_selected(item.id, checked);
-                                            selection_changed = true;
-                                        }
-
-                                        ui.add_space(4.0);
-
-                                        ui.vertical(|ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    RichText::new(item.title)
-                                                        .size(13.0)
-                                                        .color(TEXT_PRIMARY)
-                                                        .strong(),
-                                                );
-                                                if let Some(live) = live_state {
-                                                    let (live_label, live_tone) =
-                                                        format_live_state(live);
-                                                    theme::pill_badge(ui, live_label, live_tone);
-                                                }
-                                                theme::pill_badge(ui, safety_label, safety_tone);
-                                                if item.requires_admin() {
-                                                    theme::pill_badge(ui, "ADMIN", Tone::Warn);
-                                                }
-                                                if needs_everything
-                                                    && checked
-                                                    && !everything_available
-                                                {
-                                                    theme::pill_badge(
-                                                        ui,
-                                                        "REQUIRES EVERYTHING",
-                                                        Tone::Error,
-                                                    );
-                                                }
-
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if theme::micro_button(
-                                                            ui,
-                                                            if details_open {
-                                                                "Hide Details"
-                                                            } else {
-                                                                "Details"
-                                                            },
-                                                            details_open,
-                                                            true,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            state.toggle_opt_details(item.id);
-                                                        }
-                                                    },
-                                                );
-                                            });
-
-                                            ui.label(
-                                                RichText::new(item.description)
-                                                    .size(11.5)
-                                                    .color(TEXT_SECONDARY),
-                                            );
-
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Impact: {}",
-                                                        item.impact
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(TEXT_MUTED),
-                                                );
-                                            });
-
-                                            if is_custom_override {
-                                                ui.add_space(3.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Custom setting notice: this option overrides a user-customized setting (100% reversible via Rollback).",
-                                                    )
-                                                    .size(11.0)
-                                                    .color(Tone::Warn.fg()),
-                                                );
-                                            }
-
-                                            if details_open {
-                                                ui.add_space(5.0);
-                                                Frame::new()
-                                                    .fill(theme::BG_BASE)
-                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                    .corner_radius(CornerRadius::same(5))
-                                                    .inner_margin(Margin::symmetric(10, 7))
-                                                    .show(ui, |ui| {
-                                                        ui.set_width(ui.available_width());
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "ID: {} (exact prior values saved to WAL journal before apply)",
-                                                                item.id
-                                                            ))
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(TEXT_MUTED),
-                                                        );
-                                                        if let Some(status) = &live_status {
-                                                            let (lbl, tone) =
-                                                                format_live_state(status.state);
-                                                            ui.add_space(2.0);
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "Live state: {lbl} -- {}",
-                                                                    status.detail
-                                                                ))
-                                                                .monospace()
-                                                                .size(10.5)
-                                                                .color(tone.fg()),
-                                                            );
-                                                        }
-                                                        ui.add_space(3.0);
-                                                        for line in
-                                                            describe_optimization_details(&item)
-                                                        {
-                                                            ui.label(
-                                                                RichText::new(line)
-                                                                    .monospace()
-                                                                    .size(10.8)
-                                                                    .color(TEXT_PRIMARY),
-                                                            );
-                                                        }
-                                                    });
-                                            }
-                                        });
-                                    });
-                                })
-                                .response;
-
-                            if state.scroll_to_opt_id.as_deref() == Some(item.id) {
-                                row_resp.scroll_to_me(Some(Align::Center));
-                                state.scroll_to_opt_id = None;
-                            }
-                            ui.add_space(4.0);
-                        }
+                    if tier1_selected_count > 0 {
+                        theme::pill_badge(
+                            ui,
+                            &format!("{tier1_selected_count} SELECTED"),
+                            Tone::Warn,
+                        );
                     }
-                });
 
-                ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut allow = state.allow_tier1;
+                        if theme::toggle_switch(ui, &mut allow, !state.is_busy()).changed() {
+                            state.set_allow_tier1(allow);
+                            selection_changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Allow Tier 1")
+                                .size(12.0)
+                                .color(if state.allow_tier1 {
+                                    Tone::Warn.fg()
+                                } else {
+                                    TEXT_SECONDARY
+                                })
+                                .strong(),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Tier 1 items are never part of default Tier 0 presets. Appx removal rollback requires online Microsoft Store / WinGet connectivity; Windows Optional Features may require a reboot.",
+                    )
+                    .size(11.3)
+                    .color(TEXT_SECONDARY),
+                );
+                if !state.allow_tier1 {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Enable 'Allow Tier 1' above to unlock Appx Bloatware Removal and Windows Optional Features.",
+                        )
+                        .size(11.0)
+                        .color(Tone::Warn.fg()),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+
+            for category in tier1_categories {
+                if draw_category_accordion(
+                    ui,
+                    state,
+                    category,
+                    true,
+                    search_active,
+                    everything_available,
+                    &mut selection_changed,
+                ) {
+                    any_visible = true;
+                }
             }
 
             if !any_visible {
@@ -497,4 +365,336 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     if selection_changed {
         queue.push(QueuedCmd::new("Updating plan...", state.refresh_plan_cmd()));
     }
+}
+
+fn draw_category_accordion(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    category: OptimizationCategory,
+    is_tier1_section: bool,
+    search_active: bool,
+    everything_available: bool,
+    selection_changed: &mut bool,
+) -> bool {
+    let matching_items: Vec<_> = optimizations_by_category(category)
+        .into_iter()
+        .filter(|item| state.optimization_matches_filter(item))
+        .collect();
+
+    if matching_items.is_empty() {
+        return false;
+    }
+
+    let (cat_selected, cat_total) = state.category_selection_counts(category);
+    let expanded = search_active || state.is_category_expanded(category);
+    let tier1_unlocked = !is_tier1_section || state.allow_tier1;
+    let is_home = state.is_windows_home();
+
+    theme::card_frame().show(ui, |ui| {
+        // Accordion Header Row
+        ui.horizontal(|ui| {
+            let header_click = ui
+                .horizontal(|ui| {
+                    theme::draw_chevron(ui, expanded, if expanded { ACCENT } else { TEXT_MUTED });
+                    theme::draw_category_icon(
+                        ui,
+                        category,
+                        if is_tier1_section {
+                            Tone::Warn.fg()
+                        } else if cat_selected > 0 {
+                            ACCENT
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                    ui.label(
+                        RichText::new(category.title())
+                            .size(13.5)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    if is_tier1_section {
+                        theme::pill_badge(ui, "TIER 1", Tone::Warn);
+                    }
+                    theme::pill_badge(
+                        ui,
+                        &format!("{cat_selected} / {cat_total}"),
+                        if cat_selected > 0 {
+                            if is_tier1_section {
+                                Tone::Warn
+                            } else {
+                                Tone::Accent
+                            }
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                })
+                .response
+                .interact(Sense::click());
+
+            if header_click.clicked() && !search_active {
+                state.toggle_category_expanded(category);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::micro_button(ui, "None", false, !state.is_busy() && cat_selected > 0)
+                    .clicked()
+                {
+                    state.set_category_optimizations(category, false);
+                    *selection_changed = true;
+                }
+                if theme::micro_button(
+                    ui,
+                    "All",
+                    false,
+                    !state.is_busy() && tier1_unlocked && cat_selected < cat_total,
+                )
+                .clicked()
+                {
+                    for item in optimizations_by_category(category) {
+                        if is_home && is_home_gated_optimization(item.id) {
+                            continue;
+                        }
+                        state.set_optimization_selected(item.id, true);
+                    }
+                    *selection_changed = true;
+                }
+            });
+        });
+
+        ui.label(
+            RichText::new(category.description())
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+
+        // Inline Windows 11 Home edition notice on WUfB or Optional Features categories.
+        if is_home && category == OptimizationCategory::WindowsUpdatePolicy {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Windows 11 Home notice: WUfB deferral policies (Security-Only) require Windows 11 Pro, Enterprise, or Education and are blocked by pre-flight on Home.",
+                )
+                .size(11.2)
+                .color(Tone::Warn.fg()),
+            );
+        } else if is_home && category == OptimizationCategory::Tier1OptionalFeatures {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Windows 11 Home notice: Windows Sandbox and Hyper-V require Windows 11 Pro/Enterprise/Education, while WSL2 remains supported and selectable on Home.",
+                )
+                .size(11.2)
+                .color(Tone::Warn.fg()),
+            );
+        }
+
+        if expanded {
+            ui.add_space(8.0);
+            theme::hairline_divider(ui);
+            ui.add_space(6.0);
+
+            for item in matching_items {
+                let mut checked = state.is_optimization_selected(item.id);
+                let details_open = state.is_opt_details_expanded(item.id);
+                let (safety_label, safety_tone) = format_safety(item.safety);
+                let item_is_tier1 = item.tier() == OptimizationTier::Tier1;
+                let (tier_label, tier_tone) = format_optimization_tier(item.tier());
+                let live_status = state.live_optimization_status(item.id).cloned();
+                let live_state = live_status.as_ref().map(|s| s.state);
+                let is_custom_override = state.is_selected_custom_override(item.id);
+                let home_warning = state.home_edition_warning_for_opt(item.id);
+                let is_highlighted = state.highlighted_opt_id.as_deref() == Some(item.id);
+                let needs_everything = matches!(
+                    item.action,
+                    OptimizationAction::Service {
+                        requires_app: Some("everything"),
+                        ..
+                    }
+                );
+                let toggle_enabled = !state.is_busy()
+                    && (!item_is_tier1 || state.allow_tier1)
+                    && (home_warning.is_none() || checked);
+
+                let row_resp = theme::highlighted_row_frame(checked, is_highlighted)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if theme::toggle_switch(ui, &mut checked, toggle_enabled).changed() {
+                                state.set_optimization_selected(item.id, checked);
+                                *selection_changed = true;
+                            }
+
+                            ui.add_space(4.0);
+
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(item.title)
+                                            .size(13.0)
+                                            .color(TEXT_PRIMARY)
+                                            .strong(),
+                                    );
+                                    if item_is_tier1 {
+                                        theme::pill_badge(ui, tier_label, tier_tone);
+                                    }
+                                    if let Some(live) = live_state {
+                                        let (live_label, live_tone) = format_live_state(live);
+                                        theme::pill_badge(ui, live_label, live_tone);
+                                    }
+                                    theme::pill_badge(ui, safety_label, safety_tone);
+                                    if item.requires_admin() {
+                                        theme::pill_badge(ui, "ADMIN", Tone::Warn);
+                                    }
+                                    if home_warning.is_some() {
+                                        theme::pill_badge(ui, "PRO / ENT REQUIRED", Tone::Warn);
+                                    } else if is_home && item.id == "feature_wsl2" {
+                                        theme::pill_badge(ui, "HOME OK", Tone::Ok);
+                                    }
+                                    if needs_everything && checked && !everything_available {
+                                        theme::pill_badge(
+                                            ui,
+                                            "REQUIRES EVERYTHING",
+                                            Tone::Error,
+                                        );
+                                    }
+
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if theme::micro_button(
+                                                ui,
+                                                if details_open {
+                                                    "Hide Details"
+                                                } else {
+                                                    "Details"
+                                                },
+                                                details_open,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.toggle_opt_details(item.id);
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.label(
+                                    RichText::new(item.description)
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+
+                                // Inline metadata for Tier 1 Appx (PackageFamilyName + StoreId + online rollback note).
+                                if let OptimizationAction::AppxDebloat {
+                                    package_family_name,
+                                    store_id,
+                                    ..
+                                } = item.action
+                                {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "PFN: {package_family_name}  |  StoreId: {store_id}"
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Online rollback note: restoring this package via Rollback requires Microsoft Store / WinGet internet connectivity.",
+                                        )
+                                        .size(10.8)
+                                        .color(Tone::Warn.fg()),
+                                    );
+                                }
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Impact: {}", item.impact))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+
+                                if let Some(warning) = home_warning {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(warning)
+                                            .size(11.0)
+                                            .color(Tone::Warn.fg()),
+                                    );
+                                }
+
+                                if is_custom_override {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Custom setting notice: this option overrides a user-customized setting (100% reversible via Rollback).",
+                                        )
+                                        .size(11.0)
+                                        .color(Tone::Warn.fg()),
+                                    );
+                                }
+
+                                if details_open {
+                                    ui.add_space(5.0);
+                                    Frame::new()
+                                        .fill(theme::BG_BASE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "ID: {} (exact prior state saved to WAL journal before apply)",
+                                                    item.id
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                            );
+                                            if let Some(status) = &live_status {
+                                                let (lbl, tone) = format_live_state(status.state);
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Live state: {lbl} -- {}",
+                                                        status.detail
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(tone.fg()),
+                                                );
+                                            }
+                                            ui.add_space(3.0);
+                                            for line in describe_optimization_details(&item) {
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .monospace()
+                                                        .size(10.8)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            }
+                                        });
+                                }
+                            });
+                        });
+                    })
+                    .response;
+
+                if state.scroll_to_opt_id.as_deref() == Some(item.id) {
+                    row_resp.scroll_to_me(Some(Align::Center));
+                    state.scroll_to_opt_id = None;
+                }
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    true
 }

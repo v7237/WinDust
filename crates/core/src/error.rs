@@ -64,6 +64,15 @@ pub enum CoreError {
 
     #[error("could not resolve WinDust home directory: {0}")]
     HomeResolution(String),
+
+    #[error("Tier 1 optimization requires explicit opt-in (--allow-tier1): {0}")]
+    Tier1NotAllowed(String),
+
+    #[error("unsupported Windows edition for this operation: {0}")]
+    EditionUnsupported(String),
+
+    #[error("maintenance task '{0}' was cancelled")]
+    MaintenanceCancelled(String),
 }
 
 fn format_blocking_checks(report: &PreflightReport) -> String {

@@ -7,7 +7,7 @@ use std::process::Command;
 use windust_catalog::AppEntry;
 
 use crate::traits::{
-    DownloadedFile, InstallProbe, InstalledArtifact, PackageProvider,
+    DownloadedFile, InstallProbe, InstalledArtifact, PackageProvider, UpgradeOutcome,
     WINGET_EXIT_ALREADY_INSTALLED_OR_NO_UPGRADE, WinOpsError,
 };
 
@@ -224,6 +224,53 @@ impl PackageProvider for WinGetProvider {
                 exit_code: output.status.code(),
                 stderr: stderr.trim().to_owned(),
             })
+        }
+    }
+
+    fn upgrade(
+        &self,
+        app: &AppEntry,
+        _apps_root: &Path,
+        _staged_artifact: Option<&DownloadedFile>,
+    ) -> Result<UpgradeOutcome, WinOpsError> {
+        let Some(winget) = app.winget.as_ref() else {
+            return Err(WinOpsError::Other(format!(
+                "app '{}' does not declare a winget source",
+                app.id
+            )));
+        };
+
+        let output = Self::run_winget(&[
+            "upgrade",
+            "--id",
+            &winget.id,
+            "--exact",
+            "--source",
+            "winget",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])?;
+
+        let stderr = if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
+
+        match classify_winget_install_exit(output.status.code(), &stderr)? {
+            WinGetInstallOutcome::Installed => Ok(UpgradeOutcome::Upgraded {
+                previous_version: None,
+                new_version: None,
+                artifact: InstalledArtifact {
+                    provider: WINGET_PROVIDER_NAME.to_owned(),
+                    winget_id: Some(winget.id.clone()),
+                    install_dir: None,
+                    executable_path: None,
+                    already_present_at_install_time: false,
+                },
+            }),
+            WinGetInstallOutcome::AlreadyPresent => Ok(UpgradeOutcome::AlreadyUpToDate),
         }
     }
 }

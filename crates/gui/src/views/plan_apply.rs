@@ -2,7 +2,7 @@ use egui::{Align, Layout, RichText, ScrollArea, Ui};
 use windust_core::{LiveItemState, PlanStep};
 
 use crate::present::{describe_plan_step, format_severity, plan_step_group};
-use crate::state::{GuiState, PendingConfirm, ProfileIoMode};
+use crate::state::{GuiState, ProfileIoMode};
 use crate::theme::{self, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone};
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
@@ -19,13 +19,7 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
     if theme::primary_button(ui, "Apply Plan", !busy && has_plan && !preflight_blocked).clicked()
         && let Some(plan) = &state.current_plan
     {
-        let custom_overrides = state.custom_override_optimizations_for_plan(plan);
-        state.pending_confirm = Some(PendingConfirm::ApplyPlan {
-            profile_name: plan.profile_name.clone(),
-            step_count: plan.steps.len(),
-            requires_admin: plan.requires_admin,
-            custom_overrides,
-        });
+        state.pending_confirm = Some(state.build_apply_confirm(plan));
     }
 
     if theme::secondary_button(ui, "Dry Run", !busy && has_plan).clicked()
@@ -252,6 +246,19 @@ fn draw_preflight_and_options(ui: &mut Ui, state: &mut GuiState, options_changed
         ) {
             *options_changed = true;
         }
+        ui.add_space(5.0);
+
+        let mut allow_tier1 = state.allow_tier1;
+        if option_toggle_row(
+            ui,
+            "Allow Tier 1 (Opt-In)",
+            "Permit Appx removal (online Store restore) and Windows Optional Features.",
+            &mut allow_tier1,
+            enabled,
+        ) {
+            state.set_allow_tier1(allow_tier1);
+            *options_changed = true;
+        }
     });
 }
 
@@ -322,6 +329,9 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
             } else {
                 theme::pill_badge(ui, "STANDARD USER OK", Tone::Ok);
             }
+            if plan.has_tier1_steps {
+                theme::pill_badge(ui, "TIER 1 INCLUDED", Tone::Warn);
+            }
             if !custom_overrides.is_empty() {
                 theme::pill_badge(
                     ui,
@@ -330,6 +340,17 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                 );
             }
         });
+
+        if plan.has_tier1_steps {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Tier 1 notice: this plan includes opt-in Tier 1 actions (Appx removal requires online Microsoft Store/WinGet to roll back; Optional Features may require a reboot).",
+                )
+                .size(11.5)
+                .color(Tone::Warn.fg()),
+            );
+        }
 
         if !custom_overrides.is_empty() {
             ui.add_space(6.0);
@@ -392,6 +413,15 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                     }
                     | PlanStep::ConfigureService {
                         optimization_id, ..
+                    }
+                    | PlanStep::ConfigureScheduledTask {
+                        optimization_id, ..
+                    }
+                    | PlanStep::RemoveAppxPackage {
+                        optimization_id, ..
+                    }
+                    | PlanStep::ConfigureOptionalFeature {
+                        optimization_id, ..
                     } => Some(optimization_id.as_str()),
                     _ => None,
                 };
@@ -412,6 +442,9 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                                 ui.label(
                                     RichText::new(title).size(12.5).color(TEXT_PRIMARY).strong(),
                                 );
+                                if step.is_tier1() {
+                                    theme::pill_badge(ui, "TIER 1", Tone::Warn);
+                                }
                                 if step_is_custom {
                                     theme::pill_badge(ui, "CUSTOM", Tone::Warn);
                                 }
@@ -450,12 +483,7 @@ fn draw_plan_steps_panel(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::primary_button(ui, "Apply Plan", !busy && !preflight_blocked).clicked() {
-                    state.pending_confirm = Some(PendingConfirm::ApplyPlan {
-                        profile_name: plan.profile_name.clone(),
-                        step_count: plan.steps.len(),
-                        requires_admin: plan.requires_admin,
-                        custom_overrides: custom_overrides.clone(),
-                    });
+                    state.pending_confirm = Some(state.build_apply_confirm(&plan));
                 }
                 if theme::secondary_button(ui, "Dry Run", !busy).clicked() {
                     let opts = state.apply_options(true);

@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use windust_catalog::{Catalog, CatalogTrustState};
 use windust_winops::{
-    InstallProbe, OptimizationAction, RegValue, RegistryPolicyEntry, ServiceStartType,
-    SystemBackend, all_optimizations,
+    InstallProbe, OptimizationAction, OptionalFeatureState, RegValue, RegistryPolicyEntry,
+    ServiceStartType, SystemBackend, all_optimizations, wufb_security_only_entries,
 };
 
 use crate::doctor::{DesiredState, policy_map_key, reconstruct_desired_state};
@@ -140,6 +140,33 @@ pub fn inspect_live_state_with_probes(
                 service_name,
                 *desired_start_type,
                 *desired_running,
+                &desired,
+            ),
+            OptimizationAction::ScheduledTask {
+                task_path,
+                desired_enabled,
+            } => {
+                inspect_scheduled_task_optimization(backend, task_path, *desired_enabled, &desired)
+            }
+            OptimizationAction::WufbSecurityOnly {
+                defer_feature_days,
+                defer_quality_days,
+            } => inspect_wufb_optimization(
+                backend,
+                *defer_feature_days,
+                *defer_quality_days,
+                &desired,
+            ),
+            OptimizationAction::AppxDebloat { package_name, .. } => {
+                inspect_appx_optimization(backend, package_name, &desired)
+            }
+            OptimizationAction::OptionalFeature {
+                feature_names,
+                desired_enabled,
+            } => inspect_optional_feature_optimization(
+                backend,
+                feature_names,
+                *desired_enabled,
                 &desired,
             ),
         };
@@ -381,6 +408,261 @@ fn inspect_service_optimization(
             }
         }
     }
+}
+
+fn inspect_scheduled_task_optimization(
+    backend: &dyn SystemBackend,
+    task_path: &str,
+    desired_enabled: bool,
+    desired: &DesiredState,
+) -> (LiveItemState, String) {
+    let managed = desired.tasks.get(&task_path.to_ascii_lowercase());
+
+    match backend.tasks().query_task(task_path) {
+        Ok(state) if !state.exists => (
+            LiveItemState::WindowsDefault,
+            format!("Task '{task_path}' not present on this Windows build"),
+        ),
+        Ok(state) => {
+            if let Some((_, expected_enabled, _)) = managed {
+                if state.enabled == *expected_enabled {
+                    (
+                        LiveItemState::WinDustApplied,
+                        format!("Task '{task_path}': {}", enabled_label(state.enabled)),
+                    )
+                } else {
+                    (
+                        LiveItemState::Drifted,
+                        format!(
+                            "Task '{task_path}' drifted: expected {}, live {}",
+                            enabled_label(*expected_enabled),
+                            enabled_label(state.enabled)
+                        ),
+                    )
+                }
+            } else if state.enabled == desired_enabled {
+                (
+                    LiveItemState::UserCustom,
+                    format!(
+                        "Task '{task_path}' already {} outside WinDust",
+                        enabled_label(state.enabled)
+                    ),
+                )
+            } else {
+                (
+                    LiveItemState::WindowsDefault,
+                    format!(
+                        "Task '{task_path}': {} (Windows default)",
+                        enabled_label(state.enabled)
+                    ),
+                )
+            }
+        }
+        Err(err) => {
+            if managed.is_some() {
+                (
+                    LiveItemState::Drifted,
+                    format!("Task '{task_path}' query failed: {err}"),
+                )
+            } else {
+                (
+                    LiveItemState::WindowsDefault,
+                    format!("Task '{task_path}' unavailable: {err}"),
+                )
+            }
+        }
+    }
+}
+
+fn inspect_wufb_optimization(
+    backend: &dyn SystemBackend,
+    defer_feature_days: u32,
+    defer_quality_days: u32,
+    desired: &DesiredState,
+) -> (LiveItemState, String) {
+    let display_version = backend
+        .inspector()
+        .windows_display_version()
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "25H2".to_owned());
+    let entries =
+        wufb_security_only_entries(&display_version, defer_feature_days, defer_quality_days);
+    inspect_registry_optimization(backend, &entries, desired)
+}
+
+fn inspect_appx_optimization(
+    backend: &dyn SystemBackend,
+    package_name: &str,
+    desired: &DesiredState,
+) -> (LiveItemState, String) {
+    let managed = desired
+        .appx_removals
+        .contains_key(&package_name.to_ascii_lowercase());
+
+    match backend.appx().query_appx(package_name) {
+        Ok(state) => {
+            if managed {
+                if !state.is_present() {
+                    (
+                        LiveItemState::WinDustApplied,
+                        format!("Appx '{package_name}' removed by WinDust"),
+                    )
+                } else {
+                    (
+                        LiveItemState::Drifted,
+                        format!(
+                            "Appx '{package_name}' drifted: package is present again (installed={}, provisioned={})",
+                            state.installed_for_user, state.provisioned
+                        ),
+                    )
+                }
+            } else if !state.is_present() {
+                (
+                    LiveItemState::UserCustom,
+                    format!("Appx '{package_name}' not installed (removed outside WinDust)"),
+                )
+            } else {
+                (
+                    LiveItemState::WindowsDefault,
+                    format!(
+                        "Appx '{package_name}' installed (user={}, provisioned={})",
+                        state.installed_for_user, state.provisioned
+                    ),
+                )
+            }
+        }
+        Err(err) => {
+            if managed {
+                (
+                    LiveItemState::Drifted,
+                    format!("Appx '{package_name}' query failed: {err}"),
+                )
+            } else {
+                (
+                    LiveItemState::WindowsDefault,
+                    format!("Appx '{package_name}' unavailable: {err}"),
+                )
+            }
+        }
+    }
+}
+
+fn inspect_optional_feature_optimization(
+    backend: &dyn SystemBackend,
+    feature_names: &[&str],
+    desired_enabled: bool,
+    desired: &DesiredState,
+) -> (LiveItemState, String) {
+    if feature_names.is_empty() {
+        return (
+            LiveItemState::WindowsDefault,
+            "No optional features defined".to_owned(),
+        );
+    }
+
+    let managed = feature_names.iter().any(|name| {
+        desired
+            .optional_features
+            .contains_key(&name.to_ascii_lowercase())
+    });
+
+    if managed {
+        let mut mismatches = Vec::new();
+        for &name in feature_names {
+            let expected = desired
+                .optional_features
+                .get(&name.to_ascii_lowercase())
+                .map_or(desired_enabled, |(_, exp, _)| *exp);
+            match backend.optional_features().query_feature(name) {
+                Ok(OptionalFeatureState::NotAvailable) => {
+                    mismatches.push(format!("{name} not available"));
+                }
+                Ok(state) => {
+                    if state.is_enabled_or_pending() != expected {
+                        mismatches.push(format!(
+                            "{name} expected {}, live {:?}",
+                            enabled_label(expected),
+                            state
+                        ));
+                    }
+                }
+                Err(err) => mismatches.push(format!("{name} query failed: {err}")),
+            }
+        }
+
+        if mismatches.is_empty() {
+            return (
+                LiveItemState::WinDustApplied,
+                format!(
+                    "{}/{} optional feature(s) match active WinDust session",
+                    feature_names.len(),
+                    feature_names.len()
+                ),
+            );
+        }
+
+        return (
+            LiveItemState::Drifted,
+            format!("Optional feature drifted: {}", mismatches.join("; ")),
+        );
+    }
+
+    let mut matched = 0usize;
+    let mut not_available = 0usize;
+    for &name in feature_names {
+        match backend.optional_features().query_feature(name) {
+            Ok(OptionalFeatureState::NotAvailable) => {
+                not_available += 1;
+            }
+            Ok(state) => {
+                if state.is_enabled_or_pending() == desired_enabled {
+                    matched += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if not_available == feature_names.len() {
+        (
+            LiveItemState::WindowsDefault,
+            format!(
+                "Optional feature(s) {} not available on this Windows edition",
+                feature_names.join(", ")
+            ),
+        )
+    } else if matched == feature_names.len() {
+        (
+            LiveItemState::UserCustom,
+            format!(
+                "Optional feature(s) {} already {} outside WinDust",
+                feature_names.join(", "),
+                enabled_label(desired_enabled)
+            ),
+        )
+    } else if matched > 0 {
+        (
+            LiveItemState::UserCustom,
+            format!(
+                "Optional feature(s) partially configured outside WinDust ({matched}/{})",
+                feature_names.len()
+            ),
+        )
+    } else {
+        (
+            LiveItemState::WindowsDefault,
+            format!(
+                "Optional feature(s) {}: {} (Windows default)",
+                feature_names.join(", "),
+                enabled_label(!desired_enabled)
+            ),
+        )
+    }
+}
+
+fn enabled_label(enabled: bool) -> &'static str {
+    if enabled { "enabled" } else { "disabled" }
 }
 
 fn is_policy_registry_path(path: &str) -> bool {

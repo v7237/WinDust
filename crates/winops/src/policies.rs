@@ -17,6 +17,103 @@ pub const BRAVE_POLICY_PATH: &str = r"SOFTWARE\Policies\BraveSoftware\Brave";
 /// Registry path for Mozilla Firefox enterprise policies (`Just the Browser`).
 pub const FIREFOX_POLICY_PATH: &str = r"SOFTWARE\Policies\Mozilla\Firefox";
 
+/// Registry path for official Windows Update for Business (WUfB) deferral policies.
+pub const WINDOWS_UPDATE_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+
+/// Explicit allowlist of official WUfB deferral value names permitted under
+/// `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate`.
+///
+/// Safety invariant: `NoAutoUpdate`, `DisableWindowsUpdateAccess`, `AUOptions`, and any
+/// key disabling Windows Update MUST NEVER be added here.
+pub const WUFB_ALLOWED_VALUE_NAMES: &[&str] = &[
+    "ProductVersion",
+    "TargetReleaseVersion",
+    "TargetReleaseVersionInfo",
+    "DeferFeatureUpdates",
+    "DeferFeatureUpdatesPeriodInDays",
+    "DeferQualityUpdates",
+    "DeferQualityUpdatesPeriodInDays",
+    "ExcludeWUDriversInQualityUpdate",
+];
+
+/// Returns `true` only if `entry` writes to the exact official WUfB deferral allowlist
+/// under `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate`.
+#[must_use]
+pub fn is_allowed_wufb_entry(entry: &RegistryPolicyEntry) -> bool {
+    entry.key.hive == RegHive::Hklm
+        && entry
+            .key
+            .path
+            .eq_ignore_ascii_case(WINDOWS_UPDATE_POLICY_PATH)
+        && WUFB_ALLOWED_VALUE_NAMES
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&entry.key.name))
+}
+
+/// Generates the explicit official Windows Update for Business (WUfB) *Security-Only*
+/// deferral policy entries pinned to the installed Windows 11 `display_version` (e.g. `"24H2"` / `"25H2"`).
+///
+/// Never disables Windows Update or stops `wuauserv`; all entries are 100% reversible via WAL.
+#[must_use]
+pub fn wufb_security_only_entries(
+    display_version: &str,
+    defer_feature_days: u32,
+    defer_quality_days: u32,
+) -> Vec<RegistryPolicyEntry> {
+    let target_release = display_version.trim();
+    vec![
+        string_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "ProductVersion",
+            "Windows 11",
+            "Pin WUfB target product to Windows 11",
+        ),
+        dword_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "TargetReleaseVersion",
+            1,
+            "Enable WUfB target release version lock",
+        ),
+        string_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "TargetReleaseVersionInfo",
+            target_release,
+            "Pin WUfB target release to the currently installed Windows 11 DisplayVersion",
+        ),
+        dword_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "DeferFeatureUpdates",
+            1,
+            "Enable WUfB feature update deferral",
+        ),
+        dword_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "DeferFeatureUpdatesPeriodInDays",
+            defer_feature_days,
+            "Defer major feature updates in days while keeping monthly security updates",
+        ),
+        dword_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "DeferQualityUpdates",
+            1,
+            "Enable WUfB quality update deferral",
+        ),
+        dword_policy(
+            RegHive::Hklm,
+            WINDOWS_UPDATE_POLICY_PATH,
+            "DeferQualityUpdatesPeriodInDays",
+            defer_quality_days,
+            "Defer monthly quality updates briefly before installation",
+        ),
+    ]
+}
+
 /// Functional category grouping granular Windows 11 optimizations in CLI and GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +125,10 @@ pub enum OptimizationCategory {
     Services,
     BrowserHardening,
     Network,
+    ScheduledTasks,
+    WindowsUpdatePolicy,
+    Tier1AppxDebloat,
+    Tier1OptionalFeatures,
 }
 
 impl OptimizationCategory {
@@ -40,6 +141,10 @@ impl OptimizationCategory {
         Self::Services,
         Self::BrowserHardening,
         Self::Network,
+        Self::ScheduledTasks,
+        Self::WindowsUpdatePolicy,
+        Self::Tier1AppxDebloat,
+        Self::Tier1OptionalFeatures,
     ];
 
     /// Canonical snake_case identifier.
@@ -53,6 +158,10 @@ impl OptimizationCategory {
             Self::Services => "services",
             Self::BrowserHardening => "browser_hardening",
             Self::Network => "network",
+            Self::ScheduledTasks => "scheduled_tasks",
+            Self::WindowsUpdatePolicy => "windows_update_policy",
+            Self::Tier1AppxDebloat => "tier1_appx_debloat",
+            Self::Tier1OptionalFeatures => "tier1_optional_features",
         }
     }
 
@@ -67,6 +176,10 @@ impl OptimizationCategory {
             Self::Services => "Safe Services",
             Self::BrowserHardening => "Browser Hardening",
             Self::Network => "Network & Updates UX",
+            Self::ScheduledTasks => "Scheduled Telemetry Tasks",
+            Self::WindowsUpdatePolicy => "Windows Update Policy (WUfB)",
+            Self::Tier1AppxDebloat => "Tier 1: Appx Bloatware Removal",
+            Self::Tier1OptionalFeatures => "Tier 1: Windows Optional Features",
         }
     }
 
@@ -95,6 +208,18 @@ impl OptimizationCategory {
             Self::Network => {
                 "Disable P2P Delivery Optimization and network throttling while keeping Windows Update intact."
             }
+            Self::ScheduledTasks => {
+                "Reversibly disable Windows telemetry and CEIP scheduled tasks without ever deleting them."
+            }
+            Self::WindowsUpdatePolicy => {
+                "Configure official Windows Update for Business security-only deferral policies without disabling Windows Update."
+            }
+            Self::Tier1AppxDebloat => {
+                "Explicit opt-in removal of consumer Appx packages (rollback restores online via Microsoft Store or WinGet)."
+            }
+            Self::Tier1OptionalFeatures => {
+                "Explicit opt-in DISM management of WSL2, Windows Sandbox, and Hyper-V (may require a reboot)."
+            }
         }
     }
 }
@@ -109,6 +234,18 @@ pub enum OptimizationSafety {
     OptIn,
 }
 
+/// Reversibility tier strictly separating offline-reversible Tier 0 tweaks from explicit opt-in Tier 1 actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationTier {
+    /// 100% offline reversible via registry, SCM, or task enable/disable.
+    #[default]
+    Tier0,
+    /// Explicit opt-in only (`--allow-tier1` / reinforced GUI modal): Appx removal (online Store/WinGet restore)
+    /// or Windows Optional Features (may require reboot).
+    Tier1,
+}
+
 /// Concrete reversible system operation carried out by an `OptimizationItem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptimizationAction {
@@ -121,6 +258,29 @@ pub enum OptimizationAction {
         desired_running: bool,
         /// Optional app ID required to be present or planned before this service may be modified.
         requires_app: Option<&'static str>,
+    },
+    /// Reversible enable/disable toggle on a built-in Windows Scheduled Task (NEVER deleted).
+    ScheduledTask {
+        task_path: &'static str,
+        desired_enabled: bool,
+    },
+    /// Dynamic Windows Update for Business (WUfB) security-only deferral policy resolved against
+    /// the machine's live `DisplayVersion` during planning.
+    WufbSecurityOnly {
+        defer_feature_days: u32,
+        defer_quality_days: u32,
+    },
+    /// Tier 1 opt-in removal of a consumer Appx package (restored online via Microsoft Store/WinGet).
+    AppxDebloat {
+        package_name: &'static str,
+        package_family_name: &'static str,
+        store_id: &'static str,
+        remove_provisioned: bool,
+    },
+    /// Tier 1 opt-in Windows Optional Feature toggle via DISM (`/NoRestart`).
+    OptionalFeature {
+        feature_names: &'static [&'static str],
+        desired_enabled: bool,
     },
 }
 
@@ -138,6 +298,16 @@ pub struct OptimizationItem {
 }
 
 impl OptimizationItem {
+    /// Returns the reversibility tier (`Tier0` offline-reversible vs `Tier1` explicit opt-in).
+    #[must_use]
+    pub const fn tier(&self) -> OptimizationTier {
+        match self.category {
+            OptimizationCategory::Tier1AppxDebloat
+            | OptimizationCategory::Tier1OptionalFeatures => OptimizationTier::Tier1,
+            _ => OptimizationTier::Tier0,
+        }
+    }
+
     /// Returns `true` if applying this optimization requires Administrator (UAC) privileges.
     #[must_use]
     pub fn requires_admin(&self) -> bool {
@@ -145,7 +315,13 @@ impl OptimizationItem {
             OptimizationAction::Registry(entries) => {
                 entries.iter().any(|entry| entry.key.hive == RegHive::Hklm)
             }
-            OptimizationAction::Service { .. } => true,
+            OptimizationAction::Service { .. }
+            | OptimizationAction::ScheduledTask { .. }
+            | OptimizationAction::WufbSecurityOnly { .. }
+            | OptimizationAction::OptionalFeature { .. } => true,
+            OptimizationAction::AppxDebloat {
+                remove_provisioned, ..
+            } => *remove_provisioned,
         }
     }
 }
@@ -227,14 +403,17 @@ pub fn optimization_ids_for_tweak(tweak: TweakId) -> Vec<&'static str> {
         .collect()
 }
 
-/// Returns all `OptimizationSafety::Safe` optimization IDs that have no app prerequisite
-/// (safe to apply standalone even in app-free profiles such as `safe-debloat`).
+/// Returns all `OptimizationTier::Tier0` + `OptimizationSafety::Safe` optimization IDs
+/// that have no app prerequisite (safe to apply standalone even in app-free profiles such as `safe-debloat`).
+///
+/// Safety invariant: NEVER includes any `OptimizationTier::Tier1` optimization.
 #[must_use]
 pub fn default_safe_optimization_ids() -> Vec<&'static str> {
     all_optimizations()
         .iter()
         .filter(|item| {
-            item.safety == OptimizationSafety::Safe
+            item.tier() == OptimizationTier::Tier0
+                && item.safety == OptimizationSafety::Safe
                 && !matches!(
                     item.action,
                     OptimizationAction::Service {
@@ -273,7 +452,7 @@ pub fn tweak_policies_require_admin(tweak: TweakId) -> bool {
 }
 
 fn build_all_optimizations() -> Vec<OptimizationItem> {
-    let mut items = Vec::with_capacity(49);
+    let mut items = Vec::with_capacity(71);
     items.extend(privacy_telemetry_items());
     items.extend(ai_copilot_items());
     items.extend(shell_explorer_items());
@@ -281,6 +460,10 @@ fn build_all_optimizations() -> Vec<OptimizationItem> {
     items.extend(service_items());
     items.extend(browser_hardening_items());
     items.extend(network_items());
+    items.extend(scheduled_task_items());
+    items.extend(windows_update_policy_items());
+    items.extend(tier1_appx_debloat_items());
+    items.extend(tier1_optional_feature_items());
     items
 }
 
@@ -1354,6 +1537,338 @@ fn network_items() -> Vec<OptimizationItem> {
     ]
 }
 
+fn scheduled_task_items() -> Vec<OptimizationItem> {
+    vec![
+        OptimizationItem {
+            id: "task_compat_appraiser",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable Compatibility Appraiser Task",
+            description: "Disables the background Microsoft Compatibility Appraiser telemetry scan without deleting the task.",
+            impact: "Eliminates periodic telemetry disk spikes",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_program_data_updater",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable ProgramDataUpdater Task",
+            description: "Disables the Application Experience ProgramDataUpdater telemetry collection task.",
+            impact: "Reduces app telemetry collection",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Application Experience\ProgramDataUpdater",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_ceip_consolidator",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable CEIP Consolidator Task",
+            description: "Disables the Customer Experience Improvement Program Consolidator task.",
+            impact: "Stops periodic CEIP aggregation",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_ceip_usb",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable CEIP USB Telemetry Task",
+            description: "Disables the Customer Experience Improvement Program UsbCeip hardware telemetry task.",
+            impact: "Stops USB usage telemetry uploads",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_feedback_dmclient",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable Feedback DmClient Task",
+            description: "Disables the SIUF Feedback DmClient background diagnostic prompt task.",
+            impact: "Stops scheduled feedback prompts",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Feedback\Siuf\DmClient",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_maps_updates",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable Offline Maps Update Task",
+            description: "Disables the background Windows Maps automatic map-download scheduled task.",
+            impact: "Prevents background offline map checks",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Maps\MapsUpdateTask",
+                desired_enabled: false,
+            },
+        },
+        OptimizationItem {
+            id: "task_wer_queue",
+            category: OptimizationCategory::ScheduledTasks,
+            title: "Disable WER QueueReporting Task",
+            description: "Disables the scheduled Windows Error Reporting QueueReporting upload task.",
+            impact: "Stops scheduled crash report uploads",
+            safety: OptimizationSafety::Safe,
+            legacy_tweak: None,
+            action: OptimizationAction::ScheduledTask {
+                task_path: r"\Microsoft\Windows\Windows Error Reporting\QueueReporting",
+                desired_enabled: false,
+            },
+        },
+    ]
+}
+
+fn windows_update_policy_items() -> Vec<OptimizationItem> {
+    vec![
+        OptimizationItem {
+            id: "wu_security_only_wufb",
+            category: OptimizationCategory::WindowsUpdatePolicy,
+            title: "WUfB Security-Only Deferral Policy",
+            description: "Applies official Windows Update for Business policies (Pro/Enterprise/Education): pins TargetReleaseVersion to your current DisplayVersion, defers feature updates by 365 days and quality updates by 4 days without disabling Windows Update.",
+            impact: "Keeps security updates while deferring feature churn",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::WufbSecurityOnly {
+                defer_feature_days: 365,
+                defer_quality_days: 4,
+            },
+        },
+        OptimizationItem {
+            id: "wu_exclude_drivers",
+            category: OptimizationCategory::WindowsUpdatePolicy,
+            title: "Exclude Drivers from Quality Updates",
+            description: "Sets official WUfB ExcludeWUDriversInQualityUpdate policy so Windows Update quality updates do not overwrite manually installed GPU or chipset drivers.",
+            impact: "Prevents surprise driver rollbacks",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::Registry(vec![dword_policy(
+                RegHive::Hklm,
+                WINDOWS_UPDATE_POLICY_PATH,
+                "ExcludeWUDriversInQualityUpdate",
+                1,
+                "Exclude drivers from Windows Update quality updates via official WUfB policy",
+            )]),
+        },
+    ]
+}
+
+fn tier1_appx_debloat_items() -> Vec<OptimizationItem> {
+    vec![
+        OptimizationItem {
+            id: "appx_clipchamp",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Clipchamp Video Editor",
+            description: "Removes preinstalled Microsoft Clipchamp Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes preinstalled consumer video editor",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Clipchamp.Clipchamp",
+                package_family_name: "Clipchamp.Clipchamp_yxz26nhyzhsrt",
+                store_id: "9P1J8S7CCWWT",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_bing_news",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft Bing News",
+            description: "Removes Microsoft News Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes Bing News consumer app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.BingNews",
+                package_family_name: "Microsoft.BingNews_8wekyb3d8bbwe",
+                store_id: "9WZDNCRFHVFW",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_bing_weather",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft Bing Weather",
+            description: "Removes MSN Weather Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes Bing Weather consumer app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.BingWeather",
+                package_family_name: "Microsoft.BingWeather_8wekyb3d8bbwe",
+                store_id: "9WZDNCRFJ3Q2",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_solitaire",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft Solitaire Collection",
+            description: "Removes Microsoft Solitaire Collection Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes preinstalled game bloat",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.MicrosoftSolitaireCollection",
+                package_family_name: "Microsoft.MicrosoftSolitaireCollection_8wekyb3d8bbwe",
+                store_id: "9WZDNCRFHWD2",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_todos",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft To Do",
+            description: "Removes Microsoft To Do Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes preinstalled To Do app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.Todos",
+                package_family_name: "Microsoft.Todos_8wekyb3d8bbwe",
+                store_id: "9NBLGGH5R558",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_feedback_hub",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Windows Feedback Hub",
+            description: "Removes Windows Feedback Hub Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes Feedback Hub consumer app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.WindowsFeedbackHub",
+                package_family_name: "Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe",
+                store_id: "9NBLGGH4R32N",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_power_automate",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Power Automate Desktop",
+            description: "Removes Power Automate Desktop Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes unused Power Automate runtime",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.PowerAutomateDesktop",
+                package_family_name: "Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe",
+                store_id: "9NFTCH6J7FHV",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_outlook_new",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Outlook for Windows (New)",
+            description: "Removes the preinstalled WebView2 Outlook for Windows Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes web-wrapped Outlook app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.OutlookForWindows",
+                package_family_name: "Microsoft.OutlookForWindows_8wekyb3d8bbwe",
+                store_id: "9NRX63209R7B",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_teams_consumer",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft Teams (Consumer)",
+            description: "Removes preinstalled Microsoft Teams consumer chat Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes consumer Teams chat app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "MicrosoftTeams",
+                package_family_name: "MicrosoftTeams_8wekyb3d8bbwe",
+                store_id: "XP8BT8DW290MPQ",
+                remove_provisioned: true,
+            },
+        },
+        OptimizationItem {
+            id: "appx_get_help_tips",
+            category: OptimizationCategory::Tier1AppxDebloat,
+            title: "Remove Microsoft Tips (Get Started)",
+            description: "Removes preinstalled Microsoft Tips / Get Started Appx and provisioned package. Rollback restores online via Microsoft Store/WinGet.",
+            impact: "Removes Windows Tips promotional app",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::AppxDebloat {
+                package_name: "Microsoft.Getstarted",
+                package_family_name: "Microsoft.Getstarted_8wekyb3d8bbwe",
+                store_id: "9WZDNCRFHJ8P",
+                remove_provisioned: true,
+            },
+        },
+    ]
+}
+
+fn tier1_optional_feature_items() -> Vec<OptimizationItem> {
+    vec![
+        OptimizationItem {
+            id: "feature_wsl2",
+            category: OptimizationCategory::Tier1OptionalFeatures,
+            title: "Enable Windows Subsystem for Linux (WSL2)",
+            description: "Enables Microsoft-Windows-Subsystem-Linux and VirtualMachinePlatform via DISM (/NoRestart). Available on Windows 11 Home, Pro, Enterprise, and Education.",
+            impact: "Enables Linux kernel & containers (reboot required)",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::OptionalFeature {
+                feature_names: &[
+                    "Microsoft-Windows-Subsystem-Linux",
+                    "VirtualMachinePlatform",
+                ],
+                desired_enabled: true,
+            },
+        },
+        OptimizationItem {
+            id: "feature_windows_sandbox",
+            category: OptimizationCategory::Tier1OptionalFeatures,
+            title: "Enable Windows Sandbox",
+            description: "Enables Containers-DisposableClientVM via DISM (/NoRestart) for disposable isolated desktop sessions (requires Windows 11 Pro/Enterprise/Education).",
+            impact: "Lightweight disposable VM (reboot required)",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::OptionalFeature {
+                feature_names: &["Containers-DisposableClientVM"],
+                desired_enabled: true,
+            },
+        },
+        OptimizationItem {
+            id: "feature_hyper_v",
+            category: OptimizationCategory::Tier1OptionalFeatures,
+            title: "Enable Hyper-V Platform & Tools",
+            description: "Enables Microsoft-Hyper-V-All via DISM (/NoRestart) for native Type-1 virtualization (requires Windows 11 Pro/Enterprise/Education).",
+            impact: "Full Hyper-V virtualization (reboot required)",
+            safety: OptimizationSafety::OptIn,
+            legacy_tweak: None,
+            action: OptimizationAction::OptionalFeature {
+                feature_names: &["Microsoft-Hyper-V-All"],
+                desired_enabled: true,
+            },
+        },
+    ]
+}
+
 fn chrome_policies() -> Vec<RegistryPolicyEntry> {
     vec![
         dword_policy(
@@ -1747,7 +2262,7 @@ mod tests {
     #[test]
     fn granular_optimizations_are_unique_complete_and_cover_all_categories() {
         let all = all_optimizations();
-        assert_eq!(all.len(), 49);
+        assert_eq!(all.len(), 71);
 
         let mut ids = HashSet::new();
         for item in all {
@@ -1762,12 +2277,47 @@ mod tests {
             assert!(!item.impact.trim().is_empty());
             assert_eq!(find_optimization(item.id).as_ref(), Some(item));
 
-            if let OptimizationAction::Registry(entries) = &item.action {
-                assert!(
-                    !entries.is_empty(),
-                    "registry optimization '{}' must have at least 1 entry",
-                    item.id
-                );
+            match &item.action {
+                OptimizationAction::Registry(entries) => {
+                    assert!(
+                        !entries.is_empty(),
+                        "registry optimization '{}' must have at least 1 entry",
+                        item.id
+                    );
+                }
+                OptimizationAction::ScheduledTask { task_path, .. } => {
+                    assert!(
+                        task_path.starts_with('\\'),
+                        "scheduled task '{}' must use rooted path",
+                        item.id
+                    );
+                }
+                OptimizationAction::AppxDebloat {
+                    package_name,
+                    package_family_name,
+                    store_id,
+                    ..
+                } => {
+                    assert!(!package_name.trim().is_empty());
+                    assert!(!package_family_name.trim().is_empty());
+                    assert!(!store_id.trim().is_empty());
+                    assert_eq!(item.tier(), OptimizationTier::Tier1);
+                    assert_eq!(item.safety, OptimizationSafety::OptIn);
+                }
+                OptimizationAction::OptionalFeature { feature_names, .. } => {
+                    assert!(!feature_names.is_empty());
+                    assert_eq!(item.tier(), OptimizationTier::Tier1);
+                    assert_eq!(item.safety, OptimizationSafety::OptIn);
+                }
+                OptimizationAction::WufbSecurityOnly {
+                    defer_feature_days,
+                    defer_quality_days,
+                } => {
+                    assert!(*defer_feature_days > 0);
+                    assert!(*defer_quality_days > 0);
+                    assert_eq!(item.tier(), OptimizationTier::Tier0);
+                }
+                OptimizationAction::Service { .. } => {}
             }
         }
 
@@ -1787,7 +2337,7 @@ mod tests {
             .filter_map(|id| find_optimization(id))
             .flat_map(|item| match item.action {
                 OptimizationAction::Registry(entries) => entries,
-                OptimizationAction::Service { .. } => Vec::new(),
+                _ => Vec::new(),
             })
             .collect();
         assert_eq!(
@@ -1795,26 +2345,56 @@ mod tests {
             policies_for_tweak(TweakId::Win11Debloat).len()
         );
 
-        // Default safe IDs never include app-gated services like WSearch.
+        // Default safe IDs are strictly Tier 0 only and never include app-gated services or Tier 1.
         let safe_ids = default_safe_optimization_ids();
         assert!(!safe_ids.is_empty());
         assert!(!safe_ids.contains(&"svc_wsearch_disable"));
         assert!(safe_ids.contains(&"browser_firefox_jtb"));
         assert!(safe_ids.contains(&"svc_diagtrack_disable"));
+        assert!(safe_ids.contains(&"task_compat_appraiser"));
+        assert!(!safe_ids.contains(&"wu_security_only_wufb"));
+        for id in &safe_ids {
+            let item = find_optimization(id).expect("safe id must exist");
+            assert_eq!(
+                item.tier(),
+                OptimizationTier::Tier0,
+                "default_safe_optimization_ids must NEVER include Tier 1 item '{id}'"
+            );
+        }
     }
 
     #[test]
-    fn policies_and_optimizations_never_touch_security_or_windows_update() {
-        let forbidden_fragments = [
+    fn policies_and_optimizations_never_touch_security_or_disable_windows_update() {
+        let always_forbidden_fragments = [
             "defender",
             "smartscreen",
             "firewall",
-            "windowsupdate",
-            "windows update",
             "userchoice",
             "explorer.exe",
             "disableappupdate",
+            "noautoupdate",
+            "disablewindowsupdateaccess",
+            "auoptions",
         ];
+
+        let check_entry = |origin: &str, entry: &RegistryPolicyEntry| {
+            let path_lower = entry.key.path.to_ascii_lowercase();
+            let name_lower = entry.key.name.to_ascii_lowercase();
+            for forbidden in always_forbidden_fragments {
+                assert!(
+                    !path_lower.contains(forbidden) && !name_lower.contains(forbidden),
+                    "{origin} policy {:?} illegally touches forbidden area '{forbidden}'",
+                    entry.key
+                );
+            }
+            if path_lower.contains("windowsupdate") || path_lower.contains("windows update") {
+                assert!(
+                    is_allowed_wufb_entry(entry),
+                    "{origin} policy {:?} under WindowsUpdate is outside the explicit WUfB deferral allowlist",
+                    entry.key
+                );
+            }
+        };
 
         let all_tweaks = [
             TweakId::Win11Debloat,
@@ -1827,15 +2407,7 @@ mod tests {
 
         for tweak in all_tweaks {
             for entry in policies_for_tweak(tweak) {
-                let path_lower = entry.key.path.to_ascii_lowercase();
-                let name_lower = entry.key.name.to_ascii_lowercase();
-                for forbidden in forbidden_fragments {
-                    assert!(
-                        !path_lower.contains(forbidden) && !name_lower.contains(forbidden),
-                        "policy {:?} illegally touches forbidden area '{forbidden}'",
-                        entry.key
-                    );
-                }
+                check_entry("legacy tweak", &entry);
             }
         }
 
@@ -1844,16 +2416,17 @@ mod tests {
             match &item.action {
                 OptimizationAction::Registry(entries) => {
                     for entry in entries {
-                        let path_lower = entry.key.path.to_ascii_lowercase();
-                        let name_lower = entry.key.name.to_ascii_lowercase();
-                        for forbidden in forbidden_fragments {
-                            assert!(
-                                !path_lower.contains(forbidden) && !name_lower.contains(forbidden),
-                                "optimization '{}' policy {:?} illegally touches '{forbidden}'",
-                                item.id,
-                                entry.key
-                            );
-                        }
+                        check_entry(item.id, entry);
+                    }
+                }
+                OptimizationAction::WufbSecurityOnly {
+                    defer_feature_days,
+                    defer_quality_days,
+                } => {
+                    for entry in
+                        wufb_security_only_entries("25H2", *defer_feature_days, *defer_quality_days)
+                    {
+                        check_entry(item.id, &entry);
                     }
                 }
                 OptimizationAction::Service { service_name, .. } => {
@@ -1864,7 +2437,63 @@ mod tests {
                         item.id
                     );
                 }
+                OptimizationAction::ScheduledTask { .. }
+                | OptimizationAction::AppxDebloat { .. }
+                | OptimizationAction::OptionalFeature { .. } => {}
             }
         }
+    }
+
+    #[test]
+    fn wufb_allowlist_and_security_only_entries_match_contract() {
+        let entries = wufb_security_only_entries("25H2", 365, 4);
+        assert_eq!(entries.len(), 7);
+        assert!(entries.iter().all(is_allowed_wufb_entry));
+
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.key.name == name)
+                .unwrap_or_else(|| panic!("missing WUfB key {name}"))
+        };
+        assert_eq!(
+            find("ProductVersion").desired,
+            RegValue::String("Windows 11".to_owned())
+        );
+        assert_eq!(find("TargetReleaseVersion").desired, RegValue::Dword(1));
+        assert_eq!(
+            find("TargetReleaseVersionInfo").desired,
+            RegValue::String("25H2".to_owned())
+        );
+        assert_eq!(find("DeferFeatureUpdates").desired, RegValue::Dword(1));
+        assert_eq!(
+            find("DeferFeatureUpdatesPeriodInDays").desired,
+            RegValue::Dword(365)
+        );
+        assert_eq!(find("DeferQualityUpdates").desired, RegValue::Dword(1));
+        assert_eq!(
+            find("DeferQualityUpdatesPeriodInDays").desired,
+            RegValue::Dword(4)
+        );
+
+        // Forbidden Windows Update disabling keys must ALWAYS be rejected by the allowlist.
+        for bad_name in ["NoAutoUpdate", "DisableWindowsUpdateAccess", "AUOptions"] {
+            let bad = dword_policy(
+                RegHive::Hklm,
+                WINDOWS_UPDATE_POLICY_PATH,
+                bad_name,
+                1,
+                "bad",
+            );
+            assert!(!is_allowed_wufb_entry(&bad));
+        }
+        let bad_subkey = dword_policy(
+            RegHive::Hklm,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+            "NoAutoUpdate",
+            1,
+            "bad",
+        );
+        assert!(!is_allowed_wufb_entry(&bad_subkey));
     }
 }

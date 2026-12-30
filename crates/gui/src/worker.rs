@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -9,19 +10,24 @@ use windust_catalog::{
     save_user_profile, sync_catalog,
 };
 use windust_core::{
-    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, Engine, ExecutionPlan,
-    LiveStateSnapshot, PlanOptions, PlanSource, PreflightOptions, PreflightReport, RollbackReport,
-    RollbackTarget, StatusReport, WinDustPaths, export_plan_to_powershell,
+    ApplyOptions, ApplyReport, DoctorFixReport, DoctorReport, DriftGuardConfig, DriftGuardStatus,
+    Engine, ExecutionPlan, LiveStateSnapshot, PlanOptions, PlanSource, PreflightOptions,
+    PreflightReport, RollbackReport, RollbackTarget, StatusReport, UpgradeOptions, UpgradeReport,
+    WinDustPaths, export_plan_to_powershell,
 };
-use windust_winops::{InstallProbe, SystemBackend};
+use windust_winops::{
+    InstallProbe, MaintenanceResult, MaintenanceTaskId, SystemBackend, WindowsEdition,
+};
 
 /// Callback invoked ONCE per emitted `WorkerEvent` to wake the event-driven UI loop.
 pub type RepaintNotifier = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Snapshot of read-only system metadata displayed in the left navigation rail.
+/// Snapshot of read-only system metadata displayed in the left navigation rail and Home-edition notices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemSnapshot {
     pub windows_build: Option<u32>,
+    pub windows_display_version: Option<String>,
+    pub windows_edition: Option<WindowsEdition>,
     pub elevated: Option<bool>,
     pub winget_available: bool,
 }
@@ -66,6 +72,19 @@ pub enum WorkerCmd {
         plan: ExecutionPlan,
     },
     SyncCatalog,
+    UpgradeApps {
+        dry_run: bool,
+    },
+    RefreshDriftGuard,
+    EnableDriftGuard {
+        config: DriftGuardConfig,
+    },
+    DisableDriftGuard,
+    RunMaintenance {
+        task: MaintenanceTaskId,
+        dry_run: bool,
+        cancel: Arc<AtomicBool>,
+    },
     OpenDefaultApps,
     Shutdown,
 }
@@ -80,6 +99,7 @@ pub enum WorkerEvent {
         plan: Result<ExecutionPlan, String>,
         preflight: PreflightReport,
         doctor: Result<DoctorReport, String>,
+        drift_guard: Result<DriftGuardStatus, String>,
         status: Result<StatusReport, String>,
     },
     LiveStateRefreshed {
@@ -135,6 +155,26 @@ pub enum WorkerEvent {
     },
     CatalogSynced {
         result: Result<(Arc<Catalog>, CatalogTrustState), String>,
+    },
+    UpgradeAppsFinished {
+        result: Result<UpgradeReport, String>,
+        probes: Vec<(String, InstallProbe)>,
+    },
+    DriftGuardRefreshed {
+        result: Result<DriftGuardStatus, String>,
+    },
+    DriftGuardUpdated {
+        enabled_action: bool,
+        result: Result<DriftGuardStatus, String>,
+    },
+    MaintenanceLogLine {
+        task: MaintenanceTaskId,
+        line: String,
+        is_stderr: bool,
+    },
+    MaintenanceFinished {
+        task: MaintenanceTaskId,
+        result: Result<MaintenanceResult, String>,
     },
     DefaultAppsOpened {
         result: Result<(), String>,
@@ -240,9 +280,20 @@ fn collect_system_snapshot(backend: &dyn SystemBackend) -> SystemSnapshot {
     let inspector = backend.inspector();
     SystemSnapshot {
         windows_build: inspector.windows_build().ok(),
+        windows_display_version: inspector.windows_display_version().ok(),
+        windows_edition: inspector.windows_edition().ok(),
         elevated: inspector.is_elevated().ok(),
         winget_available: inspector.winget_available(),
     }
+}
+
+fn resolve_windust_cli_exe() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("windust.exe");
+    }
+    PathBuf::from("windust.exe")
 }
 
 fn probe_all_apps(engine: &Engine<'_>, catalog: &Catalog) -> Vec<(String, InstallProbe)> {
@@ -326,6 +377,7 @@ fn worker_loop(
                     },
                 );
                 let doctor = engine.doctor().map_err(|e| e.to_string());
+                let drift_guard = engine.drift_guard_status().map_err(|e| e.to_string());
                 let status = engine.status().map_err(|e| e.to_string());
 
                 emit(
@@ -338,6 +390,7 @@ fn worker_loop(
                         plan: plan_res.map_err(|e| e.to_string()),
                         preflight,
                         doctor,
+                        drift_guard,
                         status,
                     },
                 );
@@ -509,6 +562,83 @@ fn worker_loop(
                     Err(err) => Err(err.to_string()),
                 };
                 emit(&evt_tx, &notifier, WorkerEvent::CatalogSynced { result });
+            }
+
+            WorkerCmd::UpgradeApps { dry_run } => {
+                let opts = UpgradeOptions {
+                    dry_run,
+                    filter_app_id: None,
+                };
+                let result = engine
+                    .upgrade_managed_apps(catalog_trust.clone(), &opts)
+                    .map_err(|e| e.to_string());
+                let probes = probe_all_apps(&engine, catalog.as_ref());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::UpgradeAppsFinished { result, probes },
+                );
+            }
+
+            WorkerCmd::RefreshDriftGuard => {
+                let result = engine.drift_guard_status().map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::DriftGuardRefreshed { result },
+                );
+            }
+
+            WorkerCmd::EnableDriftGuard { config } => {
+                let exe = resolve_windust_cli_exe();
+                let result = engine
+                    .enable_drift_guard(&exe, &config)
+                    .map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::DriftGuardUpdated {
+                        enabled_action: true,
+                        result,
+                    },
+                );
+            }
+
+            WorkerCmd::DisableDriftGuard => {
+                let result = engine.disable_drift_guard().map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::DriftGuardUpdated {
+                        enabled_action: false,
+                        result,
+                    },
+                );
+            }
+
+            WorkerCmd::RunMaintenance {
+                task,
+                dry_run,
+                cancel,
+            } => {
+                let result = engine
+                    .run_maintenance_task(task, dry_run, cancel.as_ref(), &mut |log_event| {
+                        emit(
+                            &evt_tx,
+                            &notifier,
+                            WorkerEvent::MaintenanceLogLine {
+                                task: log_event.task,
+                                line: log_event.line,
+                                is_stderr: log_event.is_stderr,
+                            },
+                        );
+                    })
+                    .map_err(|e| e.to_string());
+                emit(
+                    &evt_tx,
+                    &notifier,
+                    WorkerEvent::MaintenanceFinished { task, result },
+                );
             }
 
             WorkerCmd::OpenDefaultApps => {

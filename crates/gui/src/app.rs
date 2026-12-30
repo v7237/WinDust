@@ -108,12 +108,13 @@ impl WinDustGuiApp {
                 theme::hairline_divider(ui);
                 ui.add_space(10.0);
 
-                // 5 Dedicated Navigation Sections with 14px geometric icons + counters.
+                // 6 Dedicated Navigation Sections with 14px geometric icons + counters.
                 let opt_count = self.state.selected_optimizations.len();
                 let app_count = self.state.selected_apps.len();
                 let step_count = self.state.planned_step_count();
                 let drift_count = self.state.drift_count();
                 let active_sessions = self.state.active_session_count();
+                let maint_running = self.state.maintenance_running.is_some();
 
                 self.nav_item(
                     ui,
@@ -140,6 +141,11 @@ impl WinDustGuiApp {
                     NavTab::Rollback,
                     (active_sessions > 0).then_some((active_sessions.to_string(), Tone::Accent)),
                 );
+                self.nav_item(
+                    ui,
+                    NavTab::Maintenance,
+                    maint_running.then_some(("RUN".to_owned(), Tone::Warn)),
+                );
 
                 // Bottom static telemetry snapshot
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -150,17 +156,29 @@ impl WinDustGuiApp {
                         .inner_margin(Margin::symmetric(10, 9))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let build_text = self
-                                .state
-                                .system
-                                .windows_build
-                                .map_or_else(|| "Win11 --".to_owned(), |b| format!("Win11 {b}"));
+                            let build_text = match (
+                                self.state.system.windows_display_version.as_deref(),
+                                self.state.system.windows_build,
+                            ) {
+                                (Some(ver), Some(b)) if !ver.is_empty() => {
+                                    format!("Win11 {ver} ({b})")
+                                }
+                                (_, Some(b)) => format!("Win11 {b}"),
+                                _ => "Win11 --".to_owned(),
+                            };
                             ui.label(
                                 RichText::new(build_text)
                                     .monospace()
                                     .size(11.0)
                                     .color(TEXT_PRIMARY),
                             );
+                            if let Some(edition) = &self.state.system.windows_edition {
+                                ui.label(
+                                    RichText::new(edition.display_label())
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
                             ui.add_space(5.0);
                             ui.horizontal_wrapped(|ui| {
                                 match self.state.system.elevated {
@@ -300,6 +318,9 @@ impl WinDustGuiApp {
                             NavTab::Rollback => {
                                 views::rollback::draw_header_actions(ui, &mut self.state, queue);
                             }
+                            NavTab::Maintenance => {
+                                views::maintenance::draw_header_actions(ui, &mut self.state, queue);
+                            }
                         }
                     });
                 });
@@ -357,6 +378,8 @@ impl WinDustGuiApp {
                         step_count,
                         requires_admin,
                         custom_overrides,
+                        has_tier1_steps,
+                        tier1_warnings,
                     } => {
                         ui.label(
                             RichText::new(format!(
@@ -374,6 +397,37 @@ impl WinDustGuiApp {
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                         );
+                        if *has_tier1_steps {
+                            ui.add_space(8.0);
+                            theme::banner_frame(Tone::Warn).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    theme::pill_badge(ui, "TIER 1 OPT-IN", Tone::Warn);
+                                    ui.label(
+                                        RichText::new("Reinforced Tier 1 confirmation required")
+                                            .size(11.8)
+                                            .color(Tone::Warn.fg())
+                                            .strong(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "This plan includes opt-in Tier 1 changes outside offline-only Tier 0 presets. Review these caveats before continuing:",
+                                    )
+                                    .size(11.2)
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(3.0);
+                                for warning in tier1_warnings {
+                                    ui.label(
+                                        RichText::new(format!("  - {warning}"))
+                                            .size(11.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                }
+                            });
+                        }
                         if !custom_overrides.is_empty() {
                             ui.add_space(8.0);
                             theme::banner_frame(Tone::Warn).show(ui, |ui| {
@@ -472,9 +526,15 @@ impl WinDustGuiApp {
                             theme::danger_button(ui, "Confirm Rollback", !self.state.is_busy())
                                 .clicked()
                         }
-                        PendingConfirm::ApplyPlan { .. } => {
-                            theme::primary_button(ui, "Confirm Apply", !self.state.is_busy())
-                                .clicked()
+                        PendingConfirm::ApplyPlan {
+                            has_tier1_steps, ..
+                        } => {
+                            let label = if *has_tier1_steps {
+                                "Confirm Tier 1 Apply"
+                            } else {
+                                "Confirm Apply"
+                            };
+                            theme::primary_button(ui, label, !self.state.is_busy()).clicked()
                         }
                         PendingConfirm::RepairDrift { .. } => {
                             theme::primary_button(ui, "Confirm Repair", !self.state.is_busy())
@@ -656,6 +716,9 @@ impl eframe::App for WinDustGuiApp {
                 }
                 NavTab::Rollback => {
                     views::rollback::draw(ui, &mut self.state, &mut queue);
+                }
+                NavTab::Maintenance => {
+                    views::maintenance::draw(ui, &mut self.state, &mut queue);
                 }
             });
 

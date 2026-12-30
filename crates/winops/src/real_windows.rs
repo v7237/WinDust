@@ -7,11 +7,14 @@ use reqwest::blocking::Client;
 use reqwest::redirect;
 use sha2::{Digest, Sha256};
 
+pub use crate::maintenance::RealMaintenanceRunner;
 use crate::providers::{GitHubReleaseProvider, WinGetProvider};
 use crate::traits::{
-    AutostartOps, DownloadedFile, Downloader, MAX_DOWNLOAD_BYTES, PackageProvider, RegHive,
-    RegValue, RegistryKeySpec, RegistryOps, ServiceOps, SystemBackend, SystemInspector,
-    WinOpsError, format_command_line, is_allowed_download_url,
+    AppxOps, AppxPackageState, AutostartOps, DownloadedFile, Downloader, DriftGuardTrigger,
+    MAX_DOWNLOAD_BYTES, MaintenanceRunner, OptionalFeatureOps, OptionalFeatureState,
+    PackageProvider, RegHive, RegValue, RegistryKeySpec, RegistryOps, ScheduledTaskSpec,
+    ServiceOps, SystemBackend, SystemInspector, TaskSchedulerOps, WinOpsError, format_command_line,
+    is_allowed_download_url, is_windust_owned_task, quote_windows_path,
 };
 
 /// HKCU Registry path for per-user Run autostart entries.
@@ -313,7 +316,7 @@ impl AutostartOps for RealAutostartOps {
     }
 }
 
-/// Real Windows 11 system inspector (build, elevation, disk space, pending reboot, restore point, settings).
+/// Real Windows 11 system inspector (build, edition, display version, elevation, disk space, pending reboot, restore point, settings).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealSystemInspector;
 
@@ -324,12 +327,325 @@ impl RealSystemInspector {
     }
 }
 
+/// Decodes raw stdout bytes from `schtasks.exe /Query /TN <path> /XML`.
+///
+/// Supports:
+/// - UTF-16 LE with BOM (`0xFF 0xFE`)
+/// - UTF-16 BE with BOM (`0xFE 0xFF`)
+/// - UTF-16 LE without BOM (heuristic on NUL bytes / `<` `\0`)
+/// - UTF-8 with BOM (`0xEF 0xBB 0xBF`) and without BOM
+pub fn decode_schtasks_xml_bytes(bytes: &[u8]) -> Result<String, WinOpsError> {
+    if bytes.is_empty() {
+        return Err(WinOpsError::ScheduledTask(
+            "empty XML output from schtasks".to_owned(),
+        ));
+    }
+
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_le(rest);
+    }
+
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_be(rest);
+    }
+
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let s = std::str::from_utf8(rest).map_err(|err| {
+            WinOpsError::ScheduledTask(format!("invalid UTF-8 task XML after BOM: {err}"))
+        })?;
+        return Ok(s.trim_end_matches('\0').to_owned());
+    }
+
+    // Heuristic for UTF-16 LE without BOM: even length and `<` + `\0` or dominant odd-position NULs.
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let has_utf16_le_lt = bytes.starts_with(&[b'<', 0])
+            || bytes.chunks_exact(2).take(64).any(|pair| pair == [b'<', 0]);
+        let sample = &bytes[..bytes.len().min(128)];
+        let odd_nuls = sample
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|&&b| b == 0)
+            .count();
+        let even_nuls = sample.iter().step_by(2).filter(|&&b| b == 0).count();
+
+        if has_utf16_le_lt || (odd_nuls > 0 && odd_nuls > even_nuls) {
+            return decode_utf16_le(bytes);
+        }
+    }
+
+    let s = std::str::from_utf8(bytes)
+        .map_err(|err| WinOpsError::ScheduledTask(format!("invalid UTF-8 task XML: {err}")))?;
+    Ok(s.trim_end_matches('\0').to_owned())
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> Result<String, WinOpsError> {
+    if bytes.len() % 2 != 0 {
+        return Err(WinOpsError::ScheduledTask(
+            "truncated UTF-16 LE task XML (odd byte length)".to_owned(),
+        ));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let decoded = String::from_utf16(&units)
+        .map_err(|err| WinOpsError::ScheduledTask(format!("invalid UTF-16 LE task XML: {err}")))?;
+    Ok(decoded.trim_end_matches('\0').to_owned())
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> Result<String, WinOpsError> {
+    if bytes.len() % 2 != 0 {
+        return Err(WinOpsError::ScheduledTask(
+            "truncated UTF-16 BE task XML (odd byte length)".to_owned(),
+        ));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let decoded = String::from_utf16(&units)
+        .map_err(|err| WinOpsError::ScheduledTask(format!("invalid UTF-16 BE task XML: {err}")))?;
+    Ok(decoded.trim_end_matches('\0').to_owned())
+}
+
+fn extract_xml_tag_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let lower = xml.to_ascii_lowercase();
+    let open_pattern = format!("<{}", tag.to_ascii_lowercase());
+    let close_pattern = format!("</{}>", tag.to_ascii_lowercase());
+
+    let mut search_from = 0;
+    while let Some(rel_start) = lower[search_from..].find(&open_pattern) {
+        let tag_start = search_from + rel_start;
+        let after_name = tag_start + open_pattern.len();
+        let next_byte = lower.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            let gt_rel = lower[after_name..].find('>')?;
+            let gt_idx = after_name + gt_rel;
+            // Self-closing tag like `<Settings />` has empty inner body.
+            if xml[..gt_idx].trim_end().ends_with('/') {
+                return Some("");
+            }
+            let content_start = gt_idx + 1;
+            let close_rel = lower[content_start..].find(&close_pattern)?;
+            let content_end = content_start + close_rel;
+            return Some(&xml[content_start..content_end]);
+        }
+        search_from = after_name;
+    }
+    None
+}
+
+/// Parses whether a Windows Scheduled Task is enabled from its Task Scheduler XML.
+///
+/// Per the Microsoft Task Scheduler XML schema, `<Enabled>` inside `<Settings>` defaults
+/// to `true` when omitted. Trigger-level `<Enabled>` elements inside `<Triggers>` are
+/// intentionally ignored so a disabled trigger does not misclassify the task itself.
+#[must_use]
+pub fn parse_task_enabled_from_xml(xml: &str) -> bool {
+    let Some(settings_inner) = extract_xml_tag_inner(xml, "Settings") else {
+        return true;
+    };
+    let Some(enabled_inner) = extract_xml_tag_inner(settings_inner, "Enabled") else {
+        return true;
+    };
+    !enabled_inner.trim().eq_ignore_ascii_case("false")
+}
+
+fn xml_escape_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_xml_arguments(args: &[String]) -> Result<String, WinOpsError> {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
+            return Err(WinOpsError::InvalidPath(format!(
+                "scheduled task argument contains forbidden control characters: {arg}"
+            )));
+        }
+        if arg.contains(' ') && !(arg.starts_with('"') && arg.ends_with('"')) {
+            if arg.contains('"') {
+                return Err(WinOpsError::InvalidPath(format!(
+                    "scheduled task argument contains unescaped quote: {arg}"
+                )));
+            }
+            parts.push(format!("\"{arg}\""));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+/// Generates clean Windows Task Scheduler XML (`version="1.2"`, UTF-16 declaration) for a
+/// WinDust-owned task under `\WinDust\`.
+///
+/// Enforces `is_windust_owned_task`, quotes the executable path via `quote_windows_path`,
+/// and configures `DriftGuardTrigger::{Logon, WindowsUpdate, Both}` where `WindowsUpdate`
+/// subscribes to `Microsoft-Windows-WindowsUpdateClient/Operational` EventID `19`.
+pub fn render_windust_task_xml(spec: &ScheduledTaskSpec) -> Result<String, WinOpsError> {
+    if !is_windust_owned_task(&spec.task_path) {
+        return Err(WinOpsError::TaskNamespaceViolation(spec.task_path.clone()));
+    }
+
+    let quoted_exe = quote_windows_path(&spec.executable)?;
+    let escaped_cmd = xml_escape_text(&quoted_exe);
+    let formatted_args = format_xml_arguments(&spec.args)?;
+    let args_xml = if formatted_args.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      <Arguments>{}</Arguments>",
+            xml_escape_text(&formatted_args)
+        )
+    };
+
+    let logon_trigger = "    <LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>";
+    let wu_event_trigger = "    <EventTrigger>\n      <Enabled>true</Enabled>\n      <Subscription>&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"Microsoft-Windows-WindowsUpdateClient/Operational\"&gt;&lt;Select Path=\"Microsoft-Windows-WindowsUpdateClient/Operational\"&gt;*[System[Provider[@Name='Microsoft-Windows-WindowsUpdateClient'] and EventID=19]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>\n    </EventTrigger>";
+
+    let triggers = match spec.trigger {
+        DriftGuardTrigger::Logon => logon_trigger.to_owned(),
+        DriftGuardTrigger::WindowsUpdate => wu_event_trigger.to_owned(),
+        DriftGuardTrigger::Both => format!("{logon_trigger}\n{wu_event_trigger}"),
+    };
+
+    let run_level = if spec.run_elevated {
+        "HighestAvailable"
+    } else {
+        "LeastPrivilege"
+    };
+
+    let escaped_uri = xml_escape_text(&spec.task_path);
+
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Author>WinDust</Author>\r\n\
+    <Description>WinDust optional Drift Guard diagnostic task</Description>\r\n\
+    <URI>{escaped_uri}</URI>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+{triggers}\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>{run_level}</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{escaped_cmd}</Command>{args_xml}\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    ))
+}
+
+/// Parses structured `<user>|<provisioned>|<full_name>` output produced by `RealAppxOps::query_appx`.
+#[must_use]
+pub fn parse_appx_query_output(stdout: &str) -> AppxPackageState {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '|');
+        let Some(u) = parts.next() else {
+            continue;
+        };
+        let Some(p) = parts.next() else {
+            continue;
+        };
+        let full = parts.next().unwrap_or_default().trim();
+        if (u == "0" || u == "1") && (p == "0" || p == "1") {
+            return AppxPackageState {
+                installed_for_user: u == "1",
+                provisioned: p == "1",
+                package_full_name: if full.is_empty() {
+                    None
+                } else {
+                    Some(full.to_owned())
+                },
+            };
+        }
+    }
+    AppxPackageState::absent()
+}
+
+/// Parses the feature state line emitted by `dism.exe /Online /Get-FeatureInfo /FeatureName:<name> /English`.
+#[must_use]
+pub fn parse_dism_feature_state(stdout: &str) -> OptionalFeatureState {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key_lower = key.trim().to_ascii_lowercase();
+        if key_lower != "state" && key_lower != "estado" {
+            continue;
+        }
+        let val_lower = value.trim().to_ascii_lowercase();
+        if val_lower.contains("enable pending") || val_lower.contains("habilitaci") {
+            return OptionalFeatureState::EnablePending;
+        }
+        if val_lower.contains("disable pending") || val_lower.contains("deshabilitaci") {
+            return OptionalFeatureState::DisablePending;
+        }
+        if val_lower.starts_with("disabled") || val_lower.starts_with("deshabilitado") {
+            return OptionalFeatureState::Disabled;
+        }
+        if val_lower.starts_with("enabled") || val_lower.starts_with("habilitado") {
+            return OptionalFeatureState::Enabled;
+        }
+    }
+    OptionalFeatureState::NotAvailable
+}
+
+/// Real Windows Task Scheduler operations (`schtasks.exe` with `CREATE_NO_WINDOW`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealTaskSchedulerOps;
+
+/// Real Windows Tier 1 Appx operations (PowerShell + `winget --source msstore`, `CREATE_NO_WINDOW`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealAppxOps;
+
+/// Real Windows Tier 1 Optional Feature operations (`dism.exe /Online /NoRestart`, `CREATE_NO_WINDOW`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealOptionalFeatureOps;
+
 /// Production Windows 11 `SystemBackend` combining real OS operations and package providers.
 #[derive(Debug)]
 pub struct RealSystemBackend {
     registry: RealRegistryOps,
     services: RealServiceOps,
     autostart: RealAutostartOps,
+    tasks: RealTaskSchedulerOps,
+    appx: RealAppxOps,
+    optional_features: RealOptionalFeatureOps,
+    maintenance: RealMaintenanceRunner,
     downloader: RealDownloader,
     inspector: RealSystemInspector,
     winget: WinGetProvider,
@@ -342,6 +658,10 @@ impl RealSystemBackend {
             registry: RealRegistryOps::new(),
             services: RealServiceOps::new(),
             autostart: RealAutostartOps::new(),
+            tasks: RealTaskSchedulerOps,
+            appx: RealAppxOps,
+            optional_features: RealOptionalFeatureOps,
+            maintenance: RealMaintenanceRunner,
             downloader: RealDownloader::new()?,
             inspector: RealSystemInspector::new(),
             winget: WinGetProvider::new(),
@@ -361,6 +681,22 @@ impl SystemBackend for RealSystemBackend {
 
     fn autostart(&self) -> &dyn AutostartOps {
         &self.autostart
+    }
+
+    fn tasks(&self) -> &dyn TaskSchedulerOps {
+        &self.tasks
+    }
+
+    fn appx(&self) -> &dyn AppxOps {
+        &self.appx
+    }
+
+    fn optional_features(&self) -> &dyn OptionalFeatureOps {
+        &self.optional_features
+    }
+
+    fn maintenance(&self) -> &dyn MaintenanceRunner {
+        &self.maintenance
     }
 
     fn downloader(&self) -> &dyn Downloader {
@@ -419,12 +755,18 @@ mod win32_impl {
     use winreg::RegValue as WinRegRawValue;
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegType};
 
-    use super::{RealRegistryOps, RealServiceOps, RealSystemInspector};
-    use crate::providers::WinGetProvider;
+    use super::{
+        RealAppxOps, RealOptionalFeatureOps, RealRegistryOps, RealServiceOps, RealSystemInspector,
+        RealTaskSchedulerOps, decode_schtasks_xml_bytes, parse_appx_query_output,
+        parse_dism_feature_state, parse_task_enabled_from_xml, render_windust_task_xml,
+    };
+    use crate::providers::{WinGetProvider, is_winget_already_installed_exit};
     use crate::traits::{
-        PackageProvider, PendingRebootStatus, RegHive, RegValue, RegistryKeySpec, RegistryOps,
-        RestorePointOutcome, ServiceOps, ServiceStartType, ServiceState, SystemInspector,
-        WinOpsError,
+        AppxOps, AppxPackageState, OptionalFeatureOps, OptionalFeatureOutcome,
+        OptionalFeatureState, PackageProvider, PendingRebootStatus, RegHive, RegValue,
+        RegistryKeySpec, RegistryOps, RestorePointOutcome, ScheduledTaskSpec, ServiceOps,
+        ServiceStartType, ServiceState, SystemInspector, TaskSchedulerOps, TaskState, WinOpsError,
+        WindowsEdition, is_windust_owned_task,
     };
 
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x0000_0020;
@@ -908,6 +1250,41 @@ mod win32_impl {
             })
         }
 
+        fn windows_display_version(&self) -> Result<String, WinOpsError> {
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let subkey = hklm
+                .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
+                .map_err(|err| {
+                    WinOpsError::Registry(format!("failed to read CurrentVersion: {err}"))
+                })?;
+            let raw: String = subkey
+                .get_value("DisplayVersion")
+                .or_else(|_| subkey.get_value("ReleaseId"))
+                .map_err(|err| {
+                    WinOpsError::Registry(format!("failed to read DisplayVersion/ReleaseId: {err}"))
+                })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(WinOpsError::Registry(
+                    "DisplayVersion registry value is empty".to_owned(),
+                ));
+            }
+            Ok(trimmed.to_owned())
+        }
+
+        fn windows_edition(&self) -> Result<WindowsEdition, WinOpsError> {
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let subkey = hklm
+                .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
+                .map_err(|err| {
+                    WinOpsError::Registry(format!("failed to read CurrentVersion: {err}"))
+                })?;
+            let raw: String = subkey
+                .get_value("EditionID")
+                .map_err(|err| WinOpsError::Registry(format!("failed to read EditionID: {err}")))?;
+            Ok(WindowsEdition::from_edition_id(&raw))
+        }
+
         fn is_elevated(&self) -> Result<bool, WinOpsError> {
             let mut raw_sid: PSID = ptr::null_mut();
             // SAFETY: Allocates the well-known BUILTIN\Administrators SID.
@@ -1083,16 +1460,436 @@ mod win32_impl {
             Ok(())
         }
     }
+
+    fn output_detail(output: &std::process::Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !stderr.is_empty() {
+            return stderr;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !stdout.is_empty() {
+            return stdout;
+        }
+        format!("exit code {:?}", output.status.code())
+    }
+
+    fn looks_like_access_denied(detail: &str, exit_code: Option<i32>) -> bool {
+        if exit_code == Some(5) || exit_code == Some(740) {
+            return true;
+        }
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("access is denied")
+            || lower.contains("acceso denegado")
+            || lower.contains("0x80070005")
+            || lower.contains("elevated permissions")
+            || lower.contains("requires elevation")
+    }
+
+    fn validate_safe_identifier(value: &str, kind: &str) -> Result<String, WinOpsError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(WinOpsError::InvalidPath(format!(
+                "invalid {kind} identifier '{value}'"
+            )));
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    fn encode_utf16_le_with_bom(s: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in s.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    impl TaskSchedulerOps for RealTaskSchedulerOps {
+        fn query_task(&self, task_path: &str) -> Result<TaskState, WinOpsError> {
+            let output = Command::new("schtasks.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Query", "/TN", task_path, "/XML"])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::ScheduledTask(format!("failed to execute schtasks.exe: {err}"))
+                })?;
+
+            if output.status.success() {
+                let xml = decode_schtasks_xml_bytes(&output.stdout)?;
+                let enabled = parse_task_enabled_from_xml(&xml);
+                return Ok(TaskState {
+                    exists: true,
+                    enabled,
+                });
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "query scheduled task '{task_path}': {detail}"
+                )));
+            }
+
+            // Missing task on this Windows 11 build MUST return NotPresent (never an error).
+            Ok(TaskState::not_present())
+        }
+
+        fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<(), WinOpsError> {
+            let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
+            let output = Command::new("schtasks.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Change", "/TN", task_path, flag])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::ScheduledTask(format!("failed to execute schtasks.exe: {err}"))
+                })?;
+
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "change scheduled task '{task_path}' ({flag}): {detail}"
+                )));
+            }
+
+            Err(WinOpsError::ScheduledTask(format!(
+                "schtasks /Change '{task_path}' ({flag}) failed: {detail}"
+            )))
+        }
+
+        fn create_or_update_windust_task(
+            &self,
+            spec: &ScheduledTaskSpec,
+        ) -> Result<(), WinOpsError> {
+            if !is_windust_owned_task(&spec.task_path) {
+                return Err(WinOpsError::TaskNamespaceViolation(spec.task_path.clone()));
+            }
+
+            let xml = render_windust_task_xml(spec)?;
+            let xml_bytes = encode_utf16_le_with_bom(&xml);
+
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp_xml = std::env::temp_dir()
+                .join(format!("windust-task-{}-{stamp}.xml", std::process::id()));
+            std::fs::write(&tmp_xml, xml_bytes)?;
+
+            let result = Command::new("schtasks.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Create", "/TN", &spec.task_path, "/XML"])
+                .arg(&tmp_xml)
+                .arg("/F")
+                .output();
+
+            let _ = std::fs::remove_file(&tmp_xml);
+
+            let output = result.map_err(|err| {
+                WinOpsError::ScheduledTask(format!("failed to execute schtasks.exe: {err}"))
+            })?;
+
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "create scheduled task '{}': {detail}",
+                    spec.task_path
+                )));
+            }
+
+            Err(WinOpsError::ScheduledTask(format!(
+                "schtasks /Create '{}' failed: {detail}",
+                spec.task_path
+            )))
+        }
+
+        fn delete_windust_task(&self, task_path: &str) -> Result<(), WinOpsError> {
+            if !is_windust_owned_task(task_path) {
+                return Err(WinOpsError::TaskNamespaceViolation(task_path.to_owned()));
+            }
+
+            let output = Command::new("schtasks.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Delete", "/TN", task_path, "/F"])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::ScheduledTask(format!("failed to execute schtasks.exe: {err}"))
+                })?;
+
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "delete scheduled task '{task_path}': {detail}"
+                )));
+            }
+
+            // Idempotent delete: if the WinDust task is already absent, succeed cleanly.
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("cannot find")
+                || lower.contains("no puede encontrar")
+                || lower.contains("does not exist")
+                || lower.contains("no existe")
+            {
+                return Ok(());
+            }
+
+            Err(WinOpsError::ScheduledTask(format!(
+                "schtasks /Delete '{task_path}' failed: {detail}"
+            )))
+        }
+    }
+
+    impl AppxOps for RealAppxOps {
+        fn query_appx(&self, package_name: &str) -> Result<AppxPackageState, WinOpsError> {
+            let safe_name = validate_safe_identifier(package_name, "Appx package")?;
+            let script = format!(
+                "$pkg = Get-AppxPackage -Name '{safe_name}' -ErrorAction SilentlyContinue | Select-Object -First 1; \
+                 $prov = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -eq '{safe_name}' }} | Select-Object -First 1; \
+                 $u = if ($null -ne $pkg) {{ '1' }} else {{ '0' }}; \
+                 $p = if ($null -ne $prov) {{ '1' }} else {{ '0' }}; \
+                 $f = if ($null -ne $pkg) {{ $pkg.PackageFullName }} else {{ '' }}; \
+                 Write-Output \"$u|$p|$f\""
+            );
+
+            let output = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::Appx(format!(
+                        "failed to invoke powershell.exe for query_appx: {err}"
+                    ))
+                })?;
+
+            if !output.status.success() {
+                let detail = output_detail(&output);
+                if looks_like_access_denied(&detail, output.status.code()) {
+                    return Err(WinOpsError::AccessDenied(format!(
+                        "query Appx '{safe_name}': {detail}"
+                    )));
+                }
+                return Err(WinOpsError::Appx(format!(
+                    "query Appx '{safe_name}' failed: {detail}"
+                )));
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(parse_appx_query_output(&stdout))
+        }
+
+        fn remove_appx(
+            &self,
+            package_name: &str,
+            remove_provisioned: bool,
+        ) -> Result<(), WinOpsError> {
+            let safe_name = validate_safe_identifier(package_name, "Appx package")?;
+            let mut script = format!(
+                "Get-AppxPackage -Name '{safe_name}' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction Stop"
+            );
+            if remove_provisioned {
+                script.push_str(&format!(
+                    "; Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -eq '{safe_name}' }} | Remove-AppxProvisionedPackage -Online -ErrorAction Stop | Out-Null"
+                ));
+            }
+
+            let output = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::Appx(format!(
+                        "failed to invoke powershell.exe for remove_appx: {err}"
+                    ))
+                })?;
+
+            if output.status.success() {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "remove Appx '{safe_name}': {detail}"
+                )));
+            }
+
+            Err(WinOpsError::Appx(format!(
+                "remove Appx '{safe_name}' failed: {detail}"
+            )))
+        }
+
+        fn restore_appx_online(&self, store_id: &str) -> Result<(), WinOpsError> {
+            let safe_id = validate_safe_identifier(store_id, "Microsoft Store ID")?;
+            let output = Command::new("winget")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "install",
+                    "--id",
+                    &safe_id,
+                    "--source",
+                    "msstore",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                ])
+                .output()
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::NotFound {
+                        WinOpsError::ProviderUnavailable("winget".to_owned())
+                    } else {
+                        WinOpsError::Appx(format!(
+                            "failed to invoke winget for msstore restore '{safe_id}': {err}"
+                        ))
+                    }
+                })?;
+
+            if output.status.success()
+                || output
+                    .status
+                    .code()
+                    .is_some_and(is_winget_already_installed_exit)
+            {
+                return Ok(());
+            }
+
+            let detail = output_detail(&output);
+            Err(WinOpsError::Appx(format!(
+                "online Microsoft Store restore for '{safe_id}' failed: {detail}"
+            )))
+        }
+    }
+
+    impl OptionalFeatureOps for RealOptionalFeatureOps {
+        fn query_feature(&self, feature_name: &str) -> Result<OptionalFeatureState, WinOpsError> {
+            let safe_name = validate_safe_identifier(feature_name, "Optional Feature")?;
+            let feature_arg = format!("/FeatureName:{safe_name}");
+            let output = Command::new("dism.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Online", "/Get-FeatureInfo", &feature_arg, "/English"])
+                .output()
+                .map_err(|err| {
+                    WinOpsError::OptionalFeature(format!("failed to execute dism.exe: {err}"))
+                })?;
+
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Ok(parse_dism_feature_state(&stdout));
+            }
+
+            let detail = output_detail(&output);
+            if looks_like_access_denied(&detail, output.status.code()) {
+                return Err(WinOpsError::AccessDenied(format!(
+                    "query optional feature '{safe_name}': {detail}"
+                )));
+            }
+
+            // DISM 0x800f080c (-2146498548): Feature name is unknown / not available on this edition.
+            if output.status.code() == Some(-2_146_498_548)
+                || detail.to_ascii_lowercase().contains("feature name")
+                || detail.to_ascii_lowercase().contains("unknown")
+            {
+                return Ok(OptionalFeatureState::NotAvailable);
+            }
+
+            Err(WinOpsError::OptionalFeature(format!(
+                "dism /Get-FeatureInfo '{safe_name}' failed: {detail}"
+            )))
+        }
+
+        fn set_feature_enabled(
+            &self,
+            feature_name: &str,
+            enabled: bool,
+        ) -> Result<OptionalFeatureOutcome, WinOpsError> {
+            let safe_name = validate_safe_identifier(feature_name, "Optional Feature")?;
+            let feature_arg = format!("/FeatureName:{safe_name}");
+            let mut args = vec!["/Online"];
+            if enabled {
+                args.push("/Enable-Feature");
+                args.push(&feature_arg);
+                args.push("/All");
+            } else {
+                args.push("/Disable-Feature");
+                args.push(&feature_arg);
+            }
+            args.push("/NoRestart");
+            args.push("/English");
+
+            let output = Command::new("dism.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(&args)
+                .output()
+                .map_err(|err| {
+                    WinOpsError::OptionalFeature(format!("failed to execute dism.exe: {err}"))
+                })?;
+
+            match output.status.code() {
+                Some(0) => Ok(OptionalFeatureOutcome {
+                    changed: true,
+                    reboot_required: false,
+                }),
+                // ERROR_SUCCESS_REBOOT_REQUIRED (3010): feature applied cleanly and awaits reboot.
+                Some(3010) => Ok(OptionalFeatureOutcome {
+                    changed: true,
+                    reboot_required: true,
+                }),
+                other => {
+                    let detail = output_detail(&output);
+                    if looks_like_access_denied(&detail, other) {
+                        return Err(WinOpsError::AccessDenied(format!(
+                            "set optional feature '{safe_name}' (enabled={enabled}): {detail}"
+                        )));
+                    }
+                    Err(WinOpsError::OptionalFeature(format!(
+                        "dism set optional feature '{safe_name}' (enabled={enabled}) failed (code {other:?}): {detail}"
+                    )))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod non_windows_stub {
     use std::path::Path;
 
-    use super::{RealRegistryOps, RealServiceOps, RealSystemInspector};
+    use super::{
+        RealAppxOps, RealOptionalFeatureOps, RealRegistryOps, RealServiceOps, RealSystemInspector,
+        RealTaskSchedulerOps,
+    };
     use crate::traits::{
-        PendingRebootStatus, RegValue, RegistryKeySpec, RegistryOps, RestorePointOutcome,
-        ServiceOps, ServiceStartType, ServiceState, SystemInspector, WinOpsError,
+        AppxOps, AppxPackageState, OptionalFeatureOps, OptionalFeatureOutcome,
+        OptionalFeatureState, PendingRebootStatus, RegValue, RegistryKeySpec, RegistryOps,
+        RestorePointOutcome, ScheduledTaskSpec, ServiceOps, ServiceStartType, ServiceState,
+        SystemInspector, TaskSchedulerOps, TaskState, WinOpsError, WindowsEdition,
+        is_windust_owned_task,
     };
 
     impl RegistryOps for RealRegistryOps {
@@ -1156,6 +1953,18 @@ mod non_windows_stub {
             ))
         }
 
+        fn windows_display_version(&self) -> Result<String, WinOpsError> {
+            Err(WinOpsError::Other(
+                "RealSystemInspector is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn windows_edition(&self) -> Result<WindowsEdition, WinOpsError> {
+            Err(WinOpsError::Other(
+                "RealSystemInspector is only supported on Windows".to_owned(),
+            ))
+        }
+
         fn is_elevated(&self) -> Result<bool, WinOpsError> {
             Ok(false)
         }
@@ -1187,6 +1996,83 @@ mod non_windows_stub {
         fn open_default_apps_settings(&self) -> Result<(), WinOpsError> {
             Err(WinOpsError::Other(
                 "RealSystemInspector is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    impl TaskSchedulerOps for RealTaskSchedulerOps {
+        fn query_task(&self, _task_path: &str) -> Result<TaskState, WinOpsError> {
+            Err(WinOpsError::ScheduledTask(
+                "RealTaskSchedulerOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn set_task_enabled(&self, _task_path: &str, _enabled: bool) -> Result<(), WinOpsError> {
+            Err(WinOpsError::ScheduledTask(
+                "RealTaskSchedulerOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn create_or_update_windust_task(
+            &self,
+            spec: &ScheduledTaskSpec,
+        ) -> Result<(), WinOpsError> {
+            if !is_windust_owned_task(&spec.task_path) {
+                return Err(WinOpsError::TaskNamespaceViolation(spec.task_path.clone()));
+            }
+            Err(WinOpsError::ScheduledTask(
+                "RealTaskSchedulerOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn delete_windust_task(&self, task_path: &str) -> Result<(), WinOpsError> {
+            if !is_windust_owned_task(task_path) {
+                return Err(WinOpsError::TaskNamespaceViolation(task_path.to_owned()));
+            }
+            Err(WinOpsError::ScheduledTask(
+                "RealTaskSchedulerOps is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    impl AppxOps for RealAppxOps {
+        fn query_appx(&self, _package_name: &str) -> Result<AppxPackageState, WinOpsError> {
+            Err(WinOpsError::Appx(
+                "RealAppxOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn remove_appx(
+            &self,
+            _package_name: &str,
+            _remove_provisioned: bool,
+        ) -> Result<(), WinOpsError> {
+            Err(WinOpsError::Appx(
+                "RealAppxOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn restore_appx_online(&self, _store_id: &str) -> Result<(), WinOpsError> {
+            Err(WinOpsError::Appx(
+                "RealAppxOps is only supported on Windows".to_owned(),
+            ))
+        }
+    }
+
+    impl OptionalFeatureOps for RealOptionalFeatureOps {
+        fn query_feature(&self, _feature_name: &str) -> Result<OptionalFeatureState, WinOpsError> {
+            Err(WinOpsError::OptionalFeature(
+                "RealOptionalFeatureOps is only supported on Windows".to_owned(),
+            ))
+        }
+
+        fn set_feature_enabled(
+            &self,
+            _feature_name: &str,
+            _enabled: bool,
+        ) -> Result<OptionalFeatureOutcome, WinOpsError> {
+            Err(WinOpsError::OptionalFeature(
+                "RealOptionalFeatureOps is only supported on Windows".to_owned(),
             ))
         }
     }
@@ -1304,5 +2190,123 @@ mod tests {
             ensure_quoted_run_command(r#""C:\unclosed\app.exe"#),
             Err(WinOpsError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn decode_schtasks_xml_bytes_handles_utf16_le_with_and_without_bom_and_utf8() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task><Settings><Enabled>false</Enabled></Settings></Task>";
+
+        // 1. UTF-16 LE with BOM (0xFF 0xFE)
+        let mut utf16_bom = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            utf16_bom.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_schtasks_xml_bytes(&utf16_bom).unwrap(), xml);
+
+        // 2. UTF-16 LE without BOM (heuristic on NUL bytes / `<` `\0`)
+        let utf16_no_bom = &utf16_bom[2..];
+        assert_eq!(decode_schtasks_xml_bytes(utf16_no_bom).unwrap(), xml);
+
+        // 3. UTF-8 without BOM (including Spanish accented description)
+        let utf8_es = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Task><RegistrationInfo><Description>Tarea de diagnóstico</Description></RegistrationInfo><Settings><Enabled>true</Enabled></Settings></Task>";
+        assert_eq!(
+            decode_schtasks_xml_bytes(utf8_es.as_bytes()).unwrap(),
+            utf8_es
+        );
+
+        // 4. UTF-8 with BOM (0xEF 0xBB 0xBF)
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(utf8_es.as_bytes());
+        assert_eq!(decode_schtasks_xml_bytes(&utf8_bom).unwrap(), utf8_es);
+
+        // 5. Empty input fails cleanly
+        assert!(matches!(
+            decode_schtasks_xml_bytes(&[]),
+            Err(WinOpsError::ScheduledTask(_))
+        ));
+    }
+
+    #[test]
+    fn parse_task_enabled_from_xml_defaults_to_true_when_omitted_and_ignores_trigger_enabled() {
+        // Explicit false inside <Settings>
+        let disabled_xml = "<Task><Settings><Enabled>false</Enabled></Settings></Task>";
+        assert!(!parse_task_enabled_from_xml(disabled_xml));
+
+        // Explicit true inside <Settings>
+        let enabled_xml = "<Task><Settings><Enabled>true</Enabled></Settings></Task>";
+        assert!(parse_task_enabled_from_xml(enabled_xml));
+
+        // Missing <Enabled> inside <Settings> MUST evaluate to true per Task Scheduler schema!
+        let omitted_xml = "<Task><Settings><Hidden>false</Hidden></Settings></Task>";
+        assert!(parse_task_enabled_from_xml(omitted_xml));
+
+        // Trigger-level <Enabled>false</Enabled> must NOT falsely mark task disabled when <Settings> omits <Enabled>!
+        let disabled_trigger_xml = "<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><AllowStartOnDemand>true</AllowStartOnDemand></Settings></Task>";
+        assert!(parse_task_enabled_from_xml(disabled_trigger_xml));
+    }
+
+    #[test]
+    fn render_windust_task_xml_enforces_namespace_quotes_path_and_event_id_19() {
+        let spec = ScheduledTaskSpec {
+            task_path: r"\WinDust\DriftGuard".to_owned(),
+            executable: PathBuf::from(r"C:\Program Files\WinDust\windust.exe"),
+            args: vec!["doctor".to_owned(), "--json".to_owned()],
+            trigger: DriftGuardTrigger::Both,
+            run_elevated: false,
+        };
+        let xml = render_windust_task_xml(&spec).unwrap();
+        assert!(xml.contains(r#"<Command>"C:\Program Files\WinDust\windust.exe"</Command>"#));
+        assert!(xml.contains("<Arguments>doctor --json</Arguments>"));
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<EventTrigger>"));
+        assert!(xml.contains("Microsoft-Windows-WindowsUpdateClient/Operational"));
+        assert!(xml.contains("EventID=19"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(parse_task_enabled_from_xml(&xml));
+
+        // Rejects system task namespace!
+        let bad = ScheduledTaskSpec {
+            task_path:
+                r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"
+                    .to_owned(),
+            ..spec
+        };
+        assert!(matches!(
+            render_windust_task_xml(&bad),
+            Err(WinOpsError::TaskNamespaceViolation(_))
+        ));
+    }
+
+    #[test]
+    fn parse_appx_and_dism_helpers_handle_english_and_spanish_outputs() {
+        assert_eq!(
+            parse_appx_query_output("1|1|Clipchamp.Clipchamp_3.0_x64__yxz26nhyzhsrt\r\n"),
+            AppxPackageState {
+                installed_for_user: true,
+                provisioned: true,
+                package_full_name: Some("Clipchamp.Clipchamp_3.0_x64__yxz26nhyzhsrt".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse_appx_query_output("0|0|\r\n"),
+            AppxPackageState::absent()
+        );
+
+        assert_eq!(
+            parse_dism_feature_state("Feature Name : VirtualMachinePlatform\nState : Enabled\n"),
+            OptionalFeatureState::Enabled
+        );
+        assert_eq!(
+            parse_dism_feature_state("State : Disabled with Payload Removed\n"),
+            OptionalFeatureState::Disabled
+        );
+        assert_eq!(
+            parse_dism_feature_state("State : Enable Pending\n"),
+            OptionalFeatureState::EnablePending
+        );
+        assert_eq!(
+            parse_dism_feature_state("Estado : Deshabilitado\n"),
+            OptionalFeatureState::Disabled
+        );
     }
 }

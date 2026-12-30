@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,6 +16,27 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
 /// WinGet exit code `0x8A15002B` (`APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE` /
 /// package already installed with no applicable upgrade). Must NOT be treated as a failure.
 pub const WINGET_EXIT_ALREADY_INSTALLED_OR_NO_UPGRADE: i32 = -1_978_335_189;
+
+/// Strict Task Scheduler namespace prefix for WinDust-owned tasks (e.g. `\WinDust\DriftGuard`).
+/// Deletion/creation operations MUST reject any task path outside this prefix.
+pub const WINDUST_TASK_NAMESPACE: &str = r"\WinDust\";
+
+/// Returns `true` if `task_path` belongs strictly to WinDust's own Task Scheduler namespace
+/// (`\WinDust\<name>`) with no path traversal segments.
+#[must_use]
+pub fn is_windust_owned_task(task_path: &str) -> bool {
+    let trimmed = task_path.trim();
+    if trimmed.len() <= WINDUST_TASK_NAMESPACE.len()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    trimmed
+        .get(..WINDUST_TASK_NAMESPACE.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WINDUST_TASK_NAMESPACE))
+}
 
 /// Checks whether a URL uses HTTPS and points strictly to `github.com` or `*.githubusercontent.com`.
 /// Used both for initial URLs and redirect policy enforcement in `Downloader`.
@@ -127,6 +149,24 @@ pub enum WinOpsError {
 
     #[error("access denied: {0}")]
     AccessDenied(String),
+
+    #[error("scheduled task operation failed: {0}")]
+    ScheduledTask(String),
+
+    #[error("task path '{0}' is outside the allowed \\WinDust\\ namespace")]
+    TaskNamespaceViolation(String),
+
+    #[error("Appx package operation failed: {0}")]
+    Appx(String),
+
+    #[error("Windows Optional Feature operation failed: {0}")]
+    OptionalFeature(String),
+
+    #[error("maintenance task failed: {0}")]
+    Maintenance(String),
+
+    #[error("file is locked by a running process: {0}")]
+    FileLocked(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -289,6 +329,308 @@ pub enum RestorePointOutcome {
     SkippedBestEffort { reason: String },
 }
 
+/// Detected Windows 11 edition (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\EditionID`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "edition", content = "raw", rename_all = "snake_case")]
+pub enum WindowsEdition {
+    Home,
+    Pro,
+    Enterprise,
+    Education,
+    Other(String),
+}
+
+impl WindowsEdition {
+    /// Parses a raw Windows `EditionID` string (e.g. `"Core"`, `"Professional"`, `"Enterprise"`).
+    #[must_use]
+    pub fn from_edition_id(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("core") || lower.contains("home") {
+            Self::Home
+        } else if lower.starts_with("professional") || lower == "pro" {
+            Self::Pro
+        } else if lower.starts_with("enterprise") || lower.starts_with("iotenterprise") {
+            Self::Enterprise
+        } else if lower.starts_with("education") {
+            Self::Education
+        } else {
+            Self::Other(trimmed.to_owned())
+        }
+    }
+
+    /// Returns `true` if this edition honors Windows Update for Business (WUfB) deferral policies.
+    #[must_use]
+    pub const fn supports_wufb(&self) -> bool {
+        matches!(self, Self::Pro | Self::Enterprise | Self::Education)
+    }
+
+    /// Returns `true` if this edition supports Windows Sandbox and Hyper-V optional features.
+    #[must_use]
+    pub const fn supports_sandbox_and_hyperv(&self) -> bool {
+        matches!(self, Self::Pro | Self::Enterprise | Self::Education)
+    }
+
+    /// Returns `true` if this edition supports WSL2 (available on Home, Pro, Enterprise, and Education).
+    #[must_use]
+    pub const fn supports_wsl2(&self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
+
+    /// Concise display label for pre-flight messages and UI badges.
+    #[must_use]
+    pub fn display_label(&self) -> &str {
+        match self {
+            Self::Home => "Windows 11 Home",
+            Self::Pro => "Windows 11 Pro",
+            Self::Enterprise => "Windows 11 Enterprise",
+            Self::Education => "Windows 11 Education",
+            Self::Other(raw) if !raw.is_empty() => raw.as_str(),
+            Self::Other(_) => "Windows 11 (Unknown Edition)",
+        }
+    }
+}
+
+/// Snapshot of a Windows Scheduled Task's existence and enabled state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskState {
+    pub exists: bool,
+    pub enabled: bool,
+}
+
+impl TaskState {
+    #[must_use]
+    pub const fn not_present() -> Self {
+        Self {
+            exists: false,
+            enabled: false,
+        }
+    }
+}
+
+/// Trigger schedule for the optional `\WinDust\DriftGuard` scheduled task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftGuardTrigger {
+    #[default]
+    Logon,
+    WindowsUpdate,
+    Both,
+}
+
+impl DriftGuardTrigger {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logon => "logon",
+            Self::WindowsUpdate => "windows_update",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Specification for creating or updating a WinDust-owned scheduled task under `\WinDust\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskSpec {
+    pub task_path: String,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub trigger: DriftGuardTrigger,
+    pub run_elevated: bool,
+}
+
+/// Abstraction over Windows Task Scheduler (`schtasks /XML` with UTF-16 LE/UTF-8 decoding).
+///
+/// Invariant: System tasks are NEVER deleted (only disabled/enabled with `prior_enabled` saved);
+/// creation/deletion is strictly restricted to `\WinDust\`.
+pub trait TaskSchedulerOps: Send + Sync {
+    fn query_task(&self, task_path: &str) -> Result<TaskState, WinOpsError>;
+    fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<(), WinOpsError>;
+    fn create_or_update_windust_task(&self, spec: &ScheduledTaskSpec) -> Result<(), WinOpsError>;
+    fn delete_windust_task(&self, task_path: &str) -> Result<(), WinOpsError>;
+}
+
+/// Tier 1 Appx / Provisioned package state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppxPackageState {
+    pub installed_for_user: bool,
+    pub provisioned: bool,
+    #[serde(default)]
+    pub package_full_name: Option<String>,
+}
+
+impl AppxPackageState {
+    #[must_use]
+    pub const fn absent() -> Self {
+        Self {
+            installed_for_user: false,
+            provisioned: false,
+            package_full_name: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.installed_for_user || self.provisioned
+    }
+}
+
+/// Tier 1 abstraction over Appx/Provisioned package removal and online Microsoft Store/WinGet restore.
+pub trait AppxOps: Send + Sync {
+    fn query_appx(&self, package_name: &str) -> Result<AppxPackageState, WinOpsError>;
+    fn remove_appx(&self, package_name: &str, remove_provisioned: bool) -> Result<(), WinOpsError>;
+    fn restore_appx_online(&self, store_id: &str) -> Result<(), WinOpsError>;
+}
+
+/// State of a Windows Optional Feature (WSL2, Windows Sandbox, Hyper-V).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalFeatureState {
+    Enabled,
+    Disabled,
+    EnablePending,
+    DisablePending,
+    NotAvailable,
+}
+
+impl OptionalFeatureState {
+    #[must_use]
+    pub const fn is_enabled_or_pending(self) -> bool {
+        matches!(self, Self::Enabled | Self::EnablePending)
+    }
+}
+
+/// Outcome returned when toggling a Windows Optional Feature via DISM (`/NoRestart`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalFeatureOutcome {
+    pub changed: bool,
+    pub reboot_required: bool,
+}
+
+/// Tier 1 abstraction over Windows Optional Features (`DISM /Online /Enable-Feature` / `/Disable-Feature`).
+pub trait OptionalFeatureOps: Send + Sync {
+    fn query_feature(&self, feature_name: &str) -> Result<OptionalFeatureState, WinOpsError>;
+    fn set_feature_enabled(
+        &self,
+        feature_name: &str,
+        enabled: bool,
+    ) -> Result<OptionalFeatureOutcome, WinOpsError>;
+}
+
+/// Non-destructive 1-click Windows maintenance tasks (all invoked with `CREATE_NO_WINDOW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceTaskId {
+    DismRestoreHealth,
+    SfcScanNow,
+    NetworkReset,
+    WindowsUpdateCacheReset,
+    StoreAndWingetRepair,
+}
+
+impl MaintenanceTaskId {
+    pub const ALL: &'static [Self] = &[
+        Self::DismRestoreHealth,
+        Self::SfcScanNow,
+        Self::NetworkReset,
+        Self::WindowsUpdateCacheReset,
+        Self::StoreAndWingetRepair,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DismRestoreHealth => "dism",
+            Self::SfcScanNow => "sfc",
+            Self::NetworkReset => "net-reset",
+            Self::WindowsUpdateCacheReset => "wu-cache",
+            Self::StoreAndWingetRepair => "store-winget",
+        }
+    }
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::DismRestoreHealth => "DISM /RestoreHealth",
+            Self::SfcScanNow => "SFC /scannow",
+            Self::NetworkReset => "Network Stack Reset",
+            Self::WindowsUpdateCacheReset => "Windows Update Cache Reset",
+            Self::StoreAndWingetRepair => "Microsoft Store & WinGet Repair",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::DismRestoreHealth => {
+                "Repair Windows component store corruption via DISM /Online /Cleanup-Image /RestoreHealth."
+            }
+            Self::SfcScanNow => "Scan and repair protected Windows system files via sfc /scannow.",
+            Self::NetworkReset => {
+                "Flush DNS cache and reset Winsock and TCP/IP stack (reboot recommended)."
+            }
+            Self::WindowsUpdateCacheReset => {
+                "Stop wuauserv/bits, rename SoftwareDistribution & catroot2 to .bak.<timestamp>, and restart services."
+            }
+            Self::StoreAndWingetRepair => {
+                "Reset WinGet sources and refresh Microsoft Store package cache."
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_admin(self) -> bool {
+        !matches!(self, Self::StoreAndWingetRepair)
+    }
+
+    #[must_use]
+    pub const fn reboot_recommended(self) -> bool {
+        matches!(self, Self::NetworkReset)
+    }
+}
+
+/// Streaming log line emitted by `MaintenanceRunner`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceLogEvent {
+    pub task: MaintenanceTaskId,
+    pub line: String,
+    pub is_stderr: bool,
+}
+
+/// Final outcome of a maintenance task execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceResult {
+    pub task: MaintenanceTaskId,
+    pub succeeded: bool,
+    pub exit_code: Option<i32>,
+    pub reboot_recommended: bool,
+    pub summary: String,
+}
+
+/// Streaming runner for 1-click maintenance tasks (invoked with `CREATE_NO_WINDOW`).
+pub trait MaintenanceRunner: Send + Sync {
+    fn run_maintenance(
+        &self,
+        task: MaintenanceTaskId,
+        cancel: &AtomicBool,
+        on_log: &mut dyn FnMut(MaintenanceLogEvent),
+    ) -> Result<MaintenanceResult, WinOpsError>;
+}
+
+/// Outcome of upgrading a WinDust-managed package via `PackageProvider::upgrade`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum UpgradeOutcome {
+    AlreadyUpToDate,
+    Upgraded {
+        #[serde(default)]
+        previous_version: Option<String>,
+        #[serde(default)]
+        new_version: Option<String>,
+        artifact: InstalledArtifact,
+    },
+}
+
 /// Abstraction over Windows Registry reads and writes.
 pub trait RegistryOps: Send + Sync {
     fn read_value(&self, key: &RegistryKeySpec) -> Result<Option<RegValue>, WinOpsError>;
@@ -341,6 +683,19 @@ pub trait PackageProvider: Send + Sync {
     ) -> Result<InstalledArtifact, WinOpsError>;
     /// Uninstalls an application previously installed by WinDust (never called for preexisting apps).
     fn uninstall(&self, app: &AppEntry, artifact: &InstalledArtifact) -> Result<(), WinOpsError>;
+    /// Upgrades a WinDust-managed application in-place (atomic `.new`/`.bak` swap for portables;
+    /// `winget upgrade --exact --source winget` handling `0x8A15002B` for WinGet).
+    fn upgrade(
+        &self,
+        _app: &AppEntry,
+        _apps_root: &Path,
+        _staged_artifact: Option<&DownloadedFile>,
+    ) -> Result<UpgradeOutcome, WinOpsError> {
+        Err(WinOpsError::ProviderUnavailable(format!(
+            "upgrade not implemented for provider '{}'",
+            self.name()
+        )))
+    }
 }
 
 /// Hardened artifact downloader used during the prefetch phase before any OS mutation.
@@ -359,6 +714,8 @@ pub trait Downloader: Send + Sync {
 /// Read-only system inspector and non-mutating Windows helpers for pre-flight and UX.
 pub trait SystemInspector: Send + Sync {
     fn windows_build(&self) -> Result<u32, WinOpsError>;
+    fn windows_display_version(&self) -> Result<String, WinOpsError>;
+    fn windows_edition(&self) -> Result<WindowsEdition, WinOpsError>;
     fn is_elevated(&self) -> Result<bool, WinOpsError>;
     fn free_disk_bytes(&self, path: &Path) -> Result<u64, WinOpsError>;
     fn has_pending_reboot(&self) -> Result<PendingRebootStatus, WinOpsError>;
@@ -373,6 +730,10 @@ pub trait SystemBackend: Send + Sync {
     fn registry(&self) -> &dyn RegistryOps;
     fn services(&self) -> &dyn ServiceOps;
     fn autostart(&self) -> &dyn AutostartOps;
+    fn tasks(&self) -> &dyn TaskSchedulerOps;
+    fn appx(&self) -> &dyn AppxOps;
+    fn optional_features(&self) -> &dyn OptionalFeatureOps;
+    fn maintenance(&self) -> &dyn MaintenanceRunner;
     fn downloader(&self) -> &dyn Downloader;
     fn inspector(&self) -> &dyn SystemInspector;
     fn provider(&self, name: &str) -> Option<&dyn PackageProvider>;
@@ -422,5 +783,37 @@ mod tests {
         assert!(is_allowed_ifeo_target("TaskMgr.EXE"));
         assert!(!is_allowed_ifeo_target("explorer.exe"));
         assert!(!is_allowed_ifeo_target("cmd.exe"));
+    }
+
+    #[test]
+    fn windust_task_namespace_blocks_system_tasks_and_traversal() {
+        assert!(is_windust_owned_task(r"\WinDust\DriftGuard"));
+        assert!(is_windust_owned_task(r"\windust\DriftGuard"));
+        assert!(!is_windust_owned_task(r"\WinDust\"));
+        assert!(!is_windust_owned_task(r"\WinDust\..\Microsoft\Task"));
+        assert!(!is_windust_owned_task(
+            r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"
+        ));
+    }
+
+    #[test]
+    fn windows_edition_capabilities_gate_home_correctly() {
+        let home = WindowsEdition::from_edition_id("Core");
+        assert_eq!(home, WindowsEdition::Home);
+        assert!(!home.supports_wufb());
+        assert!(!home.supports_sandbox_and_hyperv());
+        assert!(home.supports_wsl2());
+
+        let pro = WindowsEdition::from_edition_id("Professional");
+        assert_eq!(pro, WindowsEdition::Pro);
+        assert!(pro.supports_wufb());
+        assert!(pro.supports_sandbox_and_hyperv());
+        assert!(pro.supports_wsl2());
+
+        let ent = WindowsEdition::from_edition_id("Enterprise");
+        assert_eq!(ent, WindowsEdition::Enterprise);
+        assert!(ent.supports_wufb());
+        assert!(ent.supports_sandbox_and_hyperv());
+        assert!(ent.supports_wsl2());
     }
 }

@@ -1,31 +1,32 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use tempfile::tempdir;
 use windust_catalog::{AppCategory, Catalog, CatalogSyncConfig, CatalogTrustState, Tier};
 use windust_core::{
-    CheckSeverity, DriftItem, LiveItemState, PlanStep, ResolvedProvider, RollbackTarget,
-    SessionKind, SessionStatus, WinDustPaths,
+    CheckSeverity, DriftGuardConfig, DriftGuardStatus, DriftItem, LiveItemState, PlanStep,
+    ResolvedProvider, RollbackTarget, SessionKind, SessionStatus, UpgradeStatus, WinDustPaths,
 };
 use windust_winops::{
-    InstallProbe, MockSystemBackend, OptimizationCategory, OptimizationSafety, RegHive, RegValue,
-    RegistryKeySpec, ServiceStartType, all_optimizations, find_optimization,
-    optimizations_by_category,
+    DriftGuardTrigger, InstallProbe, MaintenanceTaskId, MockSystemBackend, OptimizationCategory,
+    OptimizationSafety, OptimizationTier, RegHive, RegValue, RegistryKeySpec, ServiceStartType,
+    WindowsEdition, all_optimizations, find_optimization, optimizations_by_category,
 };
 
 use crate::present::{
     contains_emoji, describe_drift_item, describe_optimization_details, describe_plan_step,
-    format_app_sources, format_catalog_trust, format_live_state, format_preset_title, format_probe,
-    format_provider, format_rank_badge, format_reg_value, format_safety, format_service_start,
-    format_session_kind, format_session_status, format_severity, format_stars, format_tier,
-    plan_step_group,
+    format_app_sources, format_catalog_trust, format_drift_guard_status,
+    format_drift_guard_trigger, format_live_state, format_optimization_tier, format_preset_title,
+    format_probe, format_provider, format_rank_badge, format_reg_value, format_safety,
+    format_service_start, format_session_kind, format_session_status, format_severity,
+    format_stars, format_tier, format_upgrade_status, plan_step_group,
 };
 use crate::state::{
-    AppTierFilter, GuiState, NavTab, OptSafetyFilter, PaletteTarget, ProfileIoMode,
+    AppTierFilter, GuiState, NavTab, OptSafetyFilter, PaletteTarget, PendingConfirm, ProfileIoMode,
 };
 use crate::theme::Tone;
 use crate::worker::{RepaintNotifier, WorkerCmd, WorkerEvent, WorkerHandle};
@@ -51,8 +52,38 @@ impl TestHarness {
         let dir_path = dir.path().to_path_buf();
         let paths = WinDustPaths::from_home(dir_path.join("windust_home"));
         let loaded = Catalog::load_best(&paths.cache, &sync_config);
-        let catalog = Arc::new(loaded.catalog);
-        let catalog_trust = loaded.trust;
+        Self::from_parts(
+            dir,
+            dir_path,
+            paths,
+            Arc::new(loaded.catalog),
+            loaded.trust,
+            sync_config,
+        )
+    }
+
+    fn with_catalog(catalog: Catalog) -> Self {
+        let dir = tempdir().expect("create tempdir");
+        let dir_path = dir.path().to_path_buf();
+        let paths = WinDustPaths::from_home(dir_path.join("windust_home"));
+        Self::from_parts(
+            dir,
+            dir_path,
+            paths,
+            Arc::new(catalog),
+            CatalogTrustState::Embedded,
+            CatalogSyncConfig::default(),
+        )
+    }
+
+    fn from_parts(
+        dir: tempfile::TempDir,
+        dir_path: std::path::PathBuf,
+        paths: WinDustPaths,
+        catalog: Arc<Catalog>,
+        catalog_trust: CatalogTrustState,
+        sync_config: CatalogSyncConfig,
+    ) -> Self {
         let backend = Arc::new(MockSystemBackend::new());
         let repaints = Arc::new(AtomicUsize::new(0));
         let (repaint_tx, repaint_rx) = mpsc::channel();
@@ -239,7 +270,7 @@ fn worker_end_to_end_dry_run_apply_doctor_fix_and_rollback_last() {
     let opt = find_optimization("privacy_telemetry_basic").expect("telemetry opt exists");
     let drifted_key = match opt.action {
         windust_winops::OptimizationAction::Registry(entries) => entries[0].key.clone(),
-        windust_winops::OptimizationAction::Service { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     h.backend.remove_registry_directly(&drifted_key);
 
@@ -493,9 +524,58 @@ fn presentation_strings_and_gui_sources_contain_zero_emojis() {
         NavTab::PlanApply,
         NavTab::Doctor,
         NavTab::Rollback,
+        NavTab::Maintenance,
     ] {
         assert!(!contains_emoji(tab.title()));
         assert!(!contains_emoji(tab.subtitle()));
+    }
+
+    for opt_tier in [OptimizationTier::Tier0, OptimizationTier::Tier1] {
+        assert!(!contains_emoji(format_optimization_tier(opt_tier).0));
+    }
+    for trigger in [
+        DriftGuardTrigger::Logon,
+        DriftGuardTrigger::WindowsUpdate,
+        DriftGuardTrigger::Both,
+    ] {
+        assert!(!contains_emoji(format_drift_guard_trigger(trigger)));
+    }
+    for dg in [
+        None,
+        Some(&DriftGuardStatus {
+            enabled: false,
+            auto_fix: false,
+            task_path: windust_core::DRIFT_GUARD_TASK_PATH.to_owned(),
+            last_report_path: std::path::PathBuf::from("drift-guard-latest.json"),
+        }),
+        Some(&DriftGuardStatus {
+            enabled: true,
+            auto_fix: false,
+            task_path: windust_core::DRIFT_GUARD_TASK_PATH.to_owned(),
+            last_report_path: std::path::PathBuf::from("drift-guard-latest.json"),
+        }),
+        Some(&DriftGuardStatus {
+            enabled: true,
+            auto_fix: true,
+            task_path: windust_core::DRIFT_GUARD_TASK_PATH.to_owned(),
+            last_report_path: std::path::PathBuf::from("drift-guard-latest.json"),
+        }),
+    ] {
+        assert!(!contains_emoji(format_drift_guard_status(dg).0));
+    }
+    for upg in [
+        UpgradeStatus::UpToDate,
+        UpgradeStatus::Upgraded,
+        UpgradeStatus::WouldUpgrade,
+        UpgradeStatus::SkippedPreexisting,
+        UpgradeStatus::Failed("file locked".to_owned()),
+    ] {
+        assert!(!contains_emoji(format_upgrade_status(&upg).0));
+    }
+    for &task in MaintenanceTaskId::ALL {
+        assert!(!contains_emoji(task.as_str()));
+        assert!(!contains_emoji(task.title()));
+        assert!(!contains_emoji(task.description()));
     }
 
     for safety in [OptimizationSafety::Safe, OptimizationSafety::OptIn] {
@@ -561,18 +641,47 @@ signature_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         assert!(!contains_emoji(format_provider(prov)));
     }
 
-    let sample_step = PlanStep::ConfigureService {
-        optimization_id: "svc_wsearch_disable".to_owned(),
-        title: "Disable Windows Search (WSearch)".to_owned(),
-        service_name: "WSearch".to_owned(),
-        desired_start_type: ServiceStartType::Disabled,
-        desired_running: false,
-        requires_app: Some("everything".to_owned()),
-    };
-    assert!(!contains_emoji(plan_step_group(&sample_step)));
-    let (step_title, step_detail) = describe_plan_step(&sample_step);
-    assert!(!contains_emoji(&step_title));
-    assert!(!contains_emoji(&step_detail));
+    let sample_steps = [
+        PlanStep::ConfigureService {
+            optimization_id: "svc_wsearch_disable".to_owned(),
+            title: "Disable Windows Search (WSearch)".to_owned(),
+            service_name: "WSearch".to_owned(),
+            desired_start_type: ServiceStartType::Disabled,
+            desired_running: false,
+            requires_app: Some("everything".to_owned()),
+        },
+        PlanStep::ConfigureScheduledTask {
+            optimization_id: "task_compat_appraiser".to_owned(),
+            title: "Disable Microsoft Compatibility Appraiser".to_owned(),
+            task_path:
+                r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"
+                    .to_owned(),
+            desired_enabled: false,
+        },
+        PlanStep::RemoveAppxPackage {
+            optimization_id: "appx_clipchamp".to_owned(),
+            title: "Remove Clipchamp".to_owned(),
+            package_name: "Clipchamp.Clipchamp".to_owned(),
+            package_family_name: "Clipchamp.Clipchamp_yxz26nhyzhsrt".to_owned(),
+            store_id: "9P1J8S7CCWWT".to_owned(),
+            remove_provisioned: true,
+        },
+        PlanStep::ConfigureOptionalFeature {
+            optimization_id: "feature_wsl2".to_owned(),
+            title: "Enable WSL2".to_owned(),
+            feature_names: vec![
+                "Microsoft-Windows-Subsystem-Linux".to_owned(),
+                "VirtualMachinePlatform".to_owned(),
+            ],
+            desired_enabled: true,
+        },
+    ];
+    for step in &sample_steps {
+        assert!(!contains_emoji(plan_step_group(step)));
+        let (step_title, step_detail) = describe_plan_step(step);
+        assert!(!contains_emoji(&step_title));
+        assert!(!contains_emoji(&step_detail));
+    }
     assert!(!contains_emoji(&format_service_start(
         ServiceStartType::Disabled
     )));
@@ -580,22 +689,50 @@ signature_base64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         1
     )))));
 
-    let sample_drift = DriftItem::RegistryPolicy {
-        key: RegistryKeySpec {
-            hive: RegHive::Hklm,
-            path: r"SOFTWARE\Policies\Microsoft\Edge".to_owned(),
-            name: "HubsSidebarEnabled".to_owned(),
+    let sample_drifts = [
+        DriftItem::RegistryPolicy {
+            key: RegistryKeySpec {
+                hive: RegHive::Hklm,
+                path: r"SOFTWARE\Policies\Microsoft\Edge".to_owned(),
+                name: "HubsSidebarEnabled".to_owned(),
+            },
+            expected: Some(RegValue::Dword(0)),
+            actual: None,
+            description: "Disable Edge sidebar".to_owned(),
+            requires_admin: true,
         },
-        expected: Some(RegValue::Dword(0)),
-        actual: None,
-        description: "Disable Edge sidebar".to_owned(),
-        requires_admin: true,
-    };
-    let (pill, title, expected, actual) = describe_drift_item(&sample_drift);
-    assert!(!contains_emoji(pill));
-    assert!(!contains_emoji(&title));
-    assert!(!contains_emoji(&expected));
-    assert!(!contains_emoji(&actual));
+        DriftItem::ScheduledTask {
+            task_path:
+                r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"
+                    .to_owned(),
+            expected_enabled: false,
+            actual_enabled: true,
+            optimization_id: "task_compat_appraiser".to_owned(),
+            requires_admin: true,
+        },
+        DriftItem::AppxPackage {
+            package_name: "Clipchamp.Clipchamp".to_owned(),
+            package_family_name: "Clipchamp.Clipchamp_yxz26nhyzhsrt".to_owned(),
+            store_id: "9P1J8S7CCWWT".to_owned(),
+            optimization_id: "appx_clipchamp".to_owned(),
+            remove_provisioned: true,
+            requires_admin: true,
+        },
+        DriftItem::OptionalFeature {
+            feature_name: "VirtualMachinePlatform".to_owned(),
+            expected_enabled: true,
+            actual_enabled: false,
+            optimization_id: "feature_wsl2".to_owned(),
+            requires_admin: true,
+        },
+    ];
+    for sample_drift in &sample_drifts {
+        let (pill, title, expected, actual) = describe_drift_item(sample_drift);
+        assert!(!contains_emoji(pill));
+        assert!(!contains_emoji(&title));
+        assert!(!contains_emoji(&expected));
+        assert!(!contains_emoji(&actual));
+    }
 
     // Also scan every source file in crates/gui/src to guarantee zero emojis across UI code.
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -621,13 +758,13 @@ fn quick_search_palette_filters_all_items_and_jumps_cleanly() {
         "glow",
     );
 
-    // Empty query returns all 49 optimizations + all 39 catalog apps.
+    // Empty query returns all 71 optimizations + all 39 catalog apps + all 5 maintenance tasks.
     state.open_palette();
     assert!(state.palette.open);
     let all_results = state.quick_search_results();
     assert_eq!(
         all_results.len(),
-        all_optimizations().len() + catalog.apps.len()
+        all_optimizations().len() + catalog.apps.len() + MaintenanceTaskId::ALL.len()
     );
 
     // Filter optimization by title.
@@ -740,6 +877,48 @@ fn quick_search_palette_filters_all_items_and_jumps_cleanly() {
     assert!(state.selected_app_category.is_none());
     assert_eq!(state.highlighted_app_id.as_deref(), Some("irfanview"));
     assert_eq!(state.scroll_to_app_id.as_deref(), Some("irfanview"));
+
+    // Filter v0.3 Tier 0 tasks, WUfB, Tier 1 Appx/Optional Features, and Maintenance tasks.
+    state.open_palette();
+    state.palette.query = "task_compat_appraiser".to_owned();
+    assert_eq!(
+        state.quick_search_results().first().map(|r| r.id.as_str()),
+        Some("task_compat_appraiser")
+    );
+    state.palette.query = "wu_security_only_wufb".to_owned();
+    assert_eq!(
+        state.quick_search_results().first().map(|r| r.id.as_str()),
+        Some("wu_security_only_wufb")
+    );
+    state.palette.query = "Clipchamp".to_owned();
+    let clipchamp_hit = state
+        .quick_search_results()
+        .into_iter()
+        .find(|r| r.id == "appx_clipchamp")
+        .expect("Tier 1 Appx item indexed in palette");
+    assert_eq!(clipchamp_hit.badge, "TIER 1");
+    state.palette.query = "DISM".to_owned();
+    assert!(state.quick_search_results().iter().any(|r| matches!(
+        r.target,
+        PaletteTarget::Maintenance {
+            task: MaintenanceTaskId::DismRestoreHealth
+        }
+    )));
+
+    // Jump to a Maintenance task switches to NavTab::Maintenance and sets highlight/scroll.
+    state.jump_to_palette_target(&PaletteTarget::Maintenance {
+        task: MaintenanceTaskId::WindowsUpdateCacheReset,
+    });
+    assert!(!state.palette.open);
+    assert_eq!(state.active_tab, NavTab::Maintenance);
+    assert_eq!(
+        state.highlighted_maintenance_task,
+        Some(MaintenanceTaskId::WindowsUpdateCacheReset)
+    );
+    assert_eq!(
+        state.scroll_to_maintenance_task,
+        Some(MaintenanceTaskId::WindowsUpdateCacheReset)
+    );
 }
 
 #[test]
@@ -750,7 +929,7 @@ fn live_state_classification_and_custom_override_warning_against_mock_backend() 
     let custom_opt = find_optimization("privacy_advertising_id").expect("opt exists");
     let custom_entries = match custom_opt.action {
         windust_winops::OptimizationAction::Registry(entries) => entries,
-        windust_winops::OptimizationAction::Service { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     for entry in custom_entries {
         h.backend.seed_registry(&entry.key, entry.desired.clone());
@@ -781,7 +960,7 @@ fn live_state_classification_and_custom_override_warning_against_mock_backend() 
     let copilot_opt = find_optimization("ai_windows_copilot").expect("opt exists");
     let copilot_key = match copilot_opt.action {
         windust_winops::OptimizationAction::Registry(entries) => entries[0].key.clone(),
-        windust_winops::OptimizationAction::Service { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     h.backend.remove_registry_directly(&copilot_key);
 
@@ -913,6 +1092,470 @@ fn sync_catalog_failure_preserves_embedded_catalog_offline() {
     assert_eq!(h.state.notice.tone, Tone::Error);
 
     h.worker.shutdown();
+}
+
+#[test]
+fn tier1_opt_in_gate_and_reinforced_apply_confirmation() {
+    let mut h = TestHarness::new();
+    assert!(!h.state.allow_tier1, "Tier 1 must default to disabled");
+
+    // Selecting Tier 1 items while allow_tier1 == false must fail plan validation cleanly.
+    h.state.selected_apps.clear();
+    h.state.selected_optimizations.clear();
+    h.state.skip_restore_point = true;
+    h.state.set_optimization_selected("appx_clipchamp", true);
+    h.state.set_optimization_selected("feature_wsl2", true);
+    assert_eq!(h.state.selected_tier1_optimization_ids().len(), 2);
+
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(h.state.current_plan.is_none());
+    assert!(
+        h.state
+            .plan_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("tier 1")),
+        "expected Tier 1 gate error, got: {:?}",
+        h.state.plan_error
+    );
+
+    // Enabling allow_tier1 unlocks planning and populates reinforced ApplyPlan confirmation flags.
+    h.state.set_allow_tier1(true);
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("Tier 1 plan succeeds");
+    assert!(plan.has_tier1_steps);
+
+    let confirm = h.state.build_apply_confirm(&plan);
+    match confirm {
+        PendingConfirm::ApplyPlan {
+            has_tier1_steps,
+            tier1_warnings,
+            ..
+        } => {
+            assert!(has_tier1_steps);
+            assert!(
+                tier1_warnings
+                    .iter()
+                    .any(|w| w.contains("Microsoft Store") && w.contains("WinGet")),
+                "missing online Microsoft Store/WinGet rollback warning: {tier1_warnings:?}"
+            );
+            assert!(
+                tier1_warnings
+                    .iter()
+                    .any(|w| w.to_ascii_lowercase().contains("reboot")),
+                "missing reboot warning for Optional Features: {tier1_warnings:?}"
+            );
+        }
+        other => panic!("expected PendingConfirm::ApplyPlan, got {other:?}"),
+    }
+
+    // Disabling allow_tier1 clears Tier 1 selections while leaving Tier 0 intact.
+    h.state
+        .set_optimization_selected("privacy_advertising_id", true);
+    h.state.set_allow_tier1(false);
+    assert!(h.state.selected_tier1_optimization_ids().is_empty());
+    assert!(h.state.is_optimization_selected("privacy_advertising_id"));
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn windows_home_edition_warning_and_preflight_gating() {
+    let mut h = TestHarness::new();
+    h.backend.set_windows_edition(WindowsEdition::Home);
+
+    assert!(h.worker.send(h.state.refresh_all_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    assert_eq!(h.state.system.windows_edition, Some(WindowsEdition::Home));
+    assert!(h.state.is_windows_home());
+
+    // WUfB, Sandbox, and Hyper-V warn on Home, while WSL2 stays explicitly allowed.
+    assert!(
+        h.state
+            .home_edition_warning_for_opt("wu_security_only_wufb")
+            .is_some()
+    );
+    assert!(
+        h.state
+            .home_edition_warning_for_opt("feature_windows_sandbox")
+            .is_some()
+    );
+    assert!(
+        h.state
+            .home_edition_warning_for_opt("feature_hyper_v")
+            .is_some()
+    );
+    assert!(
+        h.state
+            .home_edition_warning_for_opt("feature_wsl2")
+            .is_none(),
+        "WSL2 must remain selectable on Windows 11 Home"
+    );
+
+    // Planning WSL2 alone on Home passes pre-flight cleanly.
+    h.state.selected_apps.clear();
+    h.state.selected_optimizations.clear();
+    h.state.skip_restore_point = true;
+    h.state.set_allow_tier1(true);
+    h.state.set_optimization_selected("feature_wsl2", true);
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(
+        !h.state
+            .preflight
+            .as_ref()
+            .expect("preflight")
+            .has_blocking(),
+        "WSL2 must not be blocked on Windows 11 Home"
+    );
+
+    // Adding Windows Sandbox on Home triggers a blocking windows_edition preflight check.
+    h.state
+        .set_optimization_selected("feature_windows_sandbox", true);
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(
+        h.state
+            .preflight
+            .as_ref()
+            .expect("preflight")
+            .has_blocking(),
+        "Windows Sandbox must be blocked on Windows 11 Home"
+    );
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn drift_guard_enable_disable_worker_roundtrip_defaults_to_notify_only() {
+    let mut h = TestHarness::new();
+    assert!(
+        !h.state.drift_guard_auto_fix,
+        "Drift Guard must default to Notify-Only (auto_fix == false)"
+    );
+    assert_eq!(h.state.drift_guard_trigger, DriftGuardTrigger::Logon);
+
+    // 1. Initial status is Inactive.
+    assert!(h.worker.send(WorkerCmd::RefreshDriftGuard));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::DriftGuardRefreshed { .. }));
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(
+        format_drift_guard_status(h.state.drift_guard_status.as_ref()).0,
+        "Inactive"
+    );
+
+    // 2. Enable with default notify-only config on WindowsUpdate trigger.
+    h.state.drift_guard_trigger = DriftGuardTrigger::WindowsUpdate;
+    let notify_cfg = h.state.drift_guard_config();
+    assert!(!notify_cfg.auto_fix);
+    assert!(
+        h.worker
+            .send(WorkerCmd::EnableDriftGuard { config: notify_cfg })
+    );
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(
+        ev,
+        WorkerEvent::DriftGuardUpdated {
+            enabled_action: true,
+            ..
+        }
+    ));
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(
+        format_drift_guard_status(h.state.drift_guard_status.as_ref()).0,
+        "Active (Notify-Only)"
+    );
+    assert_eq!(h.backend.windust_tasks().len(), 1);
+    assert!(!h.backend.windust_tasks()[0].run_elevated);
+
+    // 3. Opt-in Auto-Fix mode updates the task.
+    h.state.drift_guard_auto_fix = true;
+    h.state.drift_guard_trigger = DriftGuardTrigger::Both;
+    assert!(h.worker.send(WorkerCmd::EnableDriftGuard {
+        config: DriftGuardConfig {
+            auto_fix: true,
+            trigger: DriftGuardTrigger::Both,
+        },
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(
+        format_drift_guard_status(h.state.drift_guard_status.as_ref()).0,
+        "Active (Auto-Fix Opt-In)"
+    );
+
+    // 4. Disable removes \WinDust\DriftGuard cleanly.
+    assert!(h.worker.send(WorkerCmd::DisableDriftGuard));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(
+        ev,
+        WorkerEvent::DriftGuardUpdated {
+            enabled_action: false,
+            ..
+        }
+    ));
+    assert!(h.state.apply_event(ev).is_none());
+    assert_eq!(
+        format_drift_guard_status(h.state.drift_guard_status.as_ref()).0,
+        "Inactive"
+    );
+    assert!(h.backend.windust_tasks().is_empty());
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 4);
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn upgrade_apps_dry_run_and_apply_worker_roundtrip() {
+    // Customize embedded catalog so a portable GitHub app has a known test payload SHA-256.
+    let mut catalog = Catalog::load_embedded().expect("embedded catalog");
+    let portable_payload = b"mock-portable-v2-binary".to_vec();
+    let probe_backend = MockSystemBackend::new();
+    let portable_app_id = catalog
+        .apps
+        .iter()
+        .find(|a| a.github_release.is_some())
+        .expect("embedded catalog has github_release app")
+        .id
+        .clone();
+    let portable_url = {
+        let app = catalog
+            .apps
+            .iter_mut()
+            .find(|a| a.id == portable_app_id)
+            .expect("portable app");
+        let gh = app.github_release.as_mut().expect("gh release");
+        let sha = probe_backend.register_download_bytes(&gh.url, portable_payload.clone());
+        gh.sha256 = sha;
+        gh.tag = "v2.0.0-test".to_owned();
+        app.winget = None;
+        gh.url.clone()
+    };
+
+    let mut h = TestHarness::with_catalog(catalog);
+    h.backend
+        .register_download_bytes(&portable_url, portable_payload);
+
+    // Seed: preexisting app ("nanazip"), up-to-date WinGet app ("everything"), and outdated managed portable app.
+    h.backend.mark_app_preexisting("nanazip");
+    h.backend.mark_winget_up_to_date("everything");
+
+    h.state.selected_optimizations.clear();
+    h.state.selected_apps.clear();
+    h.state.set_app_selected("everything", true);
+    h.state.set_app_selected("nanazip", true);
+    h.state.set_app_selected(&portable_app_id, true);
+    h.state.skip_restore_point = true;
+
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let plan = h.state.current_plan.clone().expect("apps plan");
+
+    assert!(h.worker.send(WorkerCmd::Apply {
+        plan,
+        opts: h.state.apply_options(false),
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    // Downgrade the portable app's `.windust-meta.json` to simulate an older installed release.
+    let app_dir = h.state.paths.apps.join(&portable_app_id);
+    windust_winops::write_portable_meta(
+        &app_dir,
+        &windust_winops::PortableAppMeta {
+            app_id: portable_app_id.clone(),
+            tag: "v1.0.0-old".to_owned(),
+            sha256: "0".repeat(64),
+        },
+    )
+    .expect("write older portable meta");
+
+    // 1. Dry-run upgrade via worker (exact 1 repaint, 0 mutations): reports WouldUpgrade + SkippedPreexisting.
+    assert!(h.worker.send(WorkerCmd::UpgradeApps { dry_run: true }));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::UpgradeAppsFinished { .. }));
+    assert!(h.state.apply_event(ev).is_none());
+    let dry_report = h.state.last_upgrade.clone().expect("dry-run report");
+    assert!(dry_report.dry_run);
+    assert!(dry_report.items.iter().any(|i| {
+        i.app_id == portable_app_id && matches!(i.status, UpgradeStatus::WouldUpgrade)
+    }));
+    assert!(dry_report.items.iter().any(|i| {
+        i.app_id == "nanazip" && matches!(i.status, UpgradeStatus::SkippedPreexisting)
+    }));
+
+    // 2. Simulated file lock on running portable app surfaces Failed with clear locked-app message.
+    h.backend.simulate_upgrade_file_lock(&portable_app_id);
+    assert!(h.worker.send(WorkerCmd::UpgradeApps { dry_run: false }));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(ev, WorkerEvent::UpgradeAppsFinished { .. }));
+    assert!(h.state.apply_event(ev).is_none());
+    let locked_report = h.state.last_upgrade.clone().expect("locked upgrade report");
+    assert!(
+        locked_report
+            .items
+            .iter()
+            .any(|i| i.app_id == "everything" && matches!(i.status, UpgradeStatus::UpToDate))
+    );
+    let locked_item = locked_report
+        .items
+        .iter()
+        .find(|i| i.app_id == portable_app_id)
+        .expect("portable app present in upgrade report");
+    match &locked_item.status {
+        UpgradeStatus::Failed(msg) => {
+            assert!(
+                msg.to_ascii_lowercase().contains("close")
+                    || msg.to_ascii_lowercase().contains("in use")
+                    || msg.to_ascii_lowercase().contains("locked"),
+                "expected clear locked-app error message, got: {msg}"
+            );
+        }
+        other => panic!("expected UpgradeStatus::Failed for locked app, got {other:?}"),
+    }
+    assert_eq!(format_upgrade_status(&locked_item.status).0, "FAILED");
+
+    // 3. After closing the app (clearing lock), portable upgrade succeeds cleanly as Upgraded!
+    h.backend.clear_upgrade_file_lock(&portable_app_id);
+    assert!(h.worker.send(WorkerCmd::UpgradeApps { dry_run: false }));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    let upgraded_report = h.state.last_upgrade.clone().expect("upgraded report");
+    assert!(
+        upgraded_report
+            .items
+            .iter()
+            .any(|i| i.app_id == portable_app_id && matches!(i.status, UpgradeStatus::Upgraded))
+    );
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 5);
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn maintenance_live_log_streaming_and_exact_repaint_counts() {
+    let mut h = TestHarness::new();
+    h.backend.set_maintenance_lines(
+        MaintenanceTaskId::DismRestoreHealth,
+        vec![
+            "Deployment Image Servicing and Management tool".to_owned(),
+            "Image Version: 10.0.22631.0".to_owned(),
+            "The restore operation completed successfully.".to_owned(),
+        ],
+    );
+
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 0);
+
+    // 1. Run DISM maintenance task -> 3 streaming log lines + 1 completion = exactly 4 repaints.
+    let cmd = h
+        .state
+        .start_maintenance_cmd(MaintenanceTaskId::DismRestoreHealth, false);
+    h.state.set_busy("Running DISM /RestoreHealth...");
+    assert!(h.worker.send(cmd));
+
+    for expected_idx in 1..=3 {
+        let ev = h
+            .worker
+            .recv_blocking()
+            .expect("expected MaintenanceLogLine event");
+        h.repaint_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected 1 repaint per MaintenanceLogLine");
+        assert!(matches!(
+            ev,
+            WorkerEvent::MaintenanceLogLine {
+                task: MaintenanceTaskId::DismRestoreHealth,
+                ..
+            }
+        ));
+        assert!(h.state.apply_event(ev).is_none());
+        assert_eq!(h.state.maintenance_logs.len(), expected_idx);
+        assert!(
+            h.state.is_busy(),
+            "busy state must remain active while streaming log lines"
+        );
+        assert_eq!(
+            h.state.maintenance_running,
+            Some(MaintenanceTaskId::DismRestoreHealth)
+        );
+    }
+
+    let finished = h
+        .worker
+        .recv_blocking()
+        .expect("expected MaintenanceFinished event");
+    h.repaint_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("expected 1 repaint for MaintenanceFinished");
+    assert!(
+        h.repaint_rx.try_recv().is_err(),
+        "must not emit any extra repaints beyond 1 per log line + 1 on completion"
+    );
+    assert!(matches!(
+        finished,
+        WorkerEvent::MaintenanceFinished {
+            task: MaintenanceTaskId::DismRestoreHealth,
+            result: Ok(_)
+        }
+    ));
+    assert!(h.state.apply_event(finished).is_none());
+    assert!(!h.state.is_busy());
+    assert!(h.state.maintenance_running.is_none());
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 4);
+    assert!(
+        h.state
+            .last_maintenance_result
+            .as_ref()
+            .is_some_and(|r| r.succeeded)
+    );
+
+    // Clear Log empties buffer without spawning any repaint.
+    h.state.clear_maintenance_logs();
+    assert!(h.state.maintenance_logs.is_empty());
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 4);
+
+    // 2. Pre-cancelled maintenance task returns clean error with exact 1 repaint and zero log lines.
+    let cancel = Arc::new(AtomicBool::new(true));
+    h.state.maintenance_running = Some(MaintenanceTaskId::SfcScanNow);
+    h.state.maintenance_cancel = Some(Arc::clone(&cancel));
+    assert!(h.worker.send(WorkerCmd::RunMaintenance {
+        task: MaintenanceTaskId::SfcScanNow,
+        dry_run: false,
+        cancel,
+    }));
+    let ev = h.recv_event_and_repaint();
+    assert!(matches!(
+        ev,
+        WorkerEvent::MaintenanceFinished {
+            task: MaintenanceTaskId::SfcScanNow,
+            result: Err(_)
+        }
+    ));
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(h.state.maintenance_running.is_none());
+    assert!(
+        h.state
+            .maintenance_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("cancel"))
+    );
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 5);
+
+    // Idle invariant: zero additional repaints.
+    assert!(h.worker.try_recv().is_none());
+    assert!(h.repaint_rx.try_recv().is_err());
+
+    h.worker.shutdown();
+    assert_eq!(h.repaints.load(Ordering::SeqCst), 5);
 }
 
 #[test]

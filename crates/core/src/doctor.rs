@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use windust_catalog::Catalog;
 use windust_winops::{
-    InstallProbe, RegHive, RegValue, RegistryKeySpec, ServiceStartType, SystemBackend,
-    ifeo::ifeo_debugger_key,
+    InstallProbe, OptimizationAction, OptionalFeatureState, RegHive, RegValue, RegistryKeySpec,
+    ServiceStartType, SystemBackend, find_optimization, ifeo::ifeo_debugger_key,
 };
 
 use crate::engine::revert_single_entry;
@@ -52,6 +52,28 @@ pub enum DriftItem {
         provider: String,
         requires_admin: bool,
     },
+    ScheduledTask {
+        task_path: String,
+        expected_enabled: bool,
+        actual_enabled: bool,
+        optimization_id: String,
+        requires_admin: bool,
+    },
+    AppxPackage {
+        package_name: String,
+        package_family_name: String,
+        store_id: String,
+        optimization_id: String,
+        remove_provisioned: bool,
+        requires_admin: bool,
+    },
+    OptionalFeature {
+        feature_name: String,
+        expected_enabled: bool,
+        actual_enabled: bool,
+        optimization_id: String,
+        requires_admin: bool,
+    },
 }
 
 impl DriftItem {
@@ -62,7 +84,10 @@ impl DriftItem {
             | Self::Service { requires_admin, .. }
             | Self::Ifeo { requires_admin, .. }
             | Self::Autostart { requires_admin, .. }
-            | Self::ManagedAppMissing { requires_admin, .. } => *requires_admin,
+            | Self::ManagedAppMissing { requires_admin, .. }
+            | Self::ScheduledTask { requires_admin, .. }
+            | Self::AppxPackage { requires_admin, .. }
+            | Self::OptionalFeature { requires_admin, .. } => *requires_admin,
         }
     }
 
@@ -76,6 +101,9 @@ impl DriftItem {
             Self::Ifeo { target_exe, .. } => format!("ifeo:{target_exe}"),
             Self::Autostart { name, .. } => format!("autostart:{name}"),
             Self::ManagedAppMissing { app_id, .. } => format!("app:{app_id}"),
+            Self::ScheduledTask { task_path, .. } => format!("task:{task_path}"),
+            Self::AppxPackage { package_name, .. } => format!("appx:{package_name}"),
+            Self::OptionalFeature { feature_name, .. } => format!("feature:{feature_name}"),
         }
     }
 }
@@ -119,6 +147,15 @@ pub(crate) struct DesiredPolicy {
     pub(crate) description: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct DesiredAppxRemoval {
+    pub(crate) package_name: String,
+    pub(crate) package_family_name: String,
+    pub(crate) store_id: String,
+    pub(crate) optimization_id: String,
+    pub(crate) remove_provisioned: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DesiredState {
     pub(crate) policies: BTreeMap<(u8, String, String), DesiredPolicy>,
@@ -126,6 +163,9 @@ pub(crate) struct DesiredState {
     pub(crate) ifeo: BTreeMap<String, (String, String)>,
     pub(crate) autostart: BTreeMap<String, (String, String)>,
     pub(crate) managed_apps: BTreeMap<String, String>,
+    pub(crate) tasks: BTreeMap<String, (String, bool, String)>,
+    pub(crate) appx_removals: BTreeMap<String, DesiredAppxRemoval>,
+    pub(crate) optional_features: BTreeMap<String, (String, bool, String)>,
 }
 
 pub(crate) fn hive_rank(hive: RegHive) -> u8 {
@@ -217,6 +257,59 @@ pub(crate) fn reconstruct_desired_state(active_sessions: &[JournalSession]) -> D
                     }
                 }
                 JournalEntry::RestorePoint { .. } => {}
+                JournalEntry::ScheduledTaskChange {
+                    task_path,
+                    applied_enabled,
+                    optimization_id,
+                    ..
+                } => {
+                    desired.tasks.insert(
+                        task_path.to_ascii_lowercase(),
+                        (task_path.clone(), *applied_enabled, optimization_id.clone()),
+                    );
+                }
+                JournalEntry::AppxRemoval {
+                    optimization_id,
+                    package_name,
+                    package_family_name,
+                    store_id,
+                    prior_provisioned,
+                    ..
+                } => {
+                    let remove_provisioned = find_optimization(optimization_id)
+                        .and_then(|item| match item.action {
+                            OptimizationAction::AppxDebloat {
+                                remove_provisioned, ..
+                            } => Some(remove_provisioned),
+                            _ => None,
+                        })
+                        .unwrap_or(*prior_provisioned);
+                    desired.appx_removals.insert(
+                        package_name.to_ascii_lowercase(),
+                        DesiredAppxRemoval {
+                            package_name: package_name.clone(),
+                            package_family_name: package_family_name.clone(),
+                            store_id: store_id.clone(),
+                            optimization_id: optimization_id.clone(),
+                            remove_provisioned,
+                        },
+                    );
+                }
+                JournalEntry::OptionalFeatureChange {
+                    optimization_id,
+                    feature_name,
+                    applied_enabled,
+                    ..
+                } => {
+                    desired.optional_features.insert(
+                        feature_name.to_ascii_lowercase(),
+                        (
+                            feature_name.clone(),
+                            *applied_enabled,
+                            optimization_id.clone(),
+                        ),
+                    );
+                }
             }
         }
     }
@@ -324,6 +417,51 @@ pub fn run_doctor(
                 app_id: app_id.clone(),
                 provider: provider.clone(),
                 requires_admin: false,
+            });
+        }
+    }
+
+    // 6. Scheduled telemetry tasks (NotPresent is never treated as drift)
+    for (task_path, expected_enabled, optimization_id) in desired.tasks.values() {
+        let actual = backend.tasks().query_task(task_path)?;
+        if actual.exists && actual.enabled != *expected_enabled {
+            items.push(DriftItem::ScheduledTask {
+                task_path: task_path.clone(),
+                expected_enabled: *expected_enabled,
+                actual_enabled: actual.enabled,
+                optimization_id: optimization_id.clone(),
+                requires_admin: true,
+            });
+        }
+    }
+
+    // 7. Tier 1 removed Appx packages (detect if reinstalled by a Windows feature update)
+    for appx in desired.appx_removals.values() {
+        let actual = backend.appx().query_appx(&appx.package_name)?;
+        if actual.is_present() {
+            items.push(DriftItem::AppxPackage {
+                package_name: appx.package_name.clone(),
+                package_family_name: appx.package_family_name.clone(),
+                store_id: appx.store_id.clone(),
+                optimization_id: appx.optimization_id.clone(),
+                remove_provisioned: appx.remove_provisioned,
+                requires_admin: appx.remove_provisioned,
+            });
+        }
+    }
+
+    // 8. Tier 1 Windows Optional Features
+    for (feature_name, expected_enabled, optimization_id) in desired.optional_features.values() {
+        let actual = backend.optional_features().query_feature(feature_name)?;
+        if actual != OptionalFeatureState::NotAvailable
+            && actual.is_enabled_or_pending() != *expected_enabled
+        {
+            items.push(DriftItem::OptionalFeature {
+                feature_name: feature_name.clone(),
+                expected_enabled: *expected_enabled,
+                actual_enabled: actual.is_enabled_or_pending(),
+                optimization_id: optimization_id.clone(),
+                requires_admin: true,
             });
         }
     }
@@ -592,6 +730,88 @@ fn apply_single_drift_fix(
                     *preexisting = true;
                 }
                 *installed_artifact = Some(artifact);
+            }
+            journal.save_atomic(session)?;
+            Ok(())
+        }
+
+        DriftItem::ScheduledTask {
+            task_path,
+            expected_enabled,
+            actual_enabled,
+            optimization_id,
+            ..
+        } => {
+            session.entries.push(JournalEntry::ScheduledTaskChange {
+                task_path: task_path.clone(),
+                prior_enabled: *actual_enabled,
+                applied_enabled: *expected_enabled,
+                optimization_id: optimization_id.clone(),
+            });
+            journal.save_atomic(session)?;
+
+            backend
+                .tasks()
+                .set_task_enabled(task_path, *expected_enabled)?;
+            Ok(())
+        }
+
+        DriftItem::AppxPackage {
+            package_name,
+            package_family_name,
+            store_id,
+            optimization_id,
+            remove_provisioned,
+            ..
+        } => {
+            let state = backend.appx().query_appx(package_name)?;
+            session.entries.push(JournalEntry::AppxRemoval {
+                optimization_id: optimization_id.clone(),
+                package_name: package_name.clone(),
+                package_family_name: package_family_name.clone(),
+                store_id: store_id.clone(),
+                prior_installed: state.installed_for_user,
+                prior_provisioned: state.provisioned,
+            });
+            journal.save_atomic(session)?;
+
+            if state.is_present() {
+                backend
+                    .appx()
+                    .remove_appx(package_name, *remove_provisioned)?;
+            }
+            Ok(())
+        }
+
+        DriftItem::OptionalFeature {
+            feature_name,
+            expected_enabled,
+            actual_enabled,
+            optimization_id,
+            ..
+        } => {
+            session.entries.push(JournalEntry::OptionalFeatureChange {
+                optimization_id: optimization_id.clone(),
+                feature_name: feature_name.clone(),
+                prior_enabled: *actual_enabled,
+                applied_enabled: *expected_enabled,
+                reboot_required: false,
+            });
+            journal.save_atomic(session)?;
+
+            let outcome = backend
+                .optional_features()
+                .set_feature_enabled(feature_name, *expected_enabled)?;
+            if let Some(JournalEntry::OptionalFeatureChange {
+                reboot_required, ..
+            }) = session.entries.last_mut()
+            {
+                *reboot_required = outcome.reboot_required;
+            }
+            if outcome.reboot_required {
+                session.warnings.push(format!(
+                    "Optional feature '{feature_name}' requires a system reboot to complete repair"
+                ));
             }
             journal.save_atomic(session)?;
             Ok(())

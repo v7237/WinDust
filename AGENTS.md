@@ -44,6 +44,13 @@
    - Ante cualquier error de red, validación o firma inválida, hacer SIEMPRE fallback seguro al catálogo embebido (`CatalogTrustState::Embedded`) sin degradar el funcionamiento offline.
 9. **Exportación PowerShell auditable (`export --format ps1`, v0.2):**
    - `export --format ps1` DEBE generar PowerShell plano, legible, comentado y determinista (nunca comandos ofuscados, `-EncodedCommand`, ni cargas en Base64).
+10. **Frontera Tier 0 vs. Tier 1, Task Scheduler, Upgrade y Mantenimiento (v0.3):**
+    - **Tier 0 intacto:** Ninguna funcionalidad de v0.3 puede desactivar Defender, SmartScreen, Firewall base, Windows Update (`wuauserv`/`NoAutoUpdate`), ni mutar `explorer.exe` o `UserChoice`. Las políticas WUfB *Security-Only* usan exclusivamente claves oficiales de diferimiento (`ProductVersion`, `TargetReleaseVersion`, `TargetReleaseVersionInfo`, `Defer*`, `ExcludeWUDriversInQualityUpdate`).
+    - **Tareas programadas (`TaskSchedulerOps`):** NUNCA eliminar tareas del sistema de Windows; únicamente deshabilitar/rehabilitar guardando `prior_enabled` en el WAL. Decodificar salida XML en UTF-16 LE (con/sin BOM) y UTF-8 (ausencia de `<Enabled>` en `<Settings>` = `true`). Si la tarea no existe en la build, tratar como `NotPresent` (warning, nunca auto-rollback). La creación/borrado de tareas propias queda restringida estrictamente al prefijo `\WinDust\`.
+    - **Tier 1 explícito (`--allow-tier1` / confirmación reforzada en GUI):** Appx Debloat (guardando `PackageFamilyName` + `StoreId` con aviso de restauración online vía Microsoft Store/WinGet) y Windows Optional Features (WSL2, Windows Sandbox, Hyper-V) NUNCA se incluyen en presets Tier 0 por defecto.
+    - **Detección de edición (`EditionID`):** En Windows 11 Home, avisar/bloquear limpiamente WUfB Security-Only, Windows Sandbox e Hyper-V manteniendo WSL2 disponible.
+    - **`windust upgrade` atómico:** Extraer portables a `apps/<id>.new` tras verificar SHA-256 + existencia de `executable`, hacer swap con respaldo `apps/<id>.bak` y restaurar `.bak` ante bloqueo de archivo (`FileLocked`) pidiendo cerrar la app en ejecución.
+    - **Mantenimiento y Drift Guard:** Todos los comandos externos usan `CREATE_NO_WINDOW` (`0x0800_0000`). El reset de caché de Windows Update renombra `SoftwareDistribution` y `catroot2` a `.bak.<timestamp>` (nunca borrado destructivo) y restaura `wuauserv`/`bits` garantizado. `Drift Guard` opera en modo solo aviso por defecto (`--auto-fix` únicamente opt-in).
 
 ## Verificación obligatoria antes de dar una tarea por terminada
 En este entorno Windows (`x86_64-pc-windows-gnu`), asegurar que MinGW64 (`%LOCALAPPDATA%\WinLibs\mingw64\bin`) esté en `PATH` si `dlltool.exe` no está en el `PATH` de la sesión:

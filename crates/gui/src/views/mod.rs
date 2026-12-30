@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod doctor;
+pub mod maintenance;
 pub mod optimizations;
 pub mod palette;
 pub mod plan_apply;

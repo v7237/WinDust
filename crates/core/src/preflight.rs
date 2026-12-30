@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use windust_winops::SystemBackend;
+use windust_winops::{SystemBackend, WindowsEdition};
 
 use crate::paths::WinDustPaths;
 use crate::planner::{ExecutionPlan, PlanStep};
@@ -98,7 +98,7 @@ pub fn run_preflight(
     options: PreflightOptions,
 ) -> PreflightReport {
     let inspector = backend.inspector();
-    let mut checks = Vec::with_capacity(5);
+    let mut checks = Vec::with_capacity(6);
 
     // 1. Windows 11 build >= 22000 (always blocking if below threshold).
     checks.push(match inspector.windows_build() {
@@ -341,7 +341,87 @@ pub fn run_preflight(
         },
     });
 
+    // 6. Windows Edition (`EditionID`) gating:
+    //    On Windows 11 Home, block WUfB Security-Only, Windows Sandbox, and Hyper-V
+    //    (while keeping WSL2 `feature_wsl2` allowed on Home). In `--dry-run`, warn instead of blocking.
+    checks.push(match inspector.windows_edition() {
+        Ok(edition) => {
+            if let Some(plan) = plan {
+                let unsupported = unsupported_home_items(plan);
+                if edition == WindowsEdition::Home && !unsupported.is_empty() {
+                    let severity = if options.dry_run {
+                        CheckSeverity::Warn
+                    } else {
+                        CheckSeverity::Blocking
+                    };
+                    PreflightCheck {
+                        id: "windows_edition".to_owned(),
+                        title: "Windows Edition".to_owned(),
+                        severity,
+                        message: format!(
+                            "Detected {}: {} require Windows 11 Pro, Enterprise, or Education (WSL2 remains supported on Home)",
+                            edition.display_label(),
+                            unsupported.join(", ")
+                        ),
+                    }
+                } else {
+                    PreflightCheck {
+                        id: "windows_edition".to_owned(),
+                        title: "Windows Edition".to_owned(),
+                        severity: CheckSeverity::Ok,
+                        message: format!("Detected {}", edition.display_label()),
+                    }
+                }
+            } else {
+                PreflightCheck {
+                    id: "windows_edition".to_owned(),
+                    title: "Windows Edition".to_owned(),
+                    severity: CheckSeverity::Ok,
+                    message: format!("Detected {}", edition.display_label()),
+                }
+            }
+        }
+        Err(err) => PreflightCheck {
+            id: "windows_edition".to_owned(),
+            title: "Windows Edition".to_owned(),
+            severity: CheckSeverity::Warn,
+            message: format!("could not detect Windows edition: {err}"),
+        },
+    });
+
     PreflightReport { checks }
+}
+
+fn unsupported_home_items(plan: &ExecutionPlan) -> Vec<&'static str> {
+    const HOME_UNSUPPORTED: &[(&str, &str)] = &[
+        (
+            "wu_security_only_wufb",
+            "WUfB Security-Only (wu_security_only_wufb)",
+        ),
+        (
+            "feature_windows_sandbox",
+            "Windows Sandbox (feature_windows_sandbox)",
+        ),
+        ("feature_hyper_v", "Hyper-V (feature_hyper_v)"),
+    ];
+
+    let mut blocked = Vec::new();
+    for &(opt_id, label) in HOME_UNSUPPORTED {
+        let in_plan = plan.optimizations.iter().any(|id| id == opt_id)
+            || plan.steps.iter().any(|step| match step {
+                PlanStep::ApplyOptimization {
+                    optimization_id, ..
+                }
+                | PlanStep::ConfigureOptionalFeature {
+                    optimization_id, ..
+                } => optimization_id == opt_id,
+                _ => false,
+            });
+        if in_plan {
+            blocked.push(label);
+        }
+    }
+    blocked
 }
 
 /// Builds a focused UAC blocking report for `rollback` or `doctor --fix` when Admin is needed.

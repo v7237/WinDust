@@ -120,6 +120,9 @@ pub enum WinOpsError {
     #[error("service operation failed: {0}")]
     Service(String),
 
+    #[error("service '{0}' does not exist on this Windows installation")]
+    ServiceNotFound(String),
+
     #[error("IFEO target '{0}' is not allowed (only taskmgr.exe is permitted)")]
     IfeoTargetNotAllowed(String),
 

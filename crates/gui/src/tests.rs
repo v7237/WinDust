@@ -30,8 +30,8 @@ use crate::present::{
     plan_step_group,
 };
 use crate::state::{
-    AppTierFilter, GuiState, NavTab, OptLiveStateFilter, OptSafetyFilter, PaletteTarget,
-    PendingConfirm, ProfileIoMode, UnattendWindustMode,
+    AppTierFilter, CONSOLE_LOG_MAX_LINES, GuiState, NavTab, OptLiveStateFilter, OptSafetyFilter,
+    OptSubMode, PaletteTarget, PendingConfirm, ProfileIoMode, UnattendWindustMode,
 };
 use crate::theme::Tone;
 use crate::worker::{RepaintNotifier, WorkerCmd, WorkerEvent, WorkerHandle};
@@ -524,9 +524,11 @@ fn presentation_strings_and_gui_sources_contain_zero_emojis() {
     }
 
     for &tab in NavTab::ALL {
+        assert!(!contains_emoji(tab.fkey_label()));
         for &lang in Lang::ALL {
             assert!(!contains_emoji(tab.title_for(lang)));
             assert!(!contains_emoji(tab.subtitle_for(lang)));
+            assert!(!contains_emoji(tab.console_tab_label(lang)));
         }
     }
     for &lang in Lang::ALL {
@@ -2069,6 +2071,151 @@ fn arpanet_schematic_state_maps_plan_and_doctor_cleanly() {
     assert_eq!(doctor_nodes[0].id, "REGISTRY");
     assert_eq!(doctor_nodes[3].id, "PWR/DNS");
     assert_eq!(doctor_nodes[5].id, "TIER-1");
+
+    h.worker.shutdown();
+}
+
+#[test]
+fn console_fkey_navigation_cursor_and_space_toggle() {
+    let dir = tempdir().expect("create tempdir");
+    let paths = WinDustPaths::from_home(dir.path().join("home"));
+    let catalog = Arc::new(Catalog::load_embedded().expect("embedded catalog"));
+    let mut state = GuiState::new(
+        Arc::clone(&catalog),
+        CatalogTrustState::Embedded,
+        paths,
+        "glow",
+    );
+
+    // 1. F1..F7 function-key mapping covers all 7 tabs cleanly and rejects out-of-range indices.
+    assert_eq!(NavTab::ALL.len(), 7);
+    for (idx, &expected_tab) in NavTab::ALL.iter().enumerate() {
+        assert_eq!(NavTab::from_fkey_index(idx), Some(expected_tab));
+        assert_eq!(expected_tab.fkey_label(), format!("F{}", idx + 1));
+        state.switch_tab(expected_tab);
+        assert_eq!(state.active_tab, expected_tab);
+    }
+    assert_eq!(NavTab::from_fkey_index(7), None);
+
+    // 2. [F1] OPTIMIZE cursor Up/Down wraps cleanly across visible optimizations & Space toggles selection.
+    state.switch_tab(NavTab::Optimizations);
+    assert_eq!(state.opt_sub_mode, OptSubMode::Tweaks);
+    let visible_opts = state.visible_optimization_ids();
+    assert_eq!(visible_opts.len(), all_optimizations().len());
+
+    state.focused_opt_id = Some(visible_opts[0].to_owned());
+    state.move_opt_focus(-1);
+    assert_eq!(
+        state.focused_opt_id.as_deref(),
+        Some(*visible_opts.last().expect("last opt"))
+    );
+    state.move_opt_focus(1);
+    assert_eq!(state.focused_opt_id.as_deref(), Some(visible_opts[0]));
+
+    let first_id = visible_opts[0];
+    let was_selected = state.is_optimization_selected(first_id);
+    assert!(state.toggle_focused_optimization());
+    assert_eq!(state.is_optimization_selected(first_id), !was_selected);
+    assert!(state.toggle_focused_optimization());
+    assert_eq!(state.is_optimization_selected(first_id), was_selected);
+
+    // Tier 1 opt-in gate blocks Space toggle on Tier 1 rows until allow_tier1 is enabled.
+    state.set_allow_tier1(false);
+    state.focused_opt_id = Some("appx_clipchamp".to_owned());
+    assert!(!state.toggle_focused_optimization());
+    assert!(!state.is_optimization_selected("appx_clipchamp"));
+    state.set_allow_tier1(true);
+    assert!(state.toggle_focused_optimization());
+    assert!(state.is_optimization_selected("appx_clipchamp"));
+
+    // Sub-mode toggle switches cleanly between Tweaks and Power/DNS/Presets.
+    state.opt_sub_mode = OptSubMode::PowerDnsPresets;
+    assert_eq!(state.opt_sub_mode, OptSubMode::PowerDnsPresets);
+
+    // 3. [F2] APPS cursor Up/Down wraps cleanly & Space toggles app selection.
+    state.switch_tab(NavTab::AppReplacements);
+    let visible_apps = state.visible_app_ids();
+    assert_eq!(visible_apps.len(), catalog.apps.len());
+    state.focused_app_id = Some(visible_apps[0].clone());
+    state.move_app_focus(-1);
+    assert_eq!(
+        state.focused_app_id.as_deref(),
+        visible_apps.last().map(String::as_str)
+    );
+    state.move_app_focus(1);
+    assert_eq!(
+        state.focused_app_id.as_deref(),
+        Some(visible_apps[0].as_str())
+    );
+
+    let app_was_selected = state.is_app_selected(&visible_apps[0]);
+    assert!(state.toggle_focused_app());
+    assert_eq!(state.is_app_selected(&visible_apps[0]), !app_was_selected);
+
+    // 4. Palette jumps also synchronize console inspector focus fields.
+    state.jump_to_palette_target(&PaletteTarget::Optimization {
+        id: "privacy_advertising_id".to_owned(),
+        category: OptimizationCategory::PrivacyTelemetry,
+    });
+    assert_eq!(state.opt_sub_mode, OptSubMode::Tweaks);
+    assert_eq!(
+        state.focused_opt_id.as_deref(),
+        Some("privacy_advertising_id")
+    );
+
+    state.jump_to_palette_target(&PaletteTarget::App {
+        id: "sumatrapdf".to_owned(),
+        category: AppCategory::PdfViewer,
+    });
+    assert_eq!(state.focused_app_id.as_deref(), Some("sumatrapdf"));
+
+    state.jump_to_palette_target(&PaletteTarget::Maintenance {
+        task: MaintenanceTaskId::SfcScanNow,
+    });
+    assert_eq!(
+        state.focused_maintenance_task,
+        MaintenanceTaskId::SfcScanNow
+    );
+}
+
+#[test]
+fn console_log_ring_buffer_caps_and_records_commands() {
+    let mut h = TestHarness::new();
+
+    // Startup seeds an initial ready line and defaults to compact 3-line console pane.
+    assert!(!h.state.console_log.is_empty());
+    assert!(!h.state.console_log_expanded);
+    h.state.toggle_console_log_expanded();
+    assert!(h.state.console_log_expanded);
+    h.state.toggle_console_log_expanded();
+    assert!(!h.state.console_log_expanded);
+
+    // Logging a worker command records a `$ ...` shell-style line with HH:MM:SS timestamp.
+    h.state.log_worker_cmd(&WorkerCmd::RefreshDoctor);
+    let last = h.state.console_log.last().expect("console line");
+    assert_eq!(last.timestamp.len(), 8);
+    assert!(last.text.starts_with("$ doctor"));
+
+    // Worker completion event appends a result line to console_log.
+    let before = h.state.console_log.len();
+    assert!(h.worker.send(WorkerCmd::RefreshDoctor));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+    assert!(
+        h.state.console_log.len() > before,
+        "worker event completion must append to console_log"
+    );
+
+    // Ring buffer enforces CONSOLE_LOG_MAX_LINES strictly without unbounded growth.
+    for idx in 0..(CONSOLE_LOG_MAX_LINES + 50) {
+        h.state
+            .push_console_log(Tone::Neutral, format!("line-{idx}"));
+    }
+    assert_eq!(h.state.console_log.len(), CONSOLE_LOG_MAX_LINES);
+    assert_eq!(
+        h.state.console_log.last().map(|l| l.text.as_str()),
+        Some(format!("line-{}", CONSOLE_LOG_MAX_LINES + 49).as_str())
+    );
 
     h.worker.shutdown();
 }

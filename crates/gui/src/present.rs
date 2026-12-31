@@ -10,6 +10,36 @@ use windust_winops::{
 };
 
 use crate::theme::Tone;
+use crate::worker::SystemSnapshot;
+
+/// Formats the compact single-line system telemetry string for the top console masthead.
+#[must_use]
+pub fn format_system_telemetry_bar(system: &SystemSnapshot, trust: &CatalogTrustState) -> String {
+    let edition = system
+        .windows_edition
+        .as_ref()
+        .map(|e| e.display_label().replace("Windows 11 ", "W11 "))
+        .unwrap_or_else(|| "W11".to_owned());
+    let build = match (
+        system.windows_display_version.as_deref(),
+        system.windows_build,
+    ) {
+        (Some(ver), Some(b)) if !ver.is_empty() => format!("{ver}.{b}"),
+        (_, Some(b)) => b.to_string(),
+        _ => "--".to_owned(),
+    };
+    let priv_val = match system.elevated {
+        Some(true) => "ADMIN",
+        Some(false) => "USER",
+        None => "--",
+    };
+    let winget_val = if system.winget_available { "OK" } else { "OFF" };
+    let cat_val = match trust {
+        CatalogTrustState::Embedded => "EMBEDDED".to_owned(),
+        CatalogTrustState::SignedCache { key_id, .. } => format!("SIGNED({key_id})"),
+    };
+    format!("OS: {edition} {build} | PRIV: {priv_val} | WINGET: {winget_val} | CAT: {cat_val}")
+}
 
 /// Inline helper for GUI-specific bilingual strings paired with `windust_core::i18n`.
 #[must_use]
@@ -39,6 +69,7 @@ pub const fn format_dns_preset(preset: Option<DnsPreset>, lang: Lang) -> &'stati
 }
 
 /// Builds a concise, emoji-free hover tooltip explaining what an optimization changes and its reversibility.
+#[allow(dead_code)]
 #[must_use]
 pub fn format_optimization_tooltip(item: &OptimizationItem, lang: Lang) -> String {
     let scope = match &item.action {
@@ -228,6 +259,7 @@ pub const fn format_tier(tier: Tier) -> (&'static str, Tone) {
     }
 }
 
+#[allow(dead_code)]
 #[must_use]
 pub const fn format_app_sources(app: &AppEntry) -> &'static str {
     match (&app.winget, &app.github_release) {
@@ -249,6 +281,7 @@ pub fn format_stars(stars: u32) -> String {
     }
 }
 
+#[allow(dead_code)]
 #[must_use]
 pub fn format_rank_badge(rank: u8) -> (String, Tone) {
     if rank <= 1 {
@@ -258,6 +291,7 @@ pub fn format_rank_badge(rank: u8) -> (String, Tone) {
     }
 }
 
+#[allow(dead_code)]
 #[must_use]
 pub fn format_preset_title(profile_id: &str) -> &'static str {
     match profile_id {

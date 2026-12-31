@@ -439,23 +439,35 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
 
                 let _ = writeln!(
                     out,
-                    "Set-Service -Name '{}' -StartupType {}",
+                    "if (Get-Service -Name '{}' -ErrorAction SilentlyContinue) {{",
+                    escape_ps_single_quoted(service_name)
+                );
+                let _ = writeln!(
+                    out,
+                    "    Set-Service -Name '{}' -StartupType {}",
                     escape_ps_single_quoted(service_name),
                     ps_service_start_type(*desired_start_type)
                 );
                 if *desired_running {
                     let _ = writeln!(
                         out,
-                        "Start-Service -Name '{}'",
+                        "    Start-Service -Name '{}'",
                         escape_ps_single_quoted(service_name)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "Stop-Service -Name '{}' -Force -ErrorAction SilentlyContinue",
+                        "    Stop-Service -Name '{}' -Force -ErrorAction SilentlyContinue",
                         escape_ps_single_quoted(service_name)
                     );
                 }
+                out.push_str("} else {\n");
+                let _ = writeln!(
+                    out,
+                    "    Write-Warning \"Service '{}' not present on this Windows build; skipped.\"",
+                    escape_ps_double_quoted(service_name)
+                );
+                out.push_str("}\n");
             }
         }
     }
@@ -728,7 +740,7 @@ pub fn export_plan_to_powershell(plan: &ExecutionPlan, catalog: &Catalog) -> Str
     if !dns_steps.is_empty() {
         emit_section_header(&mut out, "Phase 8: Reversible Network DNS Preset");
         out.push_str(
-            "$dnsInterface = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty InterfaceAlias)\n",
+            "$dnsInterface = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object @{Expression={$_.RouteMetric + $_.InterfaceMetric}} | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and $ad.Status -eq 'Up') { $ad.Name } } | Select-Object -First 1)\n",
         );
         out.push_str("if (-not $dnsInterface) {\n");
         out.push_str(
@@ -851,6 +863,10 @@ fn format_ps_registry_path(hive: RegHive, subkey: &str) -> String {
 
 fn format_ps_reg_value(val: &RegValue) -> (&'static str, String) {
     match val {
+        // In Windows PowerShell 5.1, decimal literals > i32::MAX (e.g. 4294967295) parse as Int64
+        // and overflow Set-ItemProperty -Type DWord, whereas 0xFFFFFFFF parses as Int32 (-1) and
+        // writes the exact 0xFFFFFFFF REG_DWORD cleanly.
+        RegValue::Dword(v) if *v > i32::MAX as u32 => ("DWord", format!("0x{v:08X}")),
         RegValue::Dword(v) => ("DWord", v.to_string()),
         RegValue::String(s) => ("String", format!("'{}'", escape_ps_single_quoted(s))),
         RegValue::ExpandString(s) => ("ExpandString", format!("'{}'", escape_ps_single_quoted(s))),
@@ -947,6 +963,10 @@ mod tests {
             ("DWord", "1".to_owned())
         );
         assert_eq!(
+            format_ps_reg_value(&RegValue::Dword(0xFFFF_FFFF)),
+            ("DWord", "0xFFFFFFFF".to_owned())
+        );
+        assert_eq!(
             format_ps_reg_value(&RegValue::String("20".to_owned())),
             ("String", "'20'".to_owned())
         );
@@ -954,5 +974,55 @@ mod tests {
             format_ps_reg_value(&RegValue::ExpandString("%SystemRoot%\\app.exe".to_owned())),
             ("ExpandString", "'%SystemRoot%\\app.exe'".to_owned())
         );
+    }
+
+    #[test]
+    fn service_steps_guard_missing_services_and_high_dwords_use_hex() {
+        let catalog = Catalog::load_embedded().expect("embedded catalog");
+        let plan = ExecutionPlan {
+            profile_name: "ps1-regression".to_owned(),
+            apps: Vec::new(),
+            tweaks: Vec::new(),
+            optimizations: vec![
+                "svc_fax_disable".to_owned(),
+                "net_disable_throttling".to_owned(),
+            ],
+            steps: vec![
+                PlanStep::ConfigureService {
+                    optimization_id: "svc_fax_disable".to_owned(),
+                    title: "Disable Legacy Fax Service (Fax)".to_owned(),
+                    service_name: "Fax".to_owned(),
+                    desired_start_type: ServiceStartType::Disabled,
+                    desired_running: false,
+                    requires_app: None,
+                },
+                PlanStep::ApplyOptimization {
+                    optimization_id: "net_disable_throttling".to_owned(),
+                    title: "Disable Multimedia Network Throttling".to_owned(),
+                    category: windust_winops::OptimizationCategory::Network,
+                    entries: vec![windust_winops::RegistryPolicyEntry {
+                        key: windust_winops::RegistryKeySpec {
+                            hive: RegHive::Hklm,
+                            path: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
+                                .to_owned(),
+                            name: "NetworkThrottlingIndex".to_owned(),
+                        },
+                        desired: RegValue::Dword(0xFFFF_FFFF),
+                        description: "Disable multimedia network packet throttling".to_owned(),
+                    }],
+                },
+            ],
+            requires_admin: true,
+            has_tier1_steps: false,
+            suggests_default_apps: false,
+            warnings: Vec::new(),
+        };
+
+        let script = export_plan_to_powershell(&plan, &catalog);
+        assert!(script.contains("if (Get-Service -Name 'Fax' -ErrorAction SilentlyContinue) {"));
+        assert!(script.contains("Set-Service -Name 'Fax' -StartupType Disabled"));
+        assert!(script.contains("Write-Warning \"Service 'Fax' not present"));
+        assert!(script.contains("-Name 'NetworkThrottlingIndex' -Value 0xFFFFFFFF -Type DWord"));
+        assert!(!script.contains("-Value 4294967295"));
     }
 }

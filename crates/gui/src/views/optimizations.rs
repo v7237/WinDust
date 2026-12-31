@@ -1,11 +1,11 @@
 use egui::{
-    Align, Button, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui,
+    Align, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
+    Ui, Vec2,
 };
-use windust_core::{AppPresetId, LiveItemState, i18n};
+use windust_core::{AppPresetId, LiveItemState, PresetBaseDir, i18n, preset_spec};
 use windust_winops::{
-    DnsPreset, InstallProbe, OptimizationAction, OptimizationCategory, OptimizationTier,
-    PowerSchemePreset, all_optimizations, optimizations_by_category,
+    DnsPreset, InstallProbe, OptimizationAction, OptimizationCategory, OptimizationItem,
+    OptimizationTier, PowerSchemePreset, all_optimizations, optimizations_by_category,
 };
 
 use crate::present::{
@@ -14,439 +14,370 @@ use crate::present::{
     format_optimization_tooltip, format_power_scheme, format_preset_title, format_safety,
     is_home_gated_optimization, tr,
 };
-use crate::state::{GuiState, OptLiveStateFilter, OptSafetyFilter, ProfileIoMode};
+use crate::state::{GuiState, OptLiveStateFilter, OptSafetyFilter, OptSubMode, ProfileIoMode};
 use crate::theme::{
-    self, ACCENT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    self, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_BRIGHT, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
 
-/// Header actions for the `Optimizations` view (`Refresh` live state, `Import` / `Export` `profile.toml`).
-pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
-    let enabled = !state.is_busy();
-    let lang = state.lang;
-    let s = i18n::strings(lang);
-    if theme::secondary_button(ui, s.action_refresh, enabled).clicked() {
-        queue.push(QueuedCmd::new(
-            tr(
-                lang,
-                "Inspecting live state...",
-                "Inspeccionando estado en vivo...",
-            ),
-            WorkerCmd::RefreshLiveState,
-        ));
-    }
-    if theme::secondary_button(ui, s.action_export, enabled).clicked() {
-        state.open_profile_modal(ProfileIoMode::Export);
-    }
-    if theme::secondary_button(ui, s.action_import, enabled).clicked() {
-        state.open_profile_modal(ProfileIoMode::Import);
+/// Compact console preset button labels (`[SAFE]`, `[BALANCED]`, `[PERF]`, `[RUST-EDGE]`).
+fn short_preset_label(profile_id: &str) -> &'static str {
+    match profile_id {
+        "safe-debloat" => "SAFE",
+        "stable" => "BALANCED",
+        "performance" => "PERF",
+        "rust-edge" => "RUST-EDGE",
+        _ => "PRESET",
     }
 }
 
-/// Main body for the `Optimizations` view (Preset cards, summary metrics, collapsible category accordions).
+/// Compact live-state tag for dense 1-line table rows.
+fn compact_live_tag(state: LiveItemState) -> (&'static str, Tone) {
+    match state {
+        LiveItemState::WinDustApplied => ("WINDUST", Tone::Ok),
+        LiveItemState::UserCustom => ("CUSTOM!", Tone::Warn),
+        LiveItemState::Drifted => ("DRIFT!", Tone::Error),
+        LiveItemState::WindowsDefault => ("DEFAULT", Tone::Neutral),
+    }
+}
+
+/// Main body for `[F1] OPTIMIZE`: compact 2-line console control bar + split-pane Tweaks table / NFO Inspector
+/// (or crisp tabular Power / DNS / Cohesion Presets selector).
 pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let mut selection_changed = false;
     let total_opts = all_optimizations().len();
     let selected_opts = state.selected_optimizations.len();
     let admin_opts = state.selected_admin_optimization_count();
-    let custom_overrides = state.selected_custom_override_ids();
+    let enabled = !state.is_busy();
+    let lang = state.lang;
+    let s = i18n::strings(lang);
 
-    ScrollArea::vertical()
-        .id_salt("optimizations_scroll")
-        .auto_shrink([false, false])
+    // -------------------------------------------------------------------------
+    // Top Compact 2-Line Console Control Bar
+    // -------------------------------------------------------------------------
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
-            // 1. Top Preset Selector Cards (Safe Debloat, Balanced, Performance, Rust-Edge + Custom state).
-            theme::section_header(
-                ui,
-                "PRESETS",
-                Some(if state.active_preset_id.is_some() {
-                    "Built-in profile active"
-                } else {
-                    "Custom selection active"
-                }),
-            );
-            ui.add_space(5.0);
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-            let profiles: Vec<_> = state
-                .catalog
-                .profiles
-                .iter()
-                .map(|p| {
-                    (
-                        p.id.clone(),
-                        format_preset_title(&p.id),
-                        p.optimizations.len(),
-                        p.apps.len(),
-                    )
-                })
-                .collect();
+            // Line 1: Preset buttons | Sub-mode switch | Right-aligned Refresh/Import/Export
+            ui.horizontal_wrapped(|ui| {
+                let profile_ids: Vec<String> = state
+                    .catalog
+                    .profiles
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
 
-            ui.columns(profiles.len().max(1), |cols| {
-                for (col, (id, label, opt_count, app_count)) in cols.iter_mut().zip(profiles) {
+                for id in &profile_ids {
                     let active = state.active_preset_id.as_deref() == Some(id.as_str());
-                    let fill = if active { BG_HOVER } else { BG_ELEVATED };
-                    let border = if active {
-                        theme::BORDER_HIGH
-                    } else {
-                        BORDER_SUBTLE
-                    };
-
-                    let resp = Frame::new()
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(col, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .size(13.0)
-                                        .color(if active { ACCENT } else { TEXT_PRIMARY })
-                                        .strong(),
-                                );
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                RichText::new(format!("[{}]", short_preset_label(id)))
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(if active {
+                                        theme::INVERT_FG
+                                    } else if enabled {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_MUTED
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if active { theme::INVERT_BG } else { BG_BASE })
+                            .stroke(Stroke::new(
+                                1.0_f32,
                                 if active {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        theme::pill_badge(ui, "ACTIVE", Tone::Accent);
-                                    });
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!("{opt_count} tweaks | {app_count} apps"))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        })
-                        .response
-                        .interact(Sense::click());
-
-                    if resp.clicked() && !state.is_busy() && state.select_builtin_preset(&id) {
+                                    theme::BORDER_HIGH
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(Vec2::new(0.0, 19.0)),
+                        )
+                        .on_hover_text(format_preset_title(id))
+                        .clicked()
+                        && state.select_builtin_preset(id)
+                    {
                         selection_changed = true;
                     }
                 }
-            });
-
-            ui.add_space(10.0);
-
-            // 2. Live Summary Metrics Strip + Search & Safety Filter bar.
-            theme::card_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    theme::metric_tile(
-                        ui,
-                        "SELECTED",
-                        &format!("{selected_opts} / {total_opts}"),
-                        Tone::Accent,
-                    );
-                    theme::metric_tile(
-                        ui,
-                        "ADMIN REQUIRED",
-                        &format!("{admin_opts} item(s)"),
-                        if admin_opts > 0 {
-                            Tone::Warn
-                        } else {
-                            Tone::Ok
-                        },
-                    );
-                    theme::metric_tile(ui, "SAFETY", "100% Reversible", Tone::Ok);
-                    if let Some(snap) = &state.live_state {
-                        let applied = snap.count_by_state(LiveItemState::WinDustApplied);
-                        let custom = snap.count_by_state(LiveItemState::UserCustom);
-                        let drifted = snap.count_by_state(LiveItemState::Drifted);
-                        let live_tone = if drifted > 0 {
-                            Tone::Error
-                        } else if custom > 0 {
-                            Tone::Warn
-                        } else if applied > 0 {
-                            Tone::Ok
-                        } else {
-                            Tone::Neutral
-                        };
-                        theme::metric_tile(
-                            ui,
-                            "LIVE STATE",
-                            &format!("{applied} WinDust | {custom} custom | {drifted} drifted"),
-                            live_tone,
-                        );
-                    }
-                    if !custom_overrides.is_empty() {
-                        theme::metric_tile(
-                            ui,
-                            "CUSTOM OVERRIDES",
-                            &format!("{} selected", custom_overrides.len()),
-                            Tone::Warn,
-                        );
-                    }
-                    if state.active_preset_id.is_none() {
-                        theme::metric_tile(
-                            ui,
-                            "MODE",
-                            &format!("Custom ({})", state.custom_profile_name),
-                            Tone::Accent,
-                        );
-                    }
-                });
-
-                ui.add_space(8.0);
-                theme::hairline_divider(ui);
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(state.lang, "Safety:", "Seguridad:"))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    for filter in [
-                        OptSafetyFilter::All,
-                        OptSafetyFilter::Safe,
-                        OptSafetyFilter::OptIn,
-                    ] {
-                        let active = state.opt_safety_filter == filter;
-                        let fill = if active {
-                            theme::INVERT_BG
-                        } else {
-                            BG_SURFACE
-                        };
-                        let border = if active {
-                            theme::BORDER_HIGH
-                        } else {
-                            BORDER_SUBTLE
-                        };
-                        let text = if active {
-                            theme::INVERT_FG
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        let label = filter.label_for(state.lang);
-                        if ui
-                            .add(
-                                Button::new(RichText::new(label).size(11.0).color(text).strong())
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0_f32, border))
-                                    .corner_radius(CornerRadius::ZERO),
-                            )
-                            .clicked()
-                        {
-                            state.opt_safety_filter = filter;
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(tr(state.lang, "Live State:", "Estado:"))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    for live_filter in OptLiveStateFilter::ALL {
-                        let active = state.opt_live_state_filter == *live_filter;
-                        let (fill, border, text) = if active {
-                            (theme::INVERT_BG, theme::BORDER_HIGH, theme::INVERT_FG)
-                        } else {
-                            (BG_SURFACE, BORDER_SUBTLE, TEXT_SECONDARY)
-                        };
-                        let count_suffix = state.live_state.as_ref().and_then(|snap| match live_filter {
-                            OptLiveStateFilter::All => None,
-                            OptLiveStateFilter::Drifted => {
-                                Some(snap.count_by_state(LiveItemState::Drifted))
-                            }
-                            OptLiveStateFilter::Custom => {
-                                Some(snap.count_by_state(LiveItemState::UserCustom))
-                            }
-                            OptLiveStateFilter::WinDust => {
-                                Some(snap.count_by_state(LiveItemState::WinDustApplied))
-                            }
-                        });
-                        let chip_label = match count_suffix {
-                            Some(n) => format!("{} ({n})", live_filter.label(state.lang)),
-                            None => live_filter.label(state.lang).to_owned(),
-                        };
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(chip_label).size(11.0).color(text).strong(),
-                                )
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::ZERO),
-                            )
-                            .clicked()
-                        {
-                            state.opt_live_state_filter = *live_filter;
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut state.opt_search_query)
-                                .desired_width(185.0)
-                                .hint_text(tr(
-                                    state.lang,
-                                    "Filter keys, services...",
-                                    "Filtrar claves, servicios...",
-                                )),
-                        );
-                    });
-                });
-            });
-
-            ui.add_space(12.0);
-
-            // 2b. Cohesion Presets, Power Scheme & DNS Presets (v0.4 Ecosystem Controls).
-            draw_ecosystem_controls(ui, state, &mut selection_changed);
-
-            ui.add_space(12.0);
-
-            // 3. Collapsible Category Accordions split cleanly into Tier 0 (Safe/Offline) and Tier 1 (Opt-in).
-            let search_active = !state.opt_search_query.trim().is_empty()
-                || state.opt_live_state_filter != OptLiveStateFilter::All;
-            let everything_available = state.is_app_selected("everything")
-                || matches!(
-                    state.app_probes.get("everything"),
-                    Some(InstallProbe::Preexisting { .. } | InstallProbe::ManagedByWinDust { .. })
-                );
-
-            let tier0_categories: Vec<OptimizationCategory> = OptimizationCategory::ALL
-                .iter()
-                .copied()
-                .filter(|cat| {
-                    !matches!(
-                        cat,
-                        OptimizationCategory::Tier1AppxDebloat
-                            | OptimizationCategory::Tier1OptionalFeatures
-                    )
-                })
-                .collect();
-            let tier1_categories: Vec<OptimizationCategory> = OptimizationCategory::ALL
-                .iter()
-                .copied()
-                .filter(|cat| {
-                    matches!(
-                        cat,
-                        OptimizationCategory::Tier1AppxDebloat
-                            | OptimizationCategory::Tier1OptionalFeatures
-                    )
-                })
-                .collect();
-
-            let mut any_visible = false;
-
-            theme::section_header(
-                ui,
-                "TIER 0 -- OFFLINE-REVERSIBLE POLICIES & TELEMETRY TASKS",
-                Some("Defender, SmartScreen, Firewall, explorer.exe, UserChoice & Windows Update intact"),
-            );
-            ui.add_space(6.0);
-
-            for category in tier0_categories {
-                if draw_category_accordion(
-                    ui,
-                    state,
-                    category,
-                    false,
-                    search_active,
-                    everything_available,
-                    &mut selection_changed,
-                ) {
-                    any_visible = true;
+                if state.active_preset_id.is_none() {
+                    theme::console_tag(ui, "CUSTOM", Tone::Warn, false);
                 }
-            }
 
-            ui.add_space(10.0);
-            theme::hairline_divider(ui);
-            ui.add_space(10.0);
-
-            // Clearly separated Tier 1 (Opt-in) section header & explicit opt-in toggle.
-            let tier1_selected_count = state.selected_tier1_optimization_ids().len();
-            theme::banner_frame(Tone::Warn).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    theme::pill_badge(ui, "TIER 1", Tone::Warn);
-                    ui.label(
-                        RichText::new("Tier 1 (Opt-in) -- Appx Debloat & Windows Optional Features")
-                            .size(13.5)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    if tier1_selected_count > 0 {
-                        theme::pill_badge(
-                            ui,
-                            &format!("{tier1_selected_count} SELECTED"),
-                            Tone::Warn,
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut allow = state.allow_tier1;
-                        if theme::toggle_switch(ui, &mut allow, !state.is_busy()).changed() {
-                            state.set_allow_tier1(allow);
-                            selection_changed = true;
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Allow Tier 1")
-                                .size(12.0)
-                                .color(if state.allow_tier1 {
-                                    Tone::Warn.fg()
-                                } else {
-                                    TEXT_SECONDARY
-                                })
-                                .strong(),
-                        );
-                    });
-                });
-                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
-                        "Tier 1 items are never part of default Tier 0 presets. Appx removal rollback requires online Microsoft Store / WinGet connectivity; Windows Optional Features may require a reboot.",
-                    )
-                    .size(11.3)
-                    .color(TEXT_SECONDARY),
+                    RichText::new("|")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
                 );
-                if !state.allow_tier1 {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Enable 'Allow Tier 1' above to unlock Appx Bloatware Removal and Windows Optional Features.",
-                        )
-                        .size(11.0)
-                        .color(Tone::Warn.fg()),
-                    );
+
+                // Sub-mode switch: [TWEAKS (71)] [POWER/DNS/PRESETS]
+                let tweaks_lbl = format!("TWEAKS ({total_opts})");
+                if theme::console_chip(ui, &tweaks_lbl, state.opt_sub_mode == OptSubMode::Tweaks)
+                    .clicked()
+                {
+                    state.opt_sub_mode = OptSubMode::Tweaks;
                 }
+
+                let eco_count = state.selected_app_presets.len()
+                    + usize::from(state.selected_power_scheme.is_some())
+                    + usize::from(state.selected_dns_preset.is_some());
+                let eco_lbl = if eco_count > 0 {
+                    format!("POWER/DNS/PRESETS ({eco_count})")
+                } else {
+                    "POWER/DNS/PRESETS".to_owned()
+                };
+                if theme::console_chip(
+                    ui,
+                    &eco_lbl,
+                    state.opt_sub_mode == OptSubMode::PowerDnsPresets,
+                )
+                .clicked()
+                {
+                    state.opt_sub_mode = OptSubMode::PowerDnsPresets;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::console_button(ui, s.action_import, false, enabled).clicked() {
+                        state.open_profile_modal(ProfileIoMode::Import);
+                    }
+                    if theme::console_button(ui, s.action_export, false, enabled).clicked() {
+                        state.open_profile_modal(ProfileIoMode::Export);
+                    }
+                    if theme::console_button(ui, s.action_refresh, false, enabled).clicked() {
+                        queue.push(QueuedCmd::new(
+                            tr(
+                                lang,
+                                "Inspecting live state...",
+                                "Inspeccionando estado en vivo...",
+                            ),
+                            WorkerCmd::RefreshLiveState,
+                        ));
+                    }
+                });
             });
 
-            ui.add_space(8.0);
+            theme::console_separator(ui);
 
-            for category in tier1_categories {
-                if draw_category_accordion(
-                    ui,
-                    state,
-                    category,
-                    true,
-                    search_active,
-                    everything_available,
-                    &mut selection_changed,
-                ) {
-                    any_visible = true;
-                }
-            }
+            // Line 2: Filter chips + Tier 1 unlock + Compact search input
+            if state.opt_sub_mode == OptSubMode::Tweaks {
+                ui.horizontal_wrapped(|ui| {
+                    let all_active = state.opt_safety_filter == OptSafetyFilter::All
+                        && state.opt_live_state_filter == OptLiveStateFilter::All;
+                    if theme::console_chip(ui, "ALL", all_active).clicked() {
+                        state.opt_safety_filter = OptSafetyFilter::All;
+                        state.opt_live_state_filter = OptLiveStateFilter::All;
+                    }
+                    if theme::console_chip(
+                        ui,
+                        "SAFE",
+                        state.opt_safety_filter == OptSafetyFilter::Safe,
+                    )
+                    .clicked()
+                    {
+                        state.opt_safety_filter =
+                            if state.opt_safety_filter == OptSafetyFilter::Safe {
+                                OptSafetyFilter::All
+                            } else {
+                                OptSafetyFilter::Safe
+                            };
+                    }
+                    if theme::console_chip(
+                        ui,
+                        "TIER1/OPT-IN",
+                        state.opt_safety_filter == OptSafetyFilter::OptIn,
+                    )
+                    .clicked()
+                    {
+                        state.opt_safety_filter =
+                            if state.opt_safety_filter == OptSafetyFilter::OptIn {
+                                OptSafetyFilter::All
+                            } else {
+                                OptSafetyFilter::OptIn
+                            };
+                    }
 
-            if !any_visible {
-                theme::card_frame().show(ui, |ui| {
+                    let custom_count = state
+                        .live_state
+                        .as_ref()
+                        .map(|snap| snap.count_by_state(LiveItemState::UserCustom));
+                    let drift_count = state
+                        .live_state
+                        .as_ref()
+                        .map(|snap| snap.count_by_state(LiveItemState::Drifted));
+                    let windust_count = state
+                        .live_state
+                        .as_ref()
+                        .map(|snap| snap.count_by_state(LiveItemState::WinDustApplied));
+
+                    let custom_lbl = match custom_count {
+                        Some(n) => format!("CUSTOM:{n}"),
+                        None => "CUSTOM".to_owned(),
+                    };
+                    if theme::console_chip(
+                        ui,
+                        &custom_lbl,
+                        state.opt_live_state_filter == OptLiveStateFilter::Custom,
+                    )
+                    .clicked()
+                    {
+                        state.opt_live_state_filter =
+                            if state.opt_live_state_filter == OptLiveStateFilter::Custom {
+                                OptLiveStateFilter::All
+                            } else {
+                                OptLiveStateFilter::Custom
+                            };
+                    }
+
+                    let drift_lbl = match drift_count {
+                        Some(n) => format!("DRIFT:{n}"),
+                        None => "DRIFT".to_owned(),
+                    };
+                    if theme::console_chip(
+                        ui,
+                        &drift_lbl,
+                        state.opt_live_state_filter == OptLiveStateFilter::Drifted,
+                    )
+                    .clicked()
+                    {
+                        state.opt_live_state_filter =
+                            if state.opt_live_state_filter == OptLiveStateFilter::Drifted {
+                                OptLiveStateFilter::All
+                            } else {
+                                OptLiveStateFilter::Drifted
+                            };
+                    }
+
+                    let wd_lbl = match windust_count {
+                        Some(n) => format!("WINDUST:{n}"),
+                        None => "WINDUST".to_owned(),
+                    };
+                    if theme::console_chip(
+                        ui,
+                        &wd_lbl,
+                        state.opt_live_state_filter == OptLiveStateFilter::WinDust,
+                    )
+                    .clicked()
+                    {
+                        state.opt_live_state_filter =
+                            if state.opt_live_state_filter == OptLiveStateFilter::WinDust {
+                                OptLiveStateFilter::All
+                            } else {
+                                OptLiveStateFilter::WinDust
+                            };
+                    }
+
+                    let t1_label = if state.allow_tier1 {
+                        "ALLOW T1:ON"
+                    } else {
+                        "ALLOW T1:OFF"
+                    };
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                RichText::new(format!("[{t1_label}]"))
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(if state.allow_tier1 {
+                                        theme::INVERT_FG
+                                    } else {
+                                        TEXT_SECONDARY
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if state.allow_tier1 {
+                                theme::INVERT_BG
+                            } else {
+                                BG_BASE
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if state.allow_tier1 {
+                                    theme::BORDER_HIGH
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(Vec2::new(0.0, 19.0)),
+                        )
+                        .clicked()
+                    {
+                        let next = !state.allow_tier1;
+                        state.set_allow_tier1(next);
+                        selection_changed = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let search_w = if ui.available_width() > 200.0 {
+                            155.0
+                        } else {
+                            115.0
+                        };
+                        theme::console_search_input(
+                            ui,
+                            &mut state.opt_search_query,
+                            tr(lang, "filter...", "filtrar..."),
+                            search_w,
+                        );
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr(
-                            state.lang,
-                            "No optimizations match the active safety, live-state, and search filters.",
-                            "Ninguna optimizacion coincide con los filtros activos de seguridad, estado en vivo y busqueda.",
+                        RichText::new(format!(
+                            "COHESION PRESETS: {}/{} | POWER: {} | DNS: {}",
+                            state.selected_app_presets.len(),
+                            AppPresetId::STAR_COMBOS.len(),
+                            format_power_scheme(state.selected_power_scheme, lang),
+                            format_dns_preset(state.selected_dns_preset, lang),
                         ))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
                         .color(TEXT_SECONDARY),
                     );
+                    if state.system.is_battery_device == Some(true) {
+                        theme::console_tag(
+                            ui,
+                            tr(lang, "BATTERY/LAPTOP", "BATERIA/PORTATIL"),
+                            Tone::Warn,
+                            false,
+                        );
+                    }
                 });
             }
         });
+
+    ui.add_space(6.0);
+
+    // -------------------------------------------------------------------------
+    // Main Body: Split-Pane Tweaks Console OR Power/DNS/Presets Console
+    // -------------------------------------------------------------------------
+    match state.opt_sub_mode {
+        OptSubMode::Tweaks => {
+            draw_tweaks_split_pane(
+                ui,
+                state,
+                selected_opts,
+                total_opts,
+                admin_opts,
+                &mut selection_changed,
+            );
+        }
+        OptSubMode::PowerDnsPresets => {
+            draw_power_dns_presets_console(ui, state, &mut selection_changed);
+        }
+    }
 
     if selection_changed {
         queue.push(QueuedCmd::new(
@@ -456,575 +387,934 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     }
 }
 
-/// Renders the v0.4 Cohesion Presets (4 star combos), optional Power Scheme, and optional DNS preset selectors.
-fn draw_ecosystem_controls(ui: &mut Ui, state: &mut GuiState, selection_changed: &mut bool) {
+fn draw_tweaks_split_pane(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    selected_opts: usize,
+    total_opts: usize,
+    admin_opts: usize,
+    selection_changed: &mut bool,
+) {
+    let avail = ui.available_size();
+    let gap = 6.0_f32;
+    let left_w = ((avail.x - gap) * 0.64).clamp(360.0, (avail.x - gap - 220.0).max(360.0));
+    let right_w = (avail.x - gap - left_w).max(200.0);
+    let pane_h = avail.y.max(180.0);
+
+    let everything_available = state.is_app_selected("everything")
+        || matches!(
+            state.app_probes.get("everything"),
+            Some(InstallProbe::Preexisting { .. } | InstallProbe::ManagedByWinDust { .. })
+        );
+
+    // Pre-collect visible items grouped by category so we can fall back focused_opt_id cleanly.
+    let mut visible_groups: Vec<(OptimizationCategory, Vec<OptimizationItem>)> = Vec::new();
+    let mut first_visible_id: Option<&'static str> = None;
+    for &cat in OptimizationCategory::ALL {
+        let items: Vec<OptimizationItem> = optimizations_by_category(cat)
+            .into_iter()
+            .filter(|item| state.optimization_matches_filter(item))
+            .collect();
+        if !items.is_empty() {
+            if first_visible_id.is_none() {
+                first_visible_id = Some(items[0].id);
+            }
+            visible_groups.push((cat, items));
+        }
+    }
+
+    // Ensure focused_opt_id points to an existing optimization (preferring a visible one if none set).
+    if state.focused_opt_id.is_none()
+        && let Some(first_id) = first_visible_id
+    {
+        state.focused_opt_id = Some(first_id.to_owned());
+    }
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // LEFT PANE (~64%): Dense 1-line Scrollable Optimization Table
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let right_tag = format!("{selected_opts}/{total_opts} SEL | {admin_opts} ADM");
+                theme::console_pane(ui, "OPTIMIZATIONS", Some(&right_tag), |ui| {
+                    let state_col_w = if left_w >= 470.0 { 66.0 } else { 54.0 };
+                    let adm_col_w = 40.0_f32;
+                    theme::console_table_header(
+                        ui,
+                        &[
+                            ("SEL", 26.0),
+                            ("STATE", state_col_w),
+                            ("OPTIMIZATION", 0.0),
+                            ("ADM", adm_col_w),
+                        ],
+                    );
+
+                    let scroll_h = (ui.available_height() - 2.0).max(120.0);
+                    ScrollArea::vertical()
+                        .id_salt("opt_console_table_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            if visible_groups.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        state.lang,
+                                        "No optimizations match the active filters.",
+                                        "Ninguna optimizacion coincide con los filtros activos.",
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                                );
+                                return;
+                            }
+
+                            let is_home = state.is_windows_home();
+                            let busy = state.is_busy();
+
+                            for (cat, items) in &visible_groups {
+                                let is_t1_cat = matches!(
+                                    cat,
+                                    OptimizationCategory::Tier1AppxDebloat
+                                        | OptimizationCategory::Tier1OptionalFeatures
+                                );
+                                let (cat_sel, cat_tot) = state.category_selection_counts(*cat);
+                                let tier1_unlocked = !is_t1_cat || state.allow_tier1;
+
+                                // Dense 1-line category rule with bulk [ALL] / [NONE]
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let cat_header = if is_t1_cat {
+                                        format!("-- {} [T1] --", cat.title().to_ascii_uppercase())
+                                    } else {
+                                        format!("-- {} --", cat.title().to_ascii_uppercase())
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(cat_header)
+                                                .font(FontId::new(10.0, FontFamily::Monospace))
+                                                .color(if is_t1_cat && !state.allow_tier1 {
+                                                    TEXT_MUTED
+                                                } else {
+                                                    TEXT_BRIGHT
+                                                })
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if theme::micro_button(
+                                            ui,
+                                            "NONE",
+                                            false,
+                                            !busy && cat_sel > 0,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.set_category_optimizations(*cat, false);
+                                            *selection_changed = true;
+                                        }
+                                        if theme::micro_button(
+                                            ui,
+                                            "ALL",
+                                            false,
+                                            !busy && tier1_unlocked && cat_sel < cat_tot,
+                                        )
+                                        .clicked()
+                                        {
+                                            for it in optimizations_by_category(*cat) {
+                                                if is_home && is_home_gated_optimization(it.id) {
+                                                    continue;
+                                                }
+                                                state.set_optimization_selected(it.id, true);
+                                            }
+                                            *selection_changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{cat_sel}/{cat_tot}"))
+                                                .font(FontId::new(9.5, FontFamily::Monospace))
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                });
+
+                                // Dense 1-line optimization rows
+                                for item in items {
+                                    let mut checked = state.is_optimization_selected(item.id);
+                                    let focused = state.focused_opt_id.as_deref() == Some(item.id);
+                                    let highlighted =
+                                        state.highlighted_opt_id.as_deref() == Some(item.id);
+                                    let item_is_tier1 = item.tier() == OptimizationTier::Tier1;
+                                    let home_warn = state.home_edition_warning_for_opt(item.id);
+                                    let toggle_enabled = !busy
+                                        && (!item_is_tier1 || state.allow_tier1)
+                                        && (home_warn.is_none() || checked);
+                                    let live_state = state.live_optimization_state(item.id);
+
+                                    let mut checkbox_toggled = false;
+                                    let row_resp = theme::console_row_frame(
+                                        ui,
+                                        focused,
+                                        highlighted,
+                                        |ui, primary_fg, dim_fg| {
+                                            // Col 1: SEL (26px)
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(26.0, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(26.0);
+                                                    ui.set_max_width(26.0);
+                                                    if theme::console_checkbox(
+                                                        ui,
+                                                        &mut checked,
+                                                        toggle_enabled,
+                                                        focused,
+                                                    )
+                                                    .changed()
+                                                    {
+                                                        checkbox_toggled = true;
+                                                    }
+                                                },
+                                            );
+
+                                            // Col 2: STATE (state_col_w)
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(state_col_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(state_col_w);
+                                                    ui.set_max_width(state_col_w);
+                                                    if let Some(live) = live_state {
+                                                        let (lbl, tone) = compact_live_tag(live);
+                                                        theme::console_tag(ui, lbl, tone, focused);
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("[--]")
+                                                                .font(FontId::new(
+                                                                    9.5,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(dim_fg),
+                                                        );
+                                                    }
+                                                },
+                                            );
+
+                                            // Col 3: OPTIMIZATION (flex)
+                                            let title_w =
+                                                (ui.available_width() - adm_col_w - 6.0).max(60.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(title_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(title_w);
+                                                    ui.set_max_width(title_w);
+                                                    let title_text = RichText::new(item.title)
+                                                        .font(FontId::new(
+                                                            10.8,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(if !toggle_enabled && !focused {
+                                                            TEXT_MUTED
+                                                        } else {
+                                                            primary_fg
+                                                        });
+                                                    let title_text = if focused || checked {
+                                                        title_text.strong()
+                                                    } else {
+                                                        title_text
+                                                    };
+                                                    ui.add(egui::Label::new(title_text).truncate());
+                                                },
+                                            );
+
+                                            // Col 4: ADM / TIER (adm_col_w)
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(adm_col_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(adm_col_w);
+                                                    ui.set_max_width(adm_col_w);
+                                                    if item_is_tier1 {
+                                                        theme::console_tag(
+                                                            ui,
+                                                            "T1",
+                                                            Tone::Warn,
+                                                            focused,
+                                                        );
+                                                    } else if item.requires_admin() {
+                                                        theme::console_tag(
+                                                            ui,
+                                                            "ADM",
+                                                            Tone::Warn,
+                                                            focused,
+                                                        );
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("USR")
+                                                                .font(FontId::new(
+                                                                    9.5,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(dim_fg),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+
+                                    if checkbox_toggled {
+                                        state.focused_opt_id = Some(item.id.to_owned());
+                                        state.set_optimization_selected(item.id, checked);
+                                        *selection_changed = true;
+                                    } else if row_resp.double_clicked() {
+                                        state.focused_opt_id = Some(item.id.to_owned());
+                                        if toggle_enabled {
+                                            state.set_optimization_selected(item.id, !checked);
+                                            *selection_changed = true;
+                                        }
+                                    } else if row_resp.clicked() {
+                                        state.focused_opt_id = Some(item.id.to_owned());
+                                    }
+
+                                    let row_resp = row_resp.on_hover_ui(|ui| {
+                                        ui.label(
+                                            RichText::new(format_optimization_tooltip(
+                                                item, state.lang,
+                                            ))
+                                            .font(FontId::new(10.0, FontFamily::Monospace))
+                                            .color(TEXT_PRIMARY),
+                                        );
+                                    });
+
+                                    if state.scroll_to_opt_id.as_deref() == Some(item.id) {
+                                        row_resp.scroll_to_me(Some(Align::Center));
+                                        state.scroll_to_opt_id = None;
+                                    }
+                                }
+                            }
+                        });
+                });
+            },
+        );
+
+        // RIGHT PANE (~36%): ACiD NFO Inspector for focused optimization
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let focused_item = state
+                    .focused_opt_id
+                    .as_deref()
+                    .and_then(|id| all_optimizations().iter().find(|i| i.id == id))
+                    .or_else(|| {
+                        first_visible_id
+                            .and_then(|id| all_optimizations().iter().find(|i| i.id == id))
+                    });
+
+                let right_tag = focused_item.map(|i| i.id);
+                theme::console_pane(ui, "INSPECTOR", right_tag, |ui| {
+                    let scroll_h = (ui.available_height() - 2.0).max(120.0);
+                    ScrollArea::vertical()
+                        .id_salt("opt_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            let Some(item) = focused_item else {
+                                ui.label(
+                                    RichText::new("Select an optimization row to inspect.")
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                );
+                                return;
+                            };
+
+                            draw_optimization_inspector(
+                                ui,
+                                state,
+                                item,
+                                everything_available,
+                                selection_changed,
+                            );
+                        });
+                });
+            },
+        );
+    });
+}
+
+fn draw_optimization_inspector(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    item: &OptimizationItem,
+    everything_available: bool,
+    selection_changed: &mut bool,
+) {
+    let lang = state.lang;
+    let busy = state.is_busy();
+    let checked = state.is_optimization_selected(item.id);
+    let item_is_tier1 = item.tier() == OptimizationTier::Tier1;
+    let home_warn = state.home_edition_warning_for_opt(item.id);
+    let is_custom_override = state.is_selected_custom_override(item.id);
+    let live_status = state.live_optimization_status(item.id).cloned();
+    let toggle_enabled =
+        !busy && (!item_is_tier1 || state.allow_tier1) && (home_warn.is_none() || checked);
+    let needs_everything = matches!(
+        item.action,
+        OptimizationAction::Service {
+            requires_app: Some("everything"),
+            ..
+        }
+    );
+
+    // Header title + action toggle button
+    ui.add(
+        egui::Label::new(
+            RichText::new(item.title)
+                .font(FontId::new(12.0, FontFamily::Monospace))
+                .color(TEXT_BRIGHT)
+                .strong(),
+        )
+        .wrap(),
+    );
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if item_is_tier1 && !state.allow_tier1 {
+            if theme::console_button(ui, "UNLOCK TIER 1", false, !busy).clicked() {
+                state.set_allow_tier1(true);
+                *selection_changed = true;
+            }
+        } else {
+            let btn_lbl = if checked {
+                "SELECTED [X]"
+            } else {
+                "SELECT [ ]"
+            };
+            if theme::console_button(ui, btn_lbl, checked, toggle_enabled).clicked() {
+                state.set_optimization_selected(item.id, !checked);
+                *selection_changed = true;
+            }
+        }
+        let (tier_lbl, tier_tone) = format_optimization_tier(item.tier());
+        theme::console_tag(ui, tier_lbl, tier_tone, false);
+        let (safety_lbl, safety_tone) = format_safety(item.safety);
+        theme::console_tag(ui, safety_lbl, safety_tone, false);
+    });
+
+    ui.add_space(5.0);
+    theme::console_separator(ui);
+    ui.add_space(4.0);
+
+    // NFO dot-leader metadata block
+    let live_label = live_status
+        .as_ref()
+        .map(|s| format_live_state_for(s.state, lang).0)
+        .unwrap_or("UNSCANNED");
+    let reversible_label = match &item.action {
+        OptimizationAction::AppxDebloat { .. } => "ONLINE STORE / WINGET",
+        OptimizationAction::OptionalFeature { .. } => "DISM WAL (REBOOT MAY APPLY)",
+        _ => "100% WAL OFFLINE",
+    };
+
+    theme::nfo_kv_line(ui, "ID", item.id, 12, false);
+    theme::nfo_kv_line(ui, "CATEGORY", item.category.title(), 12, false);
+    theme::nfo_kv_line(
+        ui,
+        "TIER",
+        if item_is_tier1 {
+            "TIER 1 (OPT-IN)"
+        } else {
+            "TIER 0 (OFFLINE)"
+        },
+        12,
+        item_is_tier1,
+    );
+    theme::nfo_kv_line(
+        ui,
+        "LIVE STATE",
+        live_label,
+        12,
+        live_status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state, LiveItemState::Drifted | LiveItemState::UserCustom)),
+    );
+    theme::nfo_kv_line(
+        ui,
+        "ADMIN",
+        if item.requires_admin() {
+            "REQUIRED"
+        } else {
+            "STANDARD USER"
+        },
+        12,
+        item.requires_admin(),
+    );
+    theme::nfo_kv_line(ui, "REVERSIBLE", reversible_label, 12, false);
+
+    ui.add_space(5.0);
+    theme::console_section_rule(ui, "TECHNICAL TARGET", None);
+    ui.add_space(3.0);
+
+    for line in describe_optimization_details(item) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("> {line}"))
+                    .font(FontId::new(10.0, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap(),
+        );
+    }
+
+    if let Some(status) = &live_status {
+        ui.add_space(5.0);
+        theme::console_section_rule(ui, "HOST vs TARGET", None);
+        ui.add_space(3.0);
+        let (lbl, tone) = format_live_state_for(status.state, lang);
+        ui.horizontal_wrapped(|ui| {
+            theme::console_tag(ui, lbl, tone, false);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&status.detail)
+                        .font(FontId::new(10.0, FontFamily::Monospace))
+                        .color(TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+        });
+    }
+
+    ui.add_space(5.0);
+    theme::console_section_rule(ui, "DESCRIPTION", None);
+    ui.add_space(3.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(item.description)
+                .font(FontId::new(10.5, FontFamily::Monospace))
+                .color(TEXT_PRIMARY),
+        )
+        .wrap(),
+    );
+    ui.add_space(3.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "{}: {}",
+                tr(lang, "IMPACT", "IMPACTO"),
+                item.impact
+            ))
+            .font(FontId::new(10.0, FontFamily::Monospace))
+            .color(TEXT_SECONDARY),
+        )
+        .wrap(),
+    );
+
+    // Inline safety / edition / override alerts
+    if let Some(warning) = home_warn {
+        ui.add_space(5.0);
+        theme::console_banner(ui, Tone::Warn, "HOME EDITION", warning);
+    } else if state.is_windows_home() && item.id == "feature_wsl2" {
+        ui.add_space(5.0);
+        theme::console_banner(
+            ui,
+            Tone::Ok,
+            "HOME OK",
+            "WSL2 is supported and selectable on Windows 11 Home.",
+        );
+    }
+
+    if is_custom_override {
+        ui.add_space(5.0);
+        theme::console_banner(
+            ui,
+            Tone::Warn,
+            "CUSTOM OVERRIDE",
+            "Overrides a user-customized setting; exact prior value is saved to WAL before apply.",
+        );
+    }
+
+    if needs_everything && checked && !everything_available {
+        ui.add_space(5.0);
+        theme::console_banner(
+            ui,
+            Tone::Error,
+            "SAFETY GUARD",
+            "Requires Everything selected in [F2] APPS or already installed before disabling WSearch.",
+        );
+    }
+}
+
+/// Crisp NFO tabular selectors for Cohesion Presets (4 items with config paths & backup note),
+/// Power Scheme, and DNS Preset.
+fn draw_power_dns_presets_console(ui: &mut Ui, state: &mut GuiState, selection_changed: &mut bool) {
     let lang = state.lang;
     let s = i18n::strings(lang);
     let enabled = !state.is_busy();
+    let avail = ui.available_size();
+    let wide = avail.x >= 720.0;
+    let pane_h = avail.y.max(180.0);
 
-    theme::section_header(ui, s.header_power_dns_presets, Some(s.presets_backup_hint));
-    ui.add_space(5.0);
+    if wide {
+        let gap = 6.0_f32;
+        let left_w = (avail.x - gap) * 0.52;
+        let right_w = (avail.x - gap - left_w).max(240.0);
 
-    theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
 
-        // 1. Curated Cohesion Presets (4 flagship combos).
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(s.presets_label)
-                    .monospace()
-                    .size(10.5)
-                    .color(TEXT_SECONDARY)
-                    .strong(),
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, pane_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    draw_cohesion_presets_pane(ui, state, enabled, selection_changed);
+                },
             );
-            theme::pill_badge(
-                ui,
-                &format!(
-                    "{} / {}",
-                    state.selected_app_presets.len(),
-                    AppPresetId::STAR_COMBOS.len()
-                ),
-                if state.selected_app_presets.is_empty() {
-                    Tone::Neutral
-                } else {
-                    Tone::Accent
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, pane_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("opt_power_dns_right_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(pane_h)
+                        .show(ui, |ui| {
+                            draw_power_scheme_pane(ui, state, enabled, selection_changed);
+                            ui.add_space(6.0);
+                            draw_dns_preset_pane(ui, state, enabled, selection_changed);
+                        });
                 },
             );
         });
-        ui.add_space(6.0);
+    } else {
+        ScrollArea::vertical()
+            .id_salt("opt_eco_stacked_scroll")
+            .auto_shrink([false, false])
+            .max_height(pane_h)
+            .show(ui, |ui| {
+                draw_cohesion_presets_pane(ui, state, enabled, selection_changed);
+                ui.add_space(6.0);
+                draw_power_scheme_pane(ui, state, enabled, selection_changed);
+                ui.add_space(6.0);
+                draw_dns_preset_pane(ui, state, enabled, selection_changed);
+                let _ = s;
+            });
+    }
+}
 
-        let star_combos = AppPresetId::STAR_COMBOS;
-        ui.columns(2, |cols| {
-            for (idx, &preset) in star_combos.iter().enumerate() {
-                let col = &mut cols[idx % 2];
-                let mut selected = state.is_app_preset_selected(preset);
-                let tooltip = format!(
-                    "{}\n{}",
-                    format_app_preset_desc(preset, lang),
-                    s.presets_backup_hint
-                );
-                let resp = theme::row_frame(selected)
-                    .show(col, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if theme::toggle_switch(ui, &mut selected, enabled).changed() {
-                                state.set_app_preset_selected(preset, selected);
-                                *selection_changed = true;
-                            }
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format_app_preset_title(preset, lang))
-                                        .size(12.2)
-                                        .color(TEXT_PRIMARY)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(format_app_preset_desc(preset, lang))
-                                        .size(10.8)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
+fn draw_cohesion_presets_pane(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    enabled: bool,
+    selection_changed: &mut bool,
+) {
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    let tag = format!(
+        "{}/{} SEL",
+        state.selected_app_presets.len(),
+        AppPresetId::STAR_COMBOS.len()
+    );
+    theme::console_pane(ui, s.presets_label, Some(&tag), |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(s.presets_backup_hint)
+                    .font(FontId::new(10.0, FontFamily::Monospace))
+                    .color(TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        theme::console_table_header(
+            ui,
+            &[("SEL", 26.0), ("PRESET", 0.0), ("TARGET CONFIG", 170.0)],
+        );
+
+        let scroll_h = (ui.available_height() - 4.0).max(110.0);
+        ScrollArea::vertical()
+            .id_salt("cohesion_presets_scroll")
+            .auto_shrink([false, false])
+            .max_height(scroll_h)
+            .show(ui, |ui| {
+                for &preset in AppPresetId::STAR_COMBOS {
+                    let mut selected = state.is_app_preset_selected(preset);
+                    let spec = preset_spec(preset);
+                    let base_env = match spec.base_dir {
+                        PresetBaseDir::AppData => "%APPDATA%",
+                        PresetBaseDir::LocalAppData => "%LOCALAPPDATA%",
+                    };
+                    let config_path = format!(r"{base_env}\{}", spec.relative_path);
+
+                    let mut toggled = false;
+                    let row_resp =
+                        theme::console_row_frame(ui, false, selected, |ui, primary_fg, _dim_fg| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(26.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    if theme::console_checkbox(ui, &mut selected, enabled, false)
+                                        .changed()
+                                    {
+                                        toggled = true;
+                                    }
+                                },
+                            );
+                            let name_w = (ui.available_width() - 176.0).max(90.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format_app_preset_title(preset, lang))
+                                                .font(FontId::new(10.8, FontFamily::Monospace))
+                                                .color(primary_fg)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(170.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(spec.file_name)
+                                                .font(FontId::new(10.0, FontFamily::Monospace))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
                         });
-                    })
-                    .response;
-                resp.on_hover_text(tooltip);
-                col.add_space(4.0);
-            }
-        });
 
-        ui.add_space(6.0);
-        theme::hairline_divider(ui);
-        ui.add_space(8.0);
+                    if toggled || (enabled && row_resp.clicked()) {
+                        let next = if toggled { selected } else { !selected };
+                        state.set_app_preset_selected(preset, next);
+                        *selection_changed = true;
+                    }
 
-        // 2. Optional Power Scheme selector with battery laptop hint.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(s.power_label)
-                    .monospace()
-                    .size(10.5)
-                    .color(TEXT_SECONDARY)
-                    .strong(),
-            );
-            if state.system.is_battery_device == Some(true) {
-                theme::pill_badge(
-                    ui,
-                    tr(lang, "BATTERY / LAPTOP", "BATERIA / PORTATIL"),
-                    Tone::Warn,
-                );
-            }
-            for option in [
-                None,
-                Some(PowerSchemePreset::Balanced),
-                Some(PowerSchemePreset::HighPerformance),
-                Some(PowerSchemePreset::UltimatePerformance),
-            ] {
-                let active = state.selected_power_scheme == option;
-                let fill = if active {
-                    theme::INVERT_BG
-                } else {
-                    BG_SURFACE
-                };
-                let border = if active {
-                    theme::BORDER_HIGH
-                } else {
-                    BORDER_SUBTLE
-                };
-                let text = if active {
-                    theme::INVERT_FG
-                } else {
-                    TEXT_SECONDARY
-                };
-                let btn = ui.add_enabled(
-                    enabled,
-                    Button::new(
-                        RichText::new(format_power_scheme(option, lang))
-                            .size(11.0)
-                            .color(text)
-                            .strong(),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::ZERO),
-                );
-                if btn.clicked() && !active {
-                    state.set_power_scheme(option);
-                    *selection_changed = true;
+                    // Compact 2-line path + description footer under each preset
+                    ui.indent(preset.as_str(), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("PATH: {config_path}"))
+                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format_app_preset_desc(preset, lang))
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(4.0);
                 }
-            }
-        });
+            });
+    });
+}
 
-        if let Some(scheme) = state.selected_power_scheme {
-            ui.add_space(3.0);
-            if scheme.warns_on_battery() {
-                ui.label(
-                    RichText::new(s.power_battery_hint)
-                        .size(11.0)
-                        .color(Tone::Warn.fg()),
+fn draw_power_scheme_pane(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    enabled: bool,
+    selection_changed: &mut bool,
+) {
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    let right_tag = format_power_scheme(state.selected_power_scheme, lang);
+
+    theme::console_pane(ui, s.power_label, Some(right_tag), |ui| {
+        theme::console_table_header(
+            ui,
+            &[("SEL", 26.0), ("SCHEME", 0.0), ("GUID / NOTE", 145.0)],
+        );
+
+        for option in [
+            None,
+            Some(PowerSchemePreset::Balanced),
+            Some(PowerSchemePreset::HighPerformance),
+            Some(PowerSchemePreset::UltimatePerformance),
+        ] {
+            let active = state.selected_power_scheme == option;
+            let mut checked = active;
+            let note = match option {
+                None => "unchanged",
+                Some(p) => p.guid(),
+            };
+            let mut clicked = false;
+            let resp = theme::console_row_frame(ui, active, false, |ui, primary_fg, dim_fg| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(26.0, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if theme::console_checkbox(ui, &mut checked, enabled, active).changed() {
+                            clicked = true;
+                        }
+                    },
                 );
-            } else {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "Reversible: active power scheme GUID is recorded in the WAL journal before switching.",
-                        "Reversible: el GUID del plan de energia actual se guarda en el diario WAL antes de cambiar.",
-                    ))
-                    .size(11.0)
-                    .color(TEXT_MUTED),
+                let name_w = (ui.available_width() - 151.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(name_w, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format_power_scheme(option, lang))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(primary_fg)
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(145.0, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note)
+                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                    .color(dim_fg),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+            if (clicked || (enabled && resp.clicked())) && !active {
+                state.set_power_scheme(option);
+                *selection_changed = true;
             }
         }
 
-        ui.add_space(8.0);
-        theme::hairline_divider(ui);
-        ui.add_space(8.0);
-
-        // 3. Optional DNS preset selector (Cloudflare, Quad9, Mullvad, NextDNS, DHCP).
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(s.dns_label)
-                    .monospace()
-                    .size(10.5)
-                    .color(TEXT_SECONDARY)
-                    .strong(),
-            );
-            for option in [
-                None,
-                Some(DnsPreset::Cloudflare),
-                Some(DnsPreset::Quad9),
-                Some(DnsPreset::Mullvad),
-                Some(DnsPreset::NextDns),
-                Some(DnsPreset::Dhcp),
-            ] {
-                let active = state.selected_dns_preset == option;
-                let fill = if active {
-                    theme::INVERT_BG
-                } else {
-                    BG_SURFACE
-                };
-                let border = if active {
-                    theme::BORDER_HIGH
-                } else {
-                    BORDER_SUBTLE
-                };
-                let text = if active {
-                    theme::INVERT_FG
-                } else {
-                    TEXT_SECONDARY
-                };
-                let btn = ui.add_enabled(
-                    enabled,
-                    Button::new(
-                        RichText::new(format_dns_preset(option, lang))
-                            .size(11.0)
-                            .color(text)
-                            .strong(),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::ZERO),
-                );
-                if btn.clicked() && !active {
-                    state.set_dns_preset(option);
-                    *selection_changed = true;
-                }
-            }
-        });
-
-        if let Some(dns) = state.selected_dns_preset {
-            ui.add_space(3.0);
-            let servers_note = if dns.ipv4_servers().is_empty() {
-                s.dns_admin_hint.to_owned()
+        if let Some(scheme) = state.selected_power_scheme {
+            ui.add_space(4.0);
+            if scheme.warns_on_battery() {
+                theme::console_banner(ui, Tone::Warn, "BATTERY", s.power_battery_hint);
             } else {
-                format!(
-                    "{}: {} -- {}",
-                    format_dns_preset(Some(dns), lang),
-                    dns.ipv4_servers().join(", "),
-                    s.dns_admin_hint
-                )
-            };
-            ui.label(RichText::new(servers_note).size(11.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Reversible: prior power scheme GUID is saved in WAL before switch.",
+                            "Reversible: el GUID previo se guarda en WAL antes de cambiar.",
+                        ))
+                        .font(FontId::new(9.8, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
         }
     });
 }
 
-fn draw_category_accordion(
+fn draw_dns_preset_pane(
     ui: &mut Ui,
     state: &mut GuiState,
-    category: OptimizationCategory,
-    is_tier1_section: bool,
-    search_active: bool,
-    everything_available: bool,
+    enabled: bool,
     selection_changed: &mut bool,
-) -> bool {
-    let matching_items: Vec<_> = optimizations_by_category(category)
-        .into_iter()
-        .filter(|item| state.optimization_matches_filter(item))
-        .collect();
+) {
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    let right_tag = format_dns_preset(state.selected_dns_preset, lang);
 
-    if matching_items.is_empty() {
-        return false;
-    }
-
-    let (cat_selected, cat_total) = state.category_selection_counts(category);
-    let expanded = search_active || state.is_category_expanded(category);
-    let tier1_unlocked = !is_tier1_section || state.allow_tier1;
-    let is_home = state.is_windows_home();
-
-    theme::card_frame().show(ui, |ui| {
-        // Accordion Header Row
-        ui.horizontal(|ui| {
-            let header_click = ui
-                .horizontal(|ui| {
-                    theme::draw_chevron(ui, expanded, if expanded { ACCENT } else { TEXT_MUTED });
-                    theme::draw_category_icon(
-                        ui,
-                        category,
-                        if is_tier1_section {
-                            Tone::Warn.fg()
-                        } else if cat_selected > 0 {
-                            ACCENT
-                        } else {
-                            TEXT_SECONDARY
-                        },
-                    );
-                    ui.label(
-                        RichText::new(category.title())
-                            .size(13.5)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    if is_tier1_section {
-                        theme::pill_badge(ui, "TIER 1", Tone::Warn);
-                    }
-                    theme::pill_badge(
-                        ui,
-                        &format!("{cat_selected} / {cat_total}"),
-                        if cat_selected > 0 {
-                            if is_tier1_section {
-                                Tone::Warn
-                            } else {
-                                Tone::Accent
-                            }
-                        } else {
-                            Tone::Neutral
-                        },
-                    );
-                })
-                .response
-                .interact(Sense::click());
-
-            if header_click.clicked() && !search_active {
-                state.toggle_category_expanded(category);
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::micro_button(ui, "None", false, !state.is_busy() && cat_selected > 0)
-                    .clicked()
-                {
-                    state.set_category_optimizations(category, false);
-                    *selection_changed = true;
-                }
-                if theme::micro_button(
-                    ui,
-                    "All",
-                    false,
-                    !state.is_busy() && tier1_unlocked && cat_selected < cat_total,
-                )
-                .clicked()
-                {
-                    for item in optimizations_by_category(category) {
-                        if is_home && is_home_gated_optimization(item.id) {
-                            continue;
-                        }
-                        state.set_optimization_selected(item.id, true);
-                    }
-                    *selection_changed = true;
-                }
-            });
-        });
-
-        ui.label(
-            RichText::new(category.description())
-                .size(11.5)
-                .color(TEXT_MUTED),
+    theme::console_pane(ui, s.dns_label, Some(right_tag), |ui| {
+        theme::console_table_header(
+            ui,
+            &[("SEL", 26.0), ("PRESET", 0.0), ("IPV4 SERVERS", 145.0)],
         );
 
-        // Inline Windows 11 Home edition notice on WUfB or Optional Features categories.
-        if is_home && category == OptimizationCategory::WindowsUpdatePolicy {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Windows 11 Home notice: WUfB deferral policies (Security-Only) require Windows 11 Pro, Enterprise, or Education and are blocked by pre-flight on Home.",
-                )
-                .size(11.2)
-                .color(Tone::Warn.fg()),
-            );
-        } else if is_home && category == OptimizationCategory::Tier1OptionalFeatures {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Windows 11 Home notice: Windows Sandbox and Hyper-V require Windows 11 Pro/Enterprise/Education, while WSL2 remains supported and selectable on Home.",
-                )
-                .size(11.2)
-                .color(Tone::Warn.fg()),
-            );
-        }
-
-        if expanded {
-            ui.add_space(8.0);
-            theme::hairline_divider(ui);
-            ui.add_space(6.0);
-
-            for item in matching_items {
-                let mut checked = state.is_optimization_selected(item.id);
-                let details_open = state.is_opt_details_expanded(item.id);
-                let (safety_label, safety_tone) = format_safety(item.safety);
-                let item_is_tier1 = item.tier() == OptimizationTier::Tier1;
-                let (tier_label, tier_tone) = format_optimization_tier(item.tier());
-                let live_status = state.live_optimization_status(item.id).cloned();
-                let live_state = live_status.as_ref().map(|s| s.state);
-                let is_custom_override = state.is_selected_custom_override(item.id);
-                let home_warning = state.home_edition_warning_for_opt(item.id);
-                let is_highlighted = state.highlighted_opt_id.as_deref() == Some(item.id);
-                let needs_everything = matches!(
-                    item.action,
-                    OptimizationAction::Service {
-                        requires_app: Some("everything"),
-                        ..
-                    }
+        for option in [
+            None,
+            Some(DnsPreset::Cloudflare),
+            Some(DnsPreset::Quad9),
+            Some(DnsPreset::Mullvad),
+            Some(DnsPreset::NextDns),
+            Some(DnsPreset::Dhcp),
+        ] {
+            let active = state.selected_dns_preset == option;
+            let mut checked = active;
+            let servers = match option {
+                None => "unchanged".to_owned(),
+                Some(p) if p.ipv4_servers().is_empty() => "DHCP automatic".to_owned(),
+                Some(p) => p.ipv4_servers().join(", "),
+            };
+            let mut clicked = false;
+            let resp = theme::console_row_frame(ui, active, false, |ui, primary_fg, dim_fg| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(26.0, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if theme::console_checkbox(ui, &mut checked, enabled, active).changed() {
+                            clicked = true;
+                        }
+                    },
                 );
-                let toggle_enabled = !state.is_busy()
-                    && (!item_is_tier1 || state.allow_tier1)
-                    && (home_warning.is_none() || checked);
-
-                let tooltip = format_optimization_tooltip(&item, state.lang);
-                let row_resp = theme::highlighted_row_frame(checked, is_highlighted)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if theme::toggle_switch(ui, &mut checked, toggle_enabled).changed() {
-                                state.set_optimization_selected(item.id, checked);
-                                *selection_changed = true;
-                            }
-
-                            ui.add_space(4.0);
-
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(item.title)
-                                            .size(13.0)
-                                            .color(TEXT_PRIMARY)
-                                            .strong(),
-                                    )
-                                    .on_hover_text(&tooltip);
-                                    if item_is_tier1 {
-                                        theme::pill_badge(ui, tier_label, tier_tone);
-                                    }
-                                    if let Some(live) = live_state {
-                                        let (live_label, live_tone) =
-                                            format_live_state_for(live, state.lang);
-                                        theme::pill_badge(ui, live_label, live_tone);
-                                    }
-                                    theme::pill_badge(ui, safety_label, safety_tone);
-                                    if item.requires_admin() {
-                                        theme::pill_badge(ui, "ADMIN", Tone::Warn);
-                                    }
-                                    if home_warning.is_some() {
-                                        theme::pill_badge(ui, "PRO / ENT REQUIRED", Tone::Warn);
-                                    } else if is_home && item.id == "feature_wsl2" {
-                                        theme::pill_badge(ui, "HOME OK", Tone::Ok);
-                                    }
-                                    if needs_everything && checked && !everything_available {
-                                        theme::pill_badge(
-                                            ui,
-                                            "REQUIRES EVERYTHING",
-                                            Tone::Error,
-                                        );
-                                    }
-
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if theme::micro_button(
-                                                ui,
-                                                if details_open {
-                                                    "Hide Details"
-                                                } else {
-                                                    "Details"
-                                                },
-                                                details_open,
-                                                true,
-                                            )
-                                            .clicked()
-                                            {
-                                                state.toggle_opt_details(item.id);
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.label(
-                                    RichText::new(item.description)
-                                        .size(11.5)
-                                        .color(TEXT_SECONDARY),
-                                );
-
-                                // Inline metadata for Tier 1 Appx (PackageFamilyName + StoreId + online rollback note).
-                                if let OptimizationAction::AppxDebloat {
-                                    package_family_name,
-                                    store_id,
-                                    ..
-                                } = item.action
-                                {
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "PFN: {package_family_name}  |  StoreId: {store_id}"
-                                        ))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(TEXT_MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Online rollback note: restoring this package via Rollback requires Microsoft Store / WinGet internet connectivity.",
-                                        )
-                                        .size(10.8)
-                                        .color(Tone::Warn.fg()),
-                                    );
-                                }
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}: {}",
-                                            tr(state.lang, "Impact", "Impacto"),
-                                            item.impact
-                                        ))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                    )
-                                    .on_hover_text(&tooltip);
-                                });
-
-                                if let Some(warning) = home_warning {
-                                    ui.add_space(3.0);
-                                    ui.label(
-                                        RichText::new(warning)
-                                            .size(11.0)
-                                            .color(Tone::Warn.fg()),
-                                    );
-                                }
-
-                                if is_custom_override {
-                                    ui.add_space(3.0);
-                                    ui.label(
-                                        RichText::new(
-                                            "Custom setting notice: this option overrides a user-customized setting (100% reversible via Rollback).",
-                                        )
-                                        .size(11.0)
-                                        .color(Tone::Warn.fg()),
-                                    );
-                                }
-
-                                if details_open {
-                                    ui.add_space(5.0);
-                                    Frame::new()
-                                        .fill(theme::BG_BASE)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::ZERO)
-                                        .inner_margin(Margin::symmetric(10, 7))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "ID: {} (exact prior state saved to WAL journal before apply)",
-                                                    item.id
-                                                ))
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(TEXT_MUTED),
-                                            );
-                                            if let Some(status) = &live_status {
-                                                let (lbl, tone) =
-                                                    format_live_state_for(status.state, state.lang);
-                                                ui.add_space(2.0);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Live state: {lbl} -- {}",
-                                                        status.detail
-                                                    ))
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(tone.fg()),
-                                                );
-                                            }
-                                            ui.add_space(3.0);
-                                            for line in describe_optimization_details(&item) {
-                                                ui.label(
-                                                    RichText::new(line)
-                                                        .monospace()
-                                                        .size(10.8)
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                            }
-                                        });
-                                }
-                            });
-                        });
-                    })
-                    .response;
-
-                if state.scroll_to_opt_id.as_deref() == Some(item.id) {
-                    row_resp.scroll_to_me(Some(Align::Center));
-                    state.scroll_to_opt_id = None;
-                }
-                ui.add_space(4.0);
+                let name_w = (ui.available_width() - 151.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(name_w, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format_dns_preset(option, lang))
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(primary_fg)
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(145.0, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&servers)
+                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                    .color(dim_fg),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+            if (clicked || (enabled && resp.clicked())) && !active {
+                state.set_dns_preset(option);
+                *selection_changed = true;
             }
         }
-    });
 
-    ui.add_space(8.0);
-    true
+        if state.selected_dns_preset.is_some() {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.dns_admin_hint)
+                        .font(FontId::new(9.8, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        }
+    });
 }

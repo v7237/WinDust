@@ -1045,7 +1045,7 @@ mod win32_impl {
 
     use windows_sys::Win32::Foundation::{
         BOOL, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
-        ERROR_SERVICE_NOT_ACTIVE, FALSE, GetLastError,
+        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, FALSE, GetLastError,
     };
     use windows_sys::Win32::Security::{
         AllocateAndInitializeSid, CheckTokenMembership, FreeSid, PSID, SECURITY_NT_AUTHORITY,
@@ -1251,14 +1251,47 @@ mod win32_impl {
             };
 
             match subkey.delete_value(&key.name) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(map_reg_io_err(
-                    &format!("delete {:?}\\{}\\{}", key.hive, key.path, key.name),
-                    err,
-                )),
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(map_reg_io_err(
+                        &format!("delete {:?}\\{}\\{}", key.hive, key.path, key.name),
+                        err,
+                    ));
+                }
+            }
+
+            // For HKCU CLSID InprocServer32 `(Default)` overrides (e.g. classic context menu),
+            // leaving an empty `InprocServer32` subkey behind still overrides HKLM COM lookup.
+            // Clean up empty subkey + empty CLSID parent when no values or child keys remain.
+            if key.hive == RegHive::Hkcu && key.name.is_empty() {
+                drop(subkey);
+                cleanup_empty_clsid_inproc_override(&root, &key.path);
+            }
+            Ok(())
+        }
+    }
+
+    fn cleanup_empty_clsid_inproc_override(root: &RegKey, path: &str) {
+        let lower = path.to_ascii_lowercase();
+        if !lower.starts_with(r"software\classes\clsid\{") || !lower.ends_with(r"\inprocserver32") {
+            return;
+        }
+        if is_subkey_completely_empty(root, path) {
+            let _ = root.delete_subkey(path);
+            if let Some((parent, _)) = path.rsplit_once('\\')
+                && is_subkey_completely_empty(root, parent)
+            {
+                let _ = root.delete_subkey(parent);
             }
         }
+    }
+
+    fn is_subkey_completely_empty(root: &RegKey, path: &str) -> bool {
+        let Ok(key) = root.open_subkey_with_flags(path, KEY_READ) else {
+            return false;
+        };
+        key.enum_keys().next().is_none() && key.enum_values().next().is_none()
     }
 
     struct ScHandleGuard(SC_HANDLE);
@@ -1296,6 +1329,9 @@ mod win32_impl {
         if handle.is_null() {
             // SAFETY: Retrieves last Win32 error on this thread.
             let code = unsafe { GetLastError() };
+            if code == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Err(WinOpsError::ServiceNotFound(service_name.to_owned()));
+            }
             return Err(map_win32_service_err(
                 &format!("OpenServiceW('{service_name}') failed"),
                 code,

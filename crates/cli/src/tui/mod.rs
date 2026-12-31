@@ -11,8 +11,9 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use windust_catalog::Catalog;
+use windust_catalog::{Catalog, CatalogTrustState};
 use windust_core::WinDustPaths;
+use windust_core::i18n::Lang;
 use windust_winops::SystemBackend;
 
 use crate::commands::{CliError, ExitCode};
@@ -66,6 +67,8 @@ pub fn run_tui(
     backend: &dyn SystemBackend,
     catalog: &Catalog,
     paths: WinDustPaths,
+    catalog_trust: CatalogTrustState,
+    lang: Lang,
 ) -> Result<(), CliError> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -80,7 +83,7 @@ pub fn run_tui(
         )
     })?;
 
-    let mut app = TuiApp::new(backend, catalog, paths);
+    let mut app = TuiApp::with_context(backend, catalog, paths, catalog_trust, lang);
     let result = event_loop(&mut guard.terminal, &mut app);
     drop(guard);
 

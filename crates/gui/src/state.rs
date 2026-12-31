@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windust_catalog::{
     AppCategory, Catalog, CatalogTrustState, SCHEMA_VERSION, Tier, TweakId, UserProfileFile,
@@ -36,7 +37,6 @@ pub enum NavTab {
 }
 
 impl NavTab {
-    #[cfg(test)]
     pub const ALL: &'static [Self] = &[
         Self::Optimizations,
         Self::AppReplacements,
@@ -47,6 +47,52 @@ impl NavTab {
         Self::UnattendBuilder,
     ];
 
+    /// Function-key label rendered in the horizontal console tab bar (`F1`..`F7`).
+    #[must_use]
+    pub const fn fkey_label(self) -> &'static str {
+        match self {
+            Self::Optimizations => "F1",
+            Self::AppReplacements => "F2",
+            Self::PlanApply => "F3",
+            Self::Doctor => "F4",
+            Self::Rollback => "F5",
+            Self::Maintenance => "F6",
+            Self::UnattendBuilder => "F7",
+        }
+    }
+
+    /// Compact uppercase tab name fitting cleanly across 760px..1080px horizontal terminal bars.
+    #[must_use]
+    pub const fn console_tab_label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Optimizations, Lang::En) => "OPTIMIZE",
+            (Self::Optimizations, Lang::Es) => "OPTIMIZAR",
+            (Self::AppReplacements, _) => "APPS",
+            (Self::PlanApply, _) => "PLAN",
+            (Self::Doctor, _) => "DOCTOR",
+            (Self::Rollback, _) => "ROLLBACK",
+            (Self::Maintenance, Lang::En) => "MAINT",
+            (Self::Maintenance, Lang::Es) => "MANT",
+            (Self::UnattendBuilder, _) => "UNATTEND",
+        }
+    }
+
+    /// Resolves a zero-based function key index (`0` = F1 .. `6` = F7) to a `NavTab`.
+    #[must_use]
+    pub const fn from_fkey_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Optimizations),
+            1 => Some(Self::AppReplacements),
+            2 => Some(Self::PlanApply),
+            3 => Some(Self::Doctor),
+            4 => Some(Self::Rollback),
+            5 => Some(Self::Maintenance),
+            6 => Some(Self::UnattendBuilder),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
     #[must_use]
     pub const fn title_for(self, lang: Lang) -> &'static str {
         let s = i18n::strings(lang);
@@ -61,6 +107,7 @@ impl NavTab {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub const fn subtitle_for(self, lang: Lang) -> &'static str {
         let s = i18n::strings(lang);
@@ -75,6 +122,7 @@ impl NavTab {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub const fn icon(self) -> NavIcon {
         match self {
@@ -100,8 +148,10 @@ pub enum OptLiveStateFilter {
 }
 
 impl OptLiveStateFilter {
+    #[allow(dead_code)]
     pub const ALL: &'static [Self] = &[Self::All, Self::Drifted, Self::Custom, Self::WinDust];
 
+    #[allow(dead_code)]
     #[must_use]
     pub const fn label(self, lang: Lang) -> &'static str {
         let s = i18n::strings(lang);
@@ -218,6 +268,7 @@ pub enum OptSafetyFilter {
 }
 
 impl OptSafetyFilter {
+    #[allow(dead_code)]
     #[must_use]
     pub const fn label_for(self, lang: Lang) -> &'static str {
         let s = i18n::strings(lang);
@@ -238,6 +289,7 @@ pub enum AppTierFilter {
 }
 
 impl AppTierFilter {
+    #[allow(dead_code)]
     #[must_use]
     pub const fn label_for(self, lang: Lang) -> &'static str {
         let s = i18n::strings(lang);
@@ -327,6 +379,114 @@ pub struct QuickSearchState {
     pub needs_focus: bool,
 }
 
+/// Sub-mode switch inside the `[F1] OPTIMIZE` console view (`[TWEAKS]` vs `[POWER/DNS/PRESETS]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptSubMode {
+    #[default]
+    Tweaks,
+    PowerDnsPresets,
+}
+
+/// Maximum number of lines retained in the bottom console output ring buffer.
+pub const CONSOLE_LOG_MAX_LINES: usize = 200;
+
+/// Single timestamped stdout-style line displayed in the bottom `-- CONSOLE OUTPUT --` pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleLogLine {
+    pub timestamp: String,
+    pub tone: Tone,
+    pub text: String,
+}
+
+/// Formats current UTC wall-clock time as `HH:MM:SS` using only `std::time` (zero extra deps).
+#[must_use]
+pub fn current_console_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86_400;
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Formats a concise shell-style command summary for the bottom console log.
+#[must_use]
+pub fn describe_worker_cmd(cmd: &WorkerCmd) -> String {
+    match cmd {
+        WorkerCmd::RefreshAll { .. } => "refresh --offline".to_owned(),
+        WorkerCmd::RefreshLiveState => "status --live-state".to_owned(),
+        WorkerCmd::ProbeAll => "apps --probe".to_owned(),
+        WorkerCmd::RefreshPlan { source, .. } => match source {
+            PlanSource::BuiltinProfile(id) => format!("plan --profile {id}"),
+            PlanSource::UserProfile(profile) => format!("plan --user-profile {}", profile.name),
+            PlanSource::Custom { name, .. } => format!("plan --custom {name}"),
+        },
+        WorkerCmd::Apply { plan, opts } => {
+            if opts.dry_run {
+                format!("apply --profile {} --dry-run", plan.profile_name)
+            } else {
+                format!("apply --profile {}", plan.profile_name)
+            }
+        }
+        WorkerCmd::RefreshDoctor => "doctor --scan".to_owned(),
+        WorkerCmd::DoctorFix { dry_run } => {
+            if *dry_run {
+                "doctor --fix --dry-run".to_owned()
+            } else {
+                "doctor --fix".to_owned()
+            }
+        }
+        WorkerCmd::RefreshStatus => "status --history".to_owned(),
+        WorkerCmd::Rollback { target, dry_run } => {
+            let tgt = match target {
+                RollbackTarget::Last => "--last".to_owned(),
+                RollbackTarget::All => "--all".to_owned(),
+                RollbackTarget::Session(id) => format!("--session {id}"),
+            };
+            if *dry_run {
+                format!("rollback {tgt} --dry-run")
+            } else {
+                format!("rollback {tgt}")
+            }
+        }
+        WorkerCmd::ExportProfile { path, .. } => format!("profile export {}", path.display()),
+        WorkerCmd::ImportProfile { path } => format!("profile import {}", path.display()),
+        WorkerCmd::ExportPlanPs1 { path, .. } => format!("plan --export-ps1 {}", path.display()),
+        WorkerCmd::SyncCatalog => "catalog sync --verify-ed25519".to_owned(),
+        WorkerCmd::UpgradeApps { dry_run } => {
+            if *dry_run {
+                "upgrade --dry-run".to_owned()
+            } else {
+                "upgrade --apply".to_owned()
+            }
+        }
+        WorkerCmd::RefreshDriftGuard => "drift-guard status".to_owned(),
+        WorkerCmd::EnableDriftGuard { config } => {
+            if config.auto_fix {
+                "drift-guard enable --auto-fix".to_owned()
+            } else {
+                "drift-guard enable --notify-only".to_owned()
+            }
+        }
+        WorkerCmd::DisableDriftGuard => "drift-guard disable".to_owned(),
+        WorkerCmd::RunMaintenance { task, dry_run, .. } => {
+            if *dry_run {
+                format!("maint {} --dry-run", task.as_str())
+            } else {
+                format!("maint {}", task.as_str())
+            }
+        }
+        WorkerCmd::SaveAutounattendXml { path, .. } => {
+            format!("unattend save {}", path.display())
+        }
+        WorkerCmd::OpenDefaultApps => "shell open ms-settings:defaultapps".to_owned(),
+        WorkerCmd::Shutdown => "worker shutdown".to_owned(),
+    }
+}
+
 /// Status strip notification message with semantic tone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusNotice {
@@ -358,11 +518,14 @@ pub struct GuiState {
 
     // Optimizations view UI state
     pub allow_tier1: bool,
+    pub opt_sub_mode: OptSubMode,
     pub opt_search_query: String,
     pub opt_safety_filter: OptSafetyFilter,
     pub opt_live_state_filter: OptLiveStateFilter,
     pub expanded_opt_categories: BTreeSet<String>,
+    #[allow(dead_code)]
     pub expanded_opt_details: BTreeSet<String>,
+    pub focused_opt_id: Option<String>,
     pub live_state: Option<LiveStateSnapshot>,
     pub live_state_error: Option<String>,
 
@@ -370,6 +533,7 @@ pub struct GuiState {
     pub selected_app_category: Option<AppCategory>,
     pub app_tier_filter: AppTierFilter,
     pub app_search_query: String,
+    pub focused_app_id: Option<String>,
     pub app_probes: BTreeMap<String, InstallProbe>,
     pub last_upgrade: Option<UpgradeReport>,
     pub upgrade_error: Option<String>,
@@ -382,6 +546,11 @@ pub struct GuiState {
     pub scroll_to_app_id: Option<String>,
     pub highlighted_maintenance_task: Option<MaintenanceTaskId>,
     pub scroll_to_maintenance_task: Option<MaintenanceTaskId>,
+    pub focused_maintenance_task: MaintenanceTaskId,
+
+    // Bottom stdout-style console log ring buffer
+    pub console_log: Vec<ConsoleLogLine>,
+    pub console_log_expanded: bool,
 
     // Plan & Apply options and results
     pub skip_restore_point: bool,
@@ -439,6 +608,18 @@ impl GuiState {
         expanded.insert(OptimizationCategory::AiCopilot.as_str().to_owned());
 
         let default_unattend_path = paths.home.join("autounattend.xml");
+        let initial_opt_id = all_optimizations().first().map(|item| item.id.to_owned());
+        let initial_app_id = catalog.apps.first().map(|app| app.id.clone());
+        let app_count = catalog.apps.len();
+        let opt_count = all_optimizations().len();
+        let initial_log = vec![ConsoleLogLine {
+            timestamp: current_console_timestamp(),
+            tone: Tone::Neutral,
+            text: format!(
+                "windust v{} ready ({opt_count} optimizations, {app_count} apps, offline-first)",
+                env!("CARGO_PKG_VERSION")
+            ),
+        }];
         let mut state = Self {
             catalog,
             catalog_trust,
@@ -460,16 +641,19 @@ impl GuiState {
             selected_power_scheme: None,
             selected_dns_preset: None,
             allow_tier1: false,
+            opt_sub_mode: OptSubMode::Tweaks,
             opt_search_query: String::new(),
             opt_safety_filter: OptSafetyFilter::All,
             opt_live_state_filter: OptLiveStateFilter::All,
             expanded_opt_categories: expanded,
             expanded_opt_details: BTreeSet::new(),
+            focused_opt_id: initial_opt_id,
             live_state: None,
             live_state_error: None,
             selected_app_category: None,
             app_tier_filter: AppTierFilter::All,
             app_search_query: String::new(),
+            focused_app_id: initial_app_id,
             app_probes: BTreeMap::new(),
             last_upgrade: None,
             upgrade_error: None,
@@ -480,6 +664,9 @@ impl GuiState {
             scroll_to_app_id: None,
             highlighted_maintenance_task: None,
             scroll_to_maintenance_task: None,
+            focused_maintenance_task: MaintenanceTaskId::ALL[0],
+            console_log: initial_log,
+            console_log_expanded: false,
             skip_restore_point: false,
             keep_partial: false,
             force_pending_reboot: false,
@@ -536,6 +723,145 @@ impl GuiState {
     /// Switches the active UI language (`EN` / `ES`) instantaneously with 0% idle CPU.
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
+    }
+
+    /// Appends a timestamped stdout-style line to the bottom console output ring buffer.
+    pub fn push_console_log(&mut self, tone: Tone, text: impl Into<String>) {
+        self.console_log.push(ConsoleLogLine {
+            timestamp: current_console_timestamp(),
+            tone,
+            text: text.into(),
+        });
+        if self.console_log.len() > CONSOLE_LOG_MAX_LINES {
+            let overflow = self.console_log.len() - CONSOLE_LOG_MAX_LINES;
+            self.console_log.drain(0..overflow);
+        }
+    }
+
+    /// Logs a dispatched worker command (`$ <cmd>`) into the bottom console output buffer.
+    pub fn log_worker_cmd(&mut self, cmd: &WorkerCmd) {
+        let summary = describe_worker_cmd(cmd);
+        self.push_console_log(Tone::Neutral, format!("$ {summary}"));
+    }
+
+    /// Toggles the bottom console output pane between compact (3 lines) and expanded height.
+    pub fn toggle_console_log_expanded(&mut self) {
+        self.console_log_expanded = !self.console_log_expanded;
+    }
+
+    /// Switches the active console view tab (`F1`..`F7`).
+    pub fn switch_tab(&mut self, tab: NavTab) {
+        self.active_tab = tab;
+    }
+
+    /// Returns visible optimization IDs matching the active filters in canonical category order.
+    #[must_use]
+    pub fn visible_optimization_ids(&self) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        for &cat in OptimizationCategory::ALL {
+            for item in optimizations_by_category(cat) {
+                if self.optimization_matches_filter(&item) {
+                    ids.push(item.id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Moves the focused optimization cursor up (`-1`) or down (`+1`) within `visible_ids` (wrapping cleanly).
+    pub fn move_opt_focus_in(&mut self, delta: isize, visible_ids: &[&str]) {
+        if visible_ids.is_empty() {
+            self.focused_opt_id = None;
+            return;
+        }
+        let current = self
+            .focused_opt_id
+            .as_deref()
+            .and_then(|id| visible_ids.iter().position(|c| *c == id))
+            .map_or(if delta >= 0 { -1_isize } else { 0_isize }, |i| i as isize);
+        let next = (current + delta).rem_euclid(visible_ids.len() as isize) as usize;
+        let next_id = visible_ids[next].to_owned();
+        self.focused_opt_id = Some(next_id.clone());
+        self.scroll_to_opt_id = Some(next_id);
+    }
+
+    /// Moves the focused optimization cursor across currently visible optimizations.
+    pub fn move_opt_focus(&mut self, delta: isize) {
+        let visible = self.visible_optimization_ids();
+        self.move_opt_focus_in(delta, &visible);
+    }
+
+    /// Toggles selection of the currently focused optimization (respecting the Tier 1 opt-in gate).
+    /// Returns `true` when selection state changed.
+    pub fn toggle_focused_optimization(&mut self) -> bool {
+        let Some(opt_id) = self.focused_opt_id.clone() else {
+            return false;
+        };
+        let Some(item) = all_optimizations().iter().find(|i| i.id == opt_id) else {
+            return false;
+        };
+        if item.tier() == OptimizationTier::Tier1 && !self.allow_tier1 {
+            return false;
+        }
+        let next = !self.is_optimization_selected(&opt_id);
+        self.set_optimization_selected(&opt_id, next);
+        true
+    }
+
+    /// Returns visible catalog app IDs matching active filters in deterministic category/rank order.
+    #[must_use]
+    pub fn visible_app_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        let categories: Vec<AppCategory> = if let Some(cat) = self.selected_app_category {
+            vec![cat]
+        } else {
+            self.catalog.categories_present()
+        };
+        for cat in categories {
+            for app in self.catalog.apps_in_category(cat) {
+                if self.app_matches_filter(&app.id) {
+                    ids.push(app.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Moves the focused application cursor up (`-1`) or down (`+1`) within `visible_ids` (wrapping cleanly).
+    pub fn move_app_focus_in(&mut self, delta: isize, visible_ids: &[String]) {
+        if visible_ids.is_empty() {
+            self.focused_app_id = None;
+            return;
+        }
+        let current = self
+            .focused_app_id
+            .as_deref()
+            .and_then(|id| visible_ids.iter().position(|c| c == id))
+            .map_or(if delta >= 0 { -1_isize } else { 0_isize }, |i| i as isize);
+        let next = (current + delta).rem_euclid(visible_ids.len() as isize) as usize;
+        let next_id = visible_ids[next].clone();
+        self.focused_app_id = Some(next_id.clone());
+        self.scroll_to_app_id = Some(next_id);
+    }
+
+    /// Moves the focused application cursor across currently visible catalog apps.
+    pub fn move_app_focus(&mut self, delta: isize) {
+        let visible = self.visible_app_ids();
+        self.move_app_focus_in(delta, &visible);
+    }
+
+    /// Toggles selection of the currently focused catalog application.
+    /// Returns `true` when selection state changed.
+    pub fn toggle_focused_app(&mut self) -> bool {
+        let Some(app_id) = self.focused_app_id.clone() else {
+            return false;
+        };
+        if self.catalog.find_app(&app_id).is_none() {
+            return false;
+        }
+        let next = !self.is_app_selected(&app_id);
+        self.set_app_selected(&app_id, next);
+        true
     }
 
     /// Returns whether a curated application cohesion preset is currently selected.
@@ -657,11 +983,13 @@ impl GuiState {
         self.sync_active_preset_match();
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn is_category_expanded(&self, category: OptimizationCategory) -> bool {
         self.expanded_opt_categories.contains(category.as_str())
     }
 
+    #[allow(dead_code)]
     pub fn toggle_category_expanded(&mut self, category: OptimizationCategory) {
         let key = category.as_str();
         if self.expanded_opt_categories.contains(key) {
@@ -671,11 +999,13 @@ impl GuiState {
         }
     }
 
+    #[allow(dead_code)]
     #[must_use]
     pub fn is_opt_details_expanded(&self, opt_id: &str) -> bool {
         self.expanded_opt_details.contains(opt_id)
     }
 
+    #[allow(dead_code)]
     pub fn toggle_opt_details(&mut self, opt_id: &str) {
         if self.expanded_opt_details.contains(opt_id) {
             self.expanded_opt_details.remove(opt_id);
@@ -798,6 +1128,7 @@ impl GuiState {
     }
 
     /// Returns currently selected Tier 1 optimization IDs in canonical order.
+    #[allow(dead_code)]
     #[must_use]
     pub fn selected_tier1_optimization_ids(&self) -> Vec<String> {
         all_optimizations()
@@ -1066,6 +1397,7 @@ impl GuiState {
     }
 
     /// Returns currently selected optimization IDs (in canonical order) classified as `UserCustom`.
+    #[allow(dead_code)]
     #[must_use]
     pub fn selected_custom_override_ids(&self) -> Vec<String> {
         all_optimizations()
@@ -1282,11 +1614,13 @@ impl GuiState {
         match target {
             PaletteTarget::Optimization { id, category } => {
                 self.active_tab = NavTab::Optimizations;
+                self.opt_sub_mode = OptSubMode::Tweaks;
                 self.opt_search_query.clear();
                 self.opt_safety_filter = OptSafetyFilter::All;
                 self.opt_live_state_filter = OptLiveStateFilter::All;
                 self.expanded_opt_categories
                     .insert(category.as_str().to_owned());
+                self.focused_opt_id = Some(id.clone());
                 self.highlighted_opt_id = Some(id.clone());
                 self.scroll_to_opt_id = Some(id.clone());
                 self.highlighted_app_id = None;
@@ -1299,6 +1633,7 @@ impl GuiState {
                 self.app_search_query.clear();
                 self.app_tier_filter = AppTierFilter::All;
                 self.selected_app_category = None;
+                self.focused_app_id = Some(id.clone());
                 self.highlighted_app_id = Some(id.clone());
                 self.scroll_to_app_id = Some(id.clone());
                 self.highlighted_opt_id = None;
@@ -1308,6 +1643,7 @@ impl GuiState {
             }
             PaletteTarget::Maintenance { task } => {
                 self.active_tab = NavTab::Maintenance;
+                self.focused_maintenance_task = *task;
                 self.highlighted_maintenance_task = Some(*task);
                 self.scroll_to_maintenance_task = Some(*task);
                 self.highlighted_opt_id = None;
@@ -1453,7 +1789,7 @@ impl GuiState {
 
         self.busy_label = None;
 
-        match event {
+        let follow_up = match event {
             WorkerEvent::MaintenanceLogLine { .. } => unreachable!(),
 
             WorkerEvent::AllRefreshed {
@@ -1473,9 +1809,17 @@ impl GuiState {
                 self.store_doctor(doctor);
                 self.store_drift_guard(drift_guard);
                 self.store_status(status);
+                let tier0_count = all_optimizations()
+                    .iter()
+                    .filter(|o| o.tier() == OptimizationTier::Tier0)
+                    .count();
+                let app_count = self.catalog.apps.len();
+                let steps = self.planned_step_count();
                 self.notice = StatusNotice {
                     tone: Tone::Ok,
-                    message: "System state refreshed.".to_owned(),
+                    message: format!(
+                        "refresh --offline -> ok ({tier0_count} tier0, {app_count} apps, {steps} planned steps)"
+                    ),
                 };
                 None
             }
@@ -1966,7 +2310,15 @@ impl GuiState {
                 };
                 None
             }
+        };
+
+        let log_tone = self.notice.tone;
+        let log_msg = format!("{} {}", log_tone.prefix(), self.notice.message);
+        self.push_console_log(log_tone, log_msg);
+        if let Some(cmd) = &follow_up {
+            self.log_worker_cmd(cmd);
         }
+        follow_up
     }
 
     fn store_probes(&mut self, probes: Vec<(String, InstallProbe)>) {

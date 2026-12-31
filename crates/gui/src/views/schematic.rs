@@ -7,8 +7,8 @@ use windust_core::{DriftItem, PlanStep};
 
 use crate::state::GuiState;
 use crate::theme::{
-    BG_BASE, BG_ELEVATED, BG_SURFACE, BORDER_HIGH, BORDER_STRONG, BORDER_SUBTLE, INVERT_BG,
-    INVERT_FG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    self, BG_BASE, BG_ELEVATED, BG_SURFACE, BORDER_HIGH, BORDER_STRONG, BORDER_SUBTLE, INVERT_BG,
+    INVERT_FG, TEXT_BRIGHT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 
 /// Visual node state rendered in ARPANET 1977 monochrome schematic diagrams (`0%` idle CPU).
@@ -237,10 +237,20 @@ pub fn draw_plan_pipeline_schematic(ui: &mut Ui, state: &GuiState) {
     } else {
         "[USER PATH]"
     };
-    draw_horizontal_bus_schematic(ui, title, right_tag, &nodes);
+    let alert_tone = if state
+        .preflight
+        .as_ref()
+        .is_some_and(windust_core::PreflightReport::has_blocking)
+    {
+        Tone::Error
+    } else {
+        Tone::Neutral
+    };
+    draw_horizontal_bus_schematic(ui, title, right_tag, &nodes, alert_tone);
 }
 
-/// Renders the static ARPANET 1977 live audit topology inside `Doctor`.
+/// Renders the static ARPANET 1977 live audit topology inside `Doctor`
+/// (with an ACiD NFO double-line alert frame whenever drift is detected).
 pub fn draw_doctor_topology_schematic(ui: &mut Ui, state: &GuiState) {
     let nodes = build_doctor_topology_nodes(state);
     let title = "ARPANET LOGICAL MAP // WAL vs HOST AUDIT TOPOLOGY";
@@ -249,7 +259,12 @@ pub fn draw_doctor_topology_schematic(ui: &mut Ui, state: &GuiState) {
         Some(dg) if dg.enabled => "[GUARD: NOTIFY]",
         _ => "[GUARD: OFF]",
     };
-    draw_horizontal_bus_schematic(ui, title, right_tag, &nodes);
+    let alert_tone = if state.drift_count() > 0 {
+        Tone::Warn
+    } else {
+        Tone::Neutral
+    };
+    draw_horizontal_bus_schematic(ui, title, right_tag, &nodes, alert_tone);
 }
 
 fn draw_horizontal_bus_schematic(
@@ -257,160 +272,183 @@ fn draw_horizontal_bus_schematic(
     title: &str,
     right_tag: &str,
     nodes: &[SchematicNode],
+    alert_tone: Tone,
 ) {
-    Frame::new()
+    let border = if alert_tone.uses_double_border() {
+        BORDER_HIGH
+    } else {
+        BORDER_STRONG
+    };
+    let resp = Frame::new()
         .fill(BG_BASE)
-        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Top schematic header bar
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .font(FontId::new(10.0, FontFamily::Monospace))
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    )
-                    .extend(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(right_tag)
-                                .font(FontId::new(9.5, FontFamily::Monospace))
-                                .color(TEXT_SECONDARY),
-                        )
-                        .extend(),
-                    );
-                });
-            });
-
-            ui.add_space(4.0);
-
-            let width = ui.available_width().max(320.0);
-            let height = 74.0_f32;
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-
-            if ui.is_rect_visible(rect) && !nodes.is_empty() {
-                let p = ui.painter();
-                let count = nodes.len();
-                let slot_w = rect.width() / (count as f32);
-                let box_w = (slot_w - 14.0).clamp(64.0, 122.0);
-                let box_h = 34.0_f32;
-                let bus_y = rect.top() + 12.0;
-                let box_top = rect.top() + 26.0;
-
-                let first_x = rect.left() + slot_w * 0.5;
-                let last_x = rect.right() - slot_w * 0.5;
-
-                // Main orthogonal ARPANET horizontal trunk bus
-                p.line_segment(
-                    [Pos2::new(first_x, bus_y), Pos2::new(last_x, bus_y)],
-                    Stroke::new(1.0_f32, BORDER_STRONG),
-                );
-
-                let id_font = FontId::new(9.5, FontFamily::Monospace);
-                let detail_font = FontId::new(8.8, FontFamily::Monospace);
-
-                for (idx, node) in nodes.iter().enumerate() {
-                    let cx = rect.left() + slot_w * (idx as f32 + 0.5);
-
-                    // Orthogonal drop line from trunk bus to node box
-                    p.line_segment(
-                        [Pos2::new(cx, bus_y), Pos2::new(cx, box_top)],
-                        Stroke::new(1.0_f32, BORDER_STRONG),
-                    );
-
-                    // Node glyph directly on trunk junction (ARPANET IMP/TIP marker)
-                    draw_node_glyph(p, Pos2::new(cx, bus_y), node.state);
-
-                    // Rectilinear node card
-                    let node_rect = Rect::from_min_size(
-                        Pos2::new(cx - box_w * 0.5, box_top),
-                        Vec2::new(box_w, box_h),
-                    );
-
-                    let (fill, border, id_color, detail_color) = match node.state {
-                        SchematicNodeState::Active => {
-                            (INVERT_BG, BORDER_HIGH, INVERT_FG, INVERT_FG)
-                        }
-                        SchematicNodeState::Blocked => {
-                            (BG_ELEVATED, BORDER_HIGH, TEXT_PRIMARY, TEXT_PRIMARY)
-                        }
-                        SchematicNodeState::Warn => {
-                            (BG_ELEVATED, BORDER_HIGH, TEXT_PRIMARY, TEXT_SECONDARY)
-                        }
-                        SchematicNodeState::Ready => {
-                            (BG_SURFACE, BORDER_STRONG, TEXT_PRIMARY, TEXT_SECONDARY)
-                        }
-                        SchematicNodeState::Inactive => {
-                            (BG_BASE, BORDER_SUBTLE, TEXT_MUTED, TEXT_MUTED)
-                        }
-                    };
-
-                    p.rect_filled(node_rect, CornerRadius::ZERO, fill);
-                    p.rect_stroke(
-                        node_rect,
-                        CornerRadius::ZERO,
-                        Stroke::new(1.0_f32, border),
-                        StrokeKind::Inside,
-                    );
-                    if matches!(
-                        node.state,
-                        SchematicNodeState::Warn | SchematicNodeState::Blocked
-                    ) {
-                        p.rect_stroke(
-                            node_rect.shrink(2.0),
-                            CornerRadius::ZERO,
-                            Stroke::new(1.0_f32, BORDER_STRONG),
-                            StrokeKind::Inside,
+            // Top schematic header bar matching `console_pane`
+            Frame::new()
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("[ {title} ]"))
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(TEXT_BRIGHT)
+                                    .strong(),
+                            )
+                            .extend(),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(right_tag)
+                                        .font(FontId::new(9.5, FontFamily::Monospace))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .extend(),
+                            );
+                        });
+                    });
+                });
+
+            theme::console_separator(ui);
+
+            Frame::new()
+                .fill(BG_BASE)
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    let width = ui.available_width().max(320.0);
+                    let height = 64.0_f32;
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+
+                    if ui.is_rect_visible(rect) && !nodes.is_empty() {
+                        let p = ui.painter();
+                        let count = nodes.len();
+                        let slot_w = rect.width() / (count as f32);
+                        let box_w = (slot_w - 10.0).clamp(62.0, 122.0);
+                        let box_h = 30.0_f32;
+                        let bus_y = rect.top() + 9.0;
+                        let box_top = rect.top() + 20.0;
+
+                        let first_x = rect.left() + slot_w * 0.5;
+                        let last_x = rect.right() - slot_w * 0.5;
+
+                        // Main orthogonal ARPANET horizontal trunk bus
+                        p.line_segment(
+                            [Pos2::new(first_x, bus_y), Pos2::new(last_x, bus_y)],
+                            Stroke::new(1.0_f32, BORDER_STRONG),
+                        );
+
+                        let id_font = FontId::new(9.5, FontFamily::Monospace);
+                        let detail_font = FontId::new(8.5, FontFamily::Monospace);
+
+                        for (idx, node) in nodes.iter().enumerate() {
+                            let cx = rect.left() + slot_w * (idx as f32 + 0.5);
+
+                            // Orthogonal drop line from trunk bus to node box
+                            p.line_segment(
+                                [Pos2::new(cx, bus_y), Pos2::new(cx, box_top)],
+                                Stroke::new(1.0_f32, BORDER_STRONG),
+                            );
+
+                            // Node glyph directly on trunk junction (ARPANET IMP/TIP marker)
+                            draw_node_glyph(p, Pos2::new(cx, bus_y), node.state);
+
+                            // Rectilinear node box
+                            let node_rect = Rect::from_min_size(
+                                Pos2::new(cx - box_w * 0.5, box_top),
+                                Vec2::new(box_w, box_h),
+                            );
+
+                            let (fill, node_border, id_color, detail_color) = match node.state {
+                                SchematicNodeState::Active => {
+                                    (INVERT_BG, BORDER_HIGH, INVERT_FG, INVERT_FG)
+                                }
+                                SchematicNodeState::Blocked => {
+                                    (BG_ELEVATED, BORDER_HIGH, TEXT_BRIGHT, TEXT_PRIMARY)
+                                }
+                                SchematicNodeState::Warn => {
+                                    (BG_ELEVATED, BORDER_HIGH, TEXT_BRIGHT, TEXT_SECONDARY)
+                                }
+                                SchematicNodeState::Ready => {
+                                    (BG_SURFACE, BORDER_STRONG, TEXT_PRIMARY, TEXT_SECONDARY)
+                                }
+                                SchematicNodeState::Inactive => {
+                                    (BG_BASE, BORDER_SUBTLE, TEXT_MUTED, TEXT_MUTED)
+                                }
+                            };
+
+                            p.rect_filled(node_rect, CornerRadius::ZERO, fill);
+                            p.rect_stroke(
+                                node_rect,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.0_f32, node_border),
+                                StrokeKind::Inside,
+                            );
+                            if matches!(
+                                node.state,
+                                SchematicNodeState::Warn | SchematicNodeState::Blocked
+                            ) {
+                                p.rect_stroke(
+                                    node_rect.shrink(2.0),
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.0_f32, BORDER_STRONG),
+                                    StrokeKind::Inside,
+                                );
+                            }
+
+                            p.text(
+                                Pos2::new(cx, node_rect.top() + 9.0),
+                                Align2::CENTER_CENTER,
+                                node.id,
+                                id_font.clone(),
+                                id_color,
+                            );
+                            p.text(
+                                Pos2::new(cx, node_rect.bottom() - 8.5),
+                                Align2::CENTER_CENTER,
+                                &node.detail,
+                                detail_font.clone(),
+                                detail_color,
+                            );
+                        }
+
+                        // Bottom ARPANET-style symbol legend
+                        let legend_y = rect.bottom() - 5.0;
+                        let legend_font = FontId::new(8.5, FontFamily::Monospace);
+                        let items = [
+                            (SchematicNodeState::Inactive, "IDLE"),
+                            (SchematicNodeState::Ready, "READY"),
+                            (SchematicNodeState::Active, "ACTIVE"),
+                            (SchematicNodeState::Warn, "WARN/DRIFT"),
+                            (SchematicNodeState::Blocked, "BLOCKED"),
+                        ];
+                        let mut lx = rect.left() + 6.0;
+                        for (st, label) in items {
+                            draw_node_glyph(p, Pos2::new(lx, legend_y), st);
+                            p.text(
+                                Pos2::new(lx + 9.0, legend_y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                legend_font.clone(),
+                                TEXT_MUTED,
+                            );
+                            lx += 22.0 + (label.len() as f32) * 5.6;
+                        }
                     }
-
-                    p.text(
-                        Pos2::new(cx, node_rect.top() + 10.5),
-                        Align2::CENTER_CENTER,
-                        node.id,
-                        id_font.clone(),
-                        id_color,
-                    );
-                    p.text(
-                        Pos2::new(cx, node_rect.bottom() - 10.0),
-                        Align2::CENTER_CENTER,
-                        &node.detail,
-                        detail_font.clone(),
-                        detail_color,
-                    );
-                }
-
-                // Bottom ARPANET-style symbol legend
-                let legend_y = rect.bottom() - 6.0;
-                let legend_font = FontId::new(8.8, FontFamily::Monospace);
-                let items = [
-                    (SchematicNodeState::Inactive, "IDLE"),
-                    (SchematicNodeState::Ready, "READY"),
-                    (SchematicNodeState::Active, "ACTIVE"),
-                    (SchematicNodeState::Warn, "WARN/DRIFT"),
-                    (SchematicNodeState::Blocked, "BLOCKED"),
-                ];
-                let mut lx = rect.left() + 8.0;
-                for (st, label) in items {
-                    draw_node_glyph(p, Pos2::new(lx, legend_y), st);
-                    p.text(
-                        Pos2::new(lx + 9.0, legend_y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        legend_font.clone(),
-                        TEXT_MUTED,
-                    );
-                    lx += 24.0 + (label.len() as f32) * 6.0;
-                }
-            }
+                });
         });
+
+    theme::paint_double_border_if_alert(ui, resp.response.rect, alert_tone);
 }
 
 fn draw_node_glyph(p: &egui::Painter, center: Pos2, state: SchematicNodeState) {

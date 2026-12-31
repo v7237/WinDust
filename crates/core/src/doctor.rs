@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use windust_catalog::Catalog;
 use windust_winops::{
     DnsConfig, DnsPreset, InstallProbe, OptimizationAction, OptionalFeatureState, RegHive,
-    RegValue, RegistryKeySpec, ServiceStartType, SystemBackend, find_optimization,
+    RegValue, RegistryKeySpec, ServiceStartType, SystemBackend, WinOpsError, find_optimization,
     ifeo::ifeo_debugger_key,
 };
 
@@ -425,9 +425,13 @@ pub fn run_doctor(
         }
     }
 
-    // 2. Services (e.g. WSearch)
+    // 2. Services (e.g. WSearch; absent services are skipped cleanly)
     for (service, expected_start_type, expected_running) in desired.services.values() {
-        let actual = backend.services().query_service(service)?;
+        let actual = match backend.services().query_service(service) {
+            Ok(state) => state,
+            Err(WinOpsError::ServiceNotFound(_)) => continue,
+            Err(err) => return Err(err.into()),
+        };
         if actual.start_type != *expected_start_type || actual.running != *expected_running {
             items.push(DriftItem::Service {
                 service: service.clone(),
@@ -954,6 +958,14 @@ fn apply_single_drift_fix(
             journal.save_atomic(session)?;
 
             backend.power().set_power_scheme(expected_guid)?;
+            if let Ok(actual_guid) = backend.power().active_power_scheme()
+                && !actual_guid.eq_ignore_ascii_case(expected_guid)
+                && let Some(JournalEntry::PowerSchemeChange { applied_guid, .. }) =
+                    session.entries.last_mut()
+            {
+                *applied_guid = actual_guid;
+                journal.save_atomic(session)?;
+            }
             Ok(())
         }
 

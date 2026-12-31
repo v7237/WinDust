@@ -33,7 +33,7 @@ fn run() -> Result<(), CliError> {
     match cli.command {
         None => {
             let loaded = Catalog::load_best(&paths.cache, &CatalogSyncConfig::default());
-            tui::run_tui(&backend, &loaded.catalog, paths)
+            tui::run_tui(&backend, &loaded.catalog, paths, loaded.trust, lang)
         }
         Some(ref command) => {
             let mut stdout = io::stdout().lock();

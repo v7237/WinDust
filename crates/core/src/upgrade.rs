@@ -48,13 +48,25 @@ pub fn upgrade_managed_apps(
                     || installed_artifact
                         .as_ref()
                         .is_some_and(|a| a.already_present_at_install_time);
-                candidates.insert(
-                    app_id.clone(),
-                    ManagedCandidate {
-                        provider: provider.clone(),
-                        preexisting: effective_preexisting,
-                    },
-                );
+                match candidates.get(app_id) {
+                    Some(existing)
+                        if !existing.preexisting
+                            && effective_preexisting
+                            && installed_artifact.is_none() =>
+                    {
+                        // A later session merely saw the app already managed by WinDust from an
+                        // earlier active session; preserve WinDust-managed upgrade eligibility.
+                    }
+                    _ => {
+                        candidates.insert(
+                            app_id.clone(),
+                            ManagedCandidate {
+                                provider: provider.clone(),
+                                preexisting: effective_preexisting,
+                            },
+                        );
+                    }
+                }
             }
         }
     }

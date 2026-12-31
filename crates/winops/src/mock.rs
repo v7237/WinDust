@@ -179,6 +179,7 @@ struct MockState {
     optional_features: BTreeMap<String, OptionalFeatureState>,
     maintenance_lines: HashMap<MaintenanceTaskId, Vec<String>>,
     active_power_scheme: String,
+    power_scheme_duplicate_guid: Option<String>,
     is_on_battery_device: bool,
     active_dns: DnsConfig,
     virtual_files: BTreeMap<String, Vec<u8>>,
@@ -325,6 +326,7 @@ impl Default for MockState {
             optional_features,
             maintenance_lines: HashMap::new(),
             active_power_scheme: POWER_SCHEME_BALANCED_GUID.to_owned(),
+            power_scheme_duplicate_guid: None,
             is_on_battery_device: false,
             active_dns: DnsConfig::dhcp("Ethernet"),
             virtual_files: BTreeMap::new(),
@@ -414,7 +416,7 @@ impl ServiceOps for MockServices {
             .services
             .get(&service_name.to_ascii_lowercase())
             .copied()
-            .ok_or_else(|| WinOpsError::Service(format!("mock service '{service_name}' not found")))
+            .ok_or_else(|| WinOpsError::ServiceNotFound(service_name.to_owned()))
     }
 
     fn set_start_type(
@@ -435,9 +437,10 @@ impl ServiceOps for MockServices {
             } if target.eq_ignore_ascii_case(service_name) => Some(message.clone()),
             _ => None,
         })?;
-        let svc = guard.services.get_mut(&key).ok_or_else(|| {
-            WinOpsError::Service(format!("mock service '{service_name}' not found"))
-        })?;
+        let svc = guard
+            .services
+            .get_mut(&key)
+            .ok_or_else(|| WinOpsError::ServiceNotFound(service_name.to_owned()))?;
         svc.start_type = start_type;
         Ok(())
     }
@@ -456,9 +459,10 @@ impl ServiceOps for MockServices {
             } if target.eq_ignore_ascii_case(service_name) => Some(message.clone()),
             _ => None,
         })?;
-        let svc = guard.services.get_mut(&key).ok_or_else(|| {
-            WinOpsError::Service(format!("mock service '{service_name}' not found"))
-        })?;
+        let svc = guard
+            .services
+            .get_mut(&key)
+            .ok_or_else(|| WinOpsError::ServiceNotFound(service_name.to_owned()))?;
         svc.running = false;
         Ok(())
     }
@@ -477,9 +481,10 @@ impl ServiceOps for MockServices {
             } if target.eq_ignore_ascii_case(service_name) => Some(message.clone()),
             _ => None,
         })?;
-        let svc = guard.services.get_mut(&key).ok_or_else(|| {
-            WinOpsError::Service(format!("mock service '{service_name}' not found"))
-        })?;
+        let svc = guard
+            .services
+            .get_mut(&key)
+            .ok_or_else(|| WinOpsError::ServiceNotFound(service_name.to_owned()))?;
         svc.running = true;
         Ok(())
     }
@@ -1346,7 +1351,13 @@ impl PowerOps for MockPower {
             MockFaultRule::FailPowerOp { message } => Some(message.clone()),
             _ => None,
         })?;
-        guard.active_power_scheme = canonical;
+        if canonical == crate::traits::POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID
+            && let Some(dup) = guard.power_scheme_duplicate_guid.clone()
+        {
+            guard.active_power_scheme = dup;
+        } else {
+            guard.active_power_scheme = canonical;
+        }
         Ok(())
     }
 
@@ -1761,6 +1772,15 @@ impl MockSystemBackend {
             .insert(service_name.to_ascii_lowercase(), state);
     }
 
+    /// Removes a service from the mock SCM so `query_service` returns `WinOpsError::ServiceNotFound`.
+    pub fn remove_service(&self, service_name: &str) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .services
+            .remove(&service_name.to_ascii_lowercase());
+    }
+
     pub fn seed_autostart(&self, value_name: &str, command_line: &str) {
         self.state
             .lock()
@@ -1856,6 +1876,15 @@ impl MockSystemBackend {
             .lock()
             .expect("mock state poisoned")
             .active_power_scheme = guid.into().to_ascii_lowercase();
+    }
+
+    /// Simulates Windows `powercfg /duplicatescheme` activating a newly created GUID whenever
+    /// `POWER_SCHEME_ULTIMATE_PERFORMANCE_GUID` is requested.
+    pub fn set_power_scheme_duplicate_guid(&self, guid: Option<String>) {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .power_scheme_duplicate_guid = guid.map(|g| g.to_ascii_lowercase());
     }
 
     pub fn set_on_battery_device(&self, on_battery: bool) {

@@ -1,264 +1,743 @@
-use egui::{Align, Button, CornerRadius, Layout, RichText, ScrollArea, Stroke, TextEdit, Ui};
-use windust_catalog::{AppCategory, AppEntry};
+use egui::{
+    Align, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
+    Ui, Vec2,
+};
+use windust_catalog::{AppCategory, AppEntry, InstallKind};
 use windust_core::{UpgradeStatus, i18n};
+use windust_winops::InstallProbe;
 
 use crate::present::{
-    format_app_sources, format_catalog_trust, format_probe, format_rank_badge, format_stars,
-    format_tier, format_upgrade_status, tr,
+    format_catalog_trust, format_probe, format_stars, format_tier, format_upgrade_status, tr,
 };
 use crate::state::{AppTierFilter, GuiState};
 use crate::theme::{
-    self, BG_SURFACE, BORDER_SUBTLE, GOLD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, BG_SURFACE, BORDER_SUBTLE, TEXT_BRIGHT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
 
-/// Header actions for the `App Replacements` view.
-pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
-    let enabled = !state.is_busy();
-    let s = i18n::strings(state.lang);
-    if theme::secondary_button(
-        ui,
-        tr(state.lang, "Upgrade Apps", "Actualizar Apps"),
-        enabled,
-    )
-    .clicked()
-    {
-        queue.push(QueuedCmd::new(
-            tr(
-                state.lang,
-                "Upgrading managed apps...",
-                "Actualizando apps gestionadas...",
-            ),
-            WorkerCmd::UpgradeApps { dry_run: false },
-        ));
+/// Compact source tag for dense catalog table rows.
+fn compact_app_source(app: &AppEntry) -> &'static str {
+    match (&app.winget, &app.github_release) {
+        (Some(_), Some(_)) => "WG+GH",
+        (Some(_), None) => "WINGET",
+        (None, Some(_)) => "GH-SHA",
+        (None, None) => "NONE",
     }
-    if theme::secondary_button(ui, tr(state.lang, "Check Upgrades", "Comprobar"), enabled).clicked()
-    {
-        queue.push(QueuedCmd::new(
-            tr(
-                state.lang,
-                "Checking managed app upgrades...",
-                "Comprobando actualizaciones...",
-            ),
-            WorkerCmd::UpgradeApps { dry_run: true },
-        ));
-    }
-    if theme::secondary_button(ui, s.action_refresh, enabled).clicked() {
-        queue.push(QueuedCmd::new("Probing apps...", WorkerCmd::ProbeAll));
-    }
-    theme::pill_badge(
-        ui,
-        &format!(
-            "{}/{} SEL",
-            state.selected_apps.len(),
-            state.catalog.apps.len()
-        ),
-        if state.selected_apps.is_empty() {
-            Tone::Neutral
-        } else {
-            Tone::Accent
-        },
-    );
 }
 
-/// Main body for the `App Replacements` view (Category filter bar + ranked responsive cards).
+/// Compact install probe tag for dense catalog table rows.
+fn compact_probe_tag(probe: Option<&InstallProbe>) -> (&'static str, Tone) {
+    match probe {
+        Some(InstallProbe::ManagedByWinDust { .. }) => ("MANAGED", Tone::Ok),
+        Some(InstallProbe::Preexisting { .. }) => ("PREEX", Tone::Warn),
+        Some(InstallProbe::NotInstalled) => ("NEW", Tone::Neutral),
+        None => ("--", Tone::Neutral),
+    }
+}
+
+/// Short readable asset kind label for GitHub Release portable specs.
+fn format_install_kind(kind: InstallKind) -> &'static str {
+    match kind {
+        InstallKind::PortableExe => "portable_exe",
+        InstallKind::PortableZip => "portable_zip",
+    }
+}
+
+/// Main body for `[F2] APPS`: compact 1-line filter bar + 3-pane console layout
+/// (vertical scrollable Category index + dense ranked App table + NFO Inspector).
+/// Zero horizontal clipping at both `1080x700` and `760x500`.
 pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let mut selection_changed = false;
-    let available_width = ui.available_width();
-    // 2-column responsive grid when central width >= 760px (corresponds to ~980px window width).
-    let two_columns = available_width >= 760.0;
+    let enabled = !state.is_busy();
+    let lang = state.lang;
+    let s = i18n::strings(lang);
 
-    // Top filter & search card.
-    theme::card_frame().show(ui, |ui| {
-        // Horizontal scrollable category chip bar.
-        ScrollArea::horizontal()
-            .id_salt("app_categories_bar")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    category_chip(
-                        ui,
-                        "All Categories",
-                        state.selected_app_category.is_none(),
-                        || {
-                            state.selected_app_category = None;
-                        },
-                    );
-                    for cat in state.catalog.categories_present() {
-                        let active = state.selected_app_category == Some(cat);
-                        category_chip(ui, cat.title(), active, || {
-                            state.selected_app_category = Some(cat);
-                        });
+    // -------------------------------------------------------------------------
+    // Top Compact Filter & Command Bar
+    // -------------------------------------------------------------------------
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                for (filter, lbl) in [
+                    (AppTierFilter::All, "ALL"),
+                    (AppTierFilter::Stable, "STABLE"),
+                    (AppTierFilter::RustEdge, "RUST-EDGE"),
+                ] {
+                    if theme::console_chip(ui, lbl, state.app_tier_filter == filter).clicked() {
+                        state.app_tier_filter = filter;
                     }
-                });
-            });
+                }
 
-        ui.add_space(6.0);
-        theme::hairline_divider(ui);
-        ui.add_space(6.0);
+                let search_w = if ui.available_width() > 540.0 {
+                    165.0
+                } else {
+                    120.0
+                };
+                theme::console_search_input(
+                    ui,
+                    &mut state.app_search_query,
+                    tr(lang, "filter apps...", "filtrar apps..."),
+                    search_w,
+                );
 
-        ui.horizontal(|ui| {
-            for tier_filter in [
-                AppTierFilter::All,
-                AppTierFilter::Stable,
-                AppTierFilter::RustEdge,
-            ] {
-                let active = state.app_tier_filter == tier_filter;
-                let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
-                let border = if active {
-                    theme::BORDER_HIGH
-                } else {
-                    BORDER_SUBTLE
-                };
-                let text = if active {
-                    theme::INVERT_FG
-                } else {
-                    TEXT_SECONDARY
-                };
-                if ui
-                    .add(
-                        Button::new(
-                            RichText::new(tier_filter.label_for(state.lang))
-                                .size(11.0)
-                                .color(text)
-                                .strong(),
-                        )
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::ZERO),
+                let sel_tag = format!("{}/{}", state.selected_apps.len(), state.catalog.apps.len());
+                theme::console_tag(
+                    ui,
+                    &sel_tag,
+                    if state.selected_apps.is_empty() {
+                        Tone::Neutral
+                    } else {
+                        Tone::Accent
+                    },
+                    false,
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::console_button(
+                        ui,
+                        tr(lang, "UPGRADE APPS", "ACTUALIZAR"),
+                        false,
+                        enabled,
                     )
                     .clicked()
-                {
-                    state.app_tier_filter = tier_filter;
-                }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut state.app_search_query)
-                        .desired_width(240.0)
-                        .hint_text("Search apps, author, stack..."),
-                );
+                    {
+                        queue.push(QueuedCmd::new(
+                            tr(
+                                lang,
+                                "Upgrading managed apps...",
+                                "Actualizando apps gestionadas...",
+                            ),
+                            WorkerCmd::UpgradeApps { dry_run: false },
+                        ));
+                    }
+                    if theme::console_button(
+                        ui,
+                        tr(lang, "CHECK UPGRADES", "COMPROBAR"),
+                        false,
+                        enabled,
+                    )
+                    .clicked()
+                    {
+                        queue.push(QueuedCmd::new(
+                            tr(
+                                lang,
+                                "Checking managed app upgrades...",
+                                "Comprobando actualizaciones...",
+                            ),
+                            WorkerCmd::UpgradeApps { dry_run: true },
+                        ));
+                    }
+                    if theme::console_button(ui, s.action_refresh, false, enabled).clicked() {
+                        queue.push(QueuedCmd::new("Probing apps...", WorkerCmd::ProbeAll));
+                    }
+                });
             });
         });
-    });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
-    // Compact managed-app upgrade result panel when present.
-    draw_upgrade_result_panel(ui, state);
+    // Optional compact upgrade report / error banner
+    draw_upgrade_result_banner(ui, state);
 
-    // Grouped bottleneck sections with ranked app cards.
-    ScrollArea::vertical()
-        .id_salt("apps_catalog_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let categories: Vec<AppCategory> = match state.selected_app_category {
-                Some(cat) => vec![cat],
-                None => state.catalog.categories_present(),
-            };
+    // -------------------------------------------------------------------------
+    // Split-Pane Console Layout: Categories | Ranked Table | NFO Inspector
+    // -------------------------------------------------------------------------
+    let avail = ui.available_size();
+    let gap = 6.0_f32;
+    let pane_h = avail.y.max(180.0);
+    let compact = avail.x < 880.0;
 
-            let mut any_rendered = false;
+    let cat_w = if compact { 148.0 } else { 184.0 };
+    let inspector_w = if compact { 216.0 } else { 276.0 };
+    let table_w = (avail.x - cat_w - inspector_w - gap * 2.0).max(240.0);
 
-            for cat in categories {
-                let apps: Vec<AppEntry> = state
-                    .catalog
-                    .apps_in_category(cat)
-                    .into_iter()
-                    .filter(|app| state.app_matches_filter(&app.id))
-                    .cloned()
-                    .collect();
+    // Build visible categories and apps
+    let categories_present = state.catalog.categories_present();
+    let active_categories: Vec<AppCategory> = match state.selected_app_category {
+        Some(cat) => vec![cat],
+        None => categories_present.clone(),
+    };
 
-                if apps.is_empty() {
-                    continue;
-                }
-                any_rendered = true;
+    let mut grouped_apps: Vec<(AppCategory, Vec<AppEntry>)> = Vec::new();
+    let mut first_visible_app_id: Option<String> = None;
+    for cat in active_categories {
+        let apps: Vec<AppEntry> = state
+            .catalog
+            .apps_in_category(cat)
+            .into_iter()
+            .filter(|app| state.app_matches_filter(&app.id))
+            .cloned()
+            .collect();
+        if !apps.is_empty() {
+            if first_visible_app_id.is_none() {
+                first_visible_app_id = Some(apps[0].id.clone());
+            }
+            grouped_apps.push((cat, apps));
+        }
+    }
 
-                // Bottleneck category section header.
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(cat.title())
-                            .size(14.0)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.label(RichText::new("--").size(12.0).color(TEXT_MUTED));
-                    ui.label(
-                        RichText::new(cat.replaces_label())
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} option(s)", apps.len()))
-                                .monospace()
-                                .size(10.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-                ui.add_space(5.0);
+    if state.focused_app_id.is_none()
+        && let Some(first_id) = &first_visible_app_id
+    {
+        state.focused_app_id = Some(first_id.clone());
+    }
 
-                if two_columns {
-                    for pair in apps.chunks(2) {
-                        ui.columns(2, |cols| {
-                            if let Some(left) = pair.first()
-                                && draw_app_card(&mut cols[0], state, left)
-                            {
-                                selection_changed = true;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // PANE 1: Vertical Category Index (ZERO horizontal clipping!)
+        ui.allocate_ui_with_layout(
+            Vec2::new(cat_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let total_apps = state.catalog.apps.len();
+                theme::console_pane(ui, "CATEGORIES", Some(&total_apps.to_string()), |ui| {
+                    let scroll_h = (ui.available_height() - 2.0).max(110.0);
+                    ScrollArea::vertical()
+                        .id_salt("apps_cat_index_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            let all_active = state.selected_app_category.is_none();
+                            let all_resp = theme::console_row_frame(
+                                ui,
+                                all_active,
+                                false,
+                                |ui, primary_fg, dim_fg| {
+                                    let lbl_w = (ui.available_width() - 32.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(lbl_w, 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(lbl_w);
+                                            ui.set_max_width(lbl_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("ALL")
+                                                        .font(FontId::new(
+                                                            10.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(primary_fg)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(26.0, 18.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(26.0);
+                                            ui.set_max_width(26.0);
+                                            ui.label(
+                                                RichText::new(format!("({total_apps})"))
+                                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                                    .color(dim_fg),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                            if all_resp.clicked() {
+                                state.selected_app_category = None;
                             }
-                            if let Some(right) = pair.get(1)
-                                && draw_app_card(&mut cols[1], state, right)
-                            {
-                                selection_changed = true;
+
+                            for cat in &categories_present {
+                                let count = state.catalog.apps_in_category(*cat).len();
+                                let active = state.selected_app_category == Some(*cat);
+                                let resp = theme::console_row_frame(
+                                    ui,
+                                    active,
+                                    false,
+                                    |ui, primary_fg, dim_fg| {
+                                        let lbl_w = (ui.available_width() - 30.0).max(60.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lbl_w, 18.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(lbl_w);
+                                                ui.set_max_width(lbl_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(cat.title())
+                                                            .font(FontId::new(
+                                                                10.0,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(primary_fg),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(24.0, 18.0),
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(24.0);
+                                                ui.set_max_width(24.0);
+                                                ui.label(
+                                                    RichText::new(format!("({count})"))
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(dim_fg),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                if resp.clicked() {
+                                    state.selected_app_category = Some(*cat);
+                                }
                             }
                         });
-                        ui.add_space(6.0);
-                    }
-                } else {
-                    for app in &apps {
-                        if draw_app_card(ui, state, app) {
-                            selection_changed = true;
-                        }
-                        ui.add_space(6.0);
-                    }
-                }
-
-                ui.add_space(10.0);
-            }
-
-            if !any_rendered {
-                theme::card_frame().show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "No applications match the active category, tier, or search query.",
-                        )
-                        .color(TEXT_SECONDARY),
-                    );
                 });
-            }
-        });
+            },
+        );
+
+        // PANE 2: Dense Ranked App Table
+        ui.allocate_ui_with_layout(
+            Vec2::new(table_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let visible_count: usize = grouped_apps.iter().map(|(_, a)| a.len()).sum();
+                let header_tag = format!(
+                    "{visible_count} SHOWN | {}/{} SEL",
+                    state.selected_apps.len(),
+                    state.catalog.apps.len()
+                );
+                theme::console_pane(ui, "APP CATALOG", Some(&header_tag), |ui| {
+                    let show_stack = table_w >= 410.0;
+                    let stack_w = if show_stack { 68.0 } else { 0.0 };
+                    let src_w = 50.0_f32;
+                    let state_w = 58.0_f32;
+
+                    if show_stack {
+                        theme::console_table_header(
+                            ui,
+                            &[
+                                ("SEL", 26.0),
+                                ("#", 22.0),
+                                ("APP", 0.0),
+                                ("STACK", stack_w),
+                                ("SRC", src_w),
+                                ("STATE", state_w),
+                            ],
+                        );
+                    } else {
+                        theme::console_table_header(
+                            ui,
+                            &[
+                                ("SEL", 26.0),
+                                ("#", 22.0),
+                                ("APP", 0.0),
+                                ("SRC", src_w),
+                                ("STATE", state_w),
+                            ],
+                        );
+                    }
+
+                    let scroll_h = (ui.available_height() - 2.0).max(110.0);
+                    ScrollArea::vertical()
+                        .id_salt("apps_console_table_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            if grouped_apps.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "No applications match the active filters.",
+                                        "Ninguna aplicacion coincide con los filtros activos.",
+                                    ))
+                                    .font(FontId::new(10.8, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                                );
+                                return;
+                            }
+
+                            let busy = state.is_busy();
+                            for (cat, apps) in &grouped_apps {
+                                theme::console_section_rule(
+                                    ui,
+                                    cat.title(),
+                                    Some(cat.replaces_label()),
+                                );
+
+                                for app in apps {
+                                    let mut checked = state.is_app_selected(&app.id);
+                                    let focused =
+                                        state.focused_app_id.as_deref() == Some(app.id.as_str());
+                                    let highlighted = state.highlighted_app_id.as_deref()
+                                        == Some(app.id.as_str());
+                                    let (probe_lbl, probe_tone) =
+                                        compact_probe_tag(state.app_probes.get(&app.id));
+
+                                    let mut checkbox_toggled = false;
+                                    let row_resp = theme::console_row_frame(
+                                        ui,
+                                        focused,
+                                        highlighted,
+                                        |ui, primary_fg, dim_fg| {
+                                            // SEL
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(26.0, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(26.0);
+                                                    ui.set_max_width(26.0);
+                                                    if theme::console_checkbox(
+                                                        ui,
+                                                        &mut checked,
+                                                        !busy,
+                                                        focused,
+                                                    )
+                                                    .changed()
+                                                    {
+                                                        checkbox_toggled = true;
+                                                    }
+                                                },
+                                            );
+
+                                            // RANK
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(22.0, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(22.0);
+                                                    ui.set_max_width(22.0);
+                                                    let r_txt = format!("#{}", app.rank);
+                                                    let rt = RichText::new(r_txt)
+                                                        .font(FontId::new(
+                                                            10.0,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(if app.rank <= 1 {
+                                                            primary_fg
+                                                        } else {
+                                                            dim_fg
+                                                        });
+                                                    ui.label(if app.rank <= 1 {
+                                                        rt.strong()
+                                                    } else {
+                                                        rt
+                                                    });
+                                                },
+                                            );
+
+                                            // APP NAME (flex)
+                                            let fixed_right =
+                                                if show_stack { stack_w + 6.0 } else { 0.0 }
+                                                    + src_w
+                                                    + state_w
+                                                    + 12.0;
+                                            let name_w =
+                                                (ui.available_width() - fixed_right).max(60.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(name_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(name_w);
+                                                    ui.set_max_width(name_w);
+                                                    let nt = RichText::new(&app.name)
+                                                        .font(FontId::new(
+                                                            10.8,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(primary_fg);
+                                                    ui.add(
+                                                        egui::Label::new(if focused || checked {
+                                                            nt.strong()
+                                                        } else {
+                                                            nt
+                                                        })
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+
+                                            // STACK
+                                            if show_stack {
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(stack_w, 18.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.set_min_width(stack_w);
+                                                        ui.set_max_width(stack_w);
+                                                        let stack = if app.stack.is_empty() {
+                                                            "Win32"
+                                                        } else {
+                                                            app.stack.as_str()
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(stack)
+                                                                    .font(FontId::new(
+                                                                        9.5,
+                                                                        FontFamily::Monospace,
+                                                                    ))
+                                                                    .color(dim_fg),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            }
+
+                                            // SRC
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(src_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(src_w);
+                                                    ui.set_max_width(src_w);
+                                                    ui.label(
+                                                        RichText::new(compact_app_source(app))
+                                                            .font(FontId::new(
+                                                                9.5,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(dim_fg),
+                                                    );
+                                                },
+                                            );
+
+                                            // STATE
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(state_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_min_width(state_w);
+                                                    ui.set_max_width(state_w);
+                                                    theme::console_tag(
+                                                        ui, probe_lbl, probe_tone, focused,
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+
+                                    if checkbox_toggled {
+                                        state.focused_app_id = Some(app.id.clone());
+                                        state.set_app_selected(&app.id, checked);
+                                        selection_changed = true;
+                                    } else if row_resp.double_clicked() {
+                                        state.focused_app_id = Some(app.id.clone());
+                                        if !busy {
+                                            state.set_app_selected(&app.id, !checked);
+                                            selection_changed = true;
+                                        }
+                                    } else if row_resp.clicked() {
+                                        state.focused_app_id = Some(app.id.clone());
+                                    }
+
+                                    if state.scroll_to_app_id.as_deref() == Some(app.id.as_str()) {
+                                        row_resp.scroll_to_me(Some(Align::Center));
+                                        state.scroll_to_app_id = None;
+                                    }
+                                }
+                            }
+                        });
+                });
+            },
+        );
+
+        // PANE 3: NFO Inspector for focused application
+        ui.allocate_ui_with_layout(
+            Vec2::new(inspector_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let focused_app = state
+                    .focused_app_id
+                    .as_deref()
+                    .and_then(|id| state.catalog.find_app(id).cloned())
+                    .or_else(|| {
+                        first_visible_app_id
+                            .as_deref()
+                            .and_then(|id| state.catalog.find_app(id).cloned())
+                    });
+
+                let tag = focused_app.as_ref().map(|a| a.id.as_str());
+                theme::console_pane(ui, "INSPECTOR", tag, |ui| {
+                    let scroll_h = (ui.available_height() - 2.0).max(110.0);
+                    ScrollArea::vertical()
+                        .id_salt("app_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            let Some(app) = &focused_app else {
+                                ui.label(
+                                    RichText::new("Select an app row to inspect.")
+                                        .font(FontId::new(10.5, FontFamily::Monospace))
+                                        .color(TEXT_MUTED),
+                                );
+                                return;
+                            };
+
+                            draw_app_inspector(ui, state, app, &mut selection_changed);
+                        });
+                });
+            },
+        );
+    });
 
     if selection_changed {
         queue.push(QueuedCmd::new("Updating plan...", state.refresh_plan_cmd()));
     }
 }
 
-fn draw_upgrade_result_panel(ui: &mut Ui, state: &mut GuiState) {
+fn draw_app_inspector(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    app: &AppEntry,
+    selection_changed: &mut bool,
+) {
+    let busy = state.is_busy();
+    let selected = state.is_app_selected(&app.id);
+    let (tier_lbl, tier_tone) = format_tier(app.tier);
+    let (probe_lbl, _) = format_probe(state.app_probes.get(&app.id));
+
+    ui.add(
+        egui::Label::new(
+            RichText::new(&app.name)
+                .font(FontId::new(12.0, FontFamily::Monospace))
+                .color(TEXT_BRIGHT)
+                .strong(),
+        )
+        .wrap(),
+    );
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let btn_lbl = if selected {
+            "SELECTED [X]"
+        } else {
+            "SELECT [ ]"
+        };
+        if theme::console_button(ui, btn_lbl, selected, !busy).clicked() {
+            state.set_app_selected(&app.id, !selected);
+            *selection_changed = true;
+        }
+        theme::console_tag(ui, &format!("#{}", app.rank), Tone::Accent, false);
+        theme::console_tag(ui, tier_lbl, tier_tone, false);
+    });
+
+    ui.add_space(5.0);
+    theme::console_separator(ui);
+    ui.add_space(4.0);
+
+    let author = if app.author.is_empty() {
+        "n/a"
+    } else {
+        app.author.as_str()
+    };
+    let stars = app
+        .github_stars
+        .map(format_stars)
+        .unwrap_or_else(|| "Classic Win32".to_owned());
+    let replaces = app
+        .replaces
+        .as_deref()
+        .unwrap_or(app.category.replaces_label());
+    let stack = if app.stack.is_empty() {
+        "Win32"
+    } else {
+        app.stack.as_str()
+    };
+
+    theme::nfo_kv_line(ui, "AUTHOR", author, 10, false);
+    theme::nfo_kv_line(ui, "STARS", &stars, 10, app.github_stars.is_some());
+    theme::nfo_kv_line(ui, "STACK", stack, 10, false);
+    theme::nfo_kv_line(ui, "LICENSE", &app.license, 10, false);
+    theme::nfo_kv_line(ui, "REPLACES", replaces, 10, false);
+    theme::nfo_kv_line(ui, "HOST", probe_lbl, 10, false);
+
+    ui.add_space(5.0);
+    theme::console_section_rule(ui, "SOURCES", None);
+    ui.add_space(3.0);
+
+    if let Some(wg) = &app.winget {
+        theme::nfo_kv_line(ui, "WINGET", &wg.id, 10, true);
+    }
+    if let Some(gh) = &app.github_release {
+        theme::nfo_kv_line(ui, "GH REPO", &gh.repo, 10, false);
+        theme::nfo_kv_line(ui, "TAG", &gh.tag, 10, false);
+        theme::nfo_kv_line(ui, "ASSET", format_install_kind(gh.install_kind), 10, false);
+        theme::nfo_kv_line(ui, "EXEC", &gh.executable, 10, false);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("SHA-256:")
+                .font(FontId::new(9.5, FontFamily::Monospace))
+                .color(TEXT_MUTED),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(&gh.sha256)
+                    .font(FontId::new(9.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap(),
+        );
+    }
+
+    ui.add_space(5.0);
+    theme::console_section_rule(ui, "DETAILS", None);
+    ui.add_space(3.0);
+    if !app.impact_note.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&app.impact_note)
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(3.0);
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(&app.description)
+                .font(FontId::new(10.0, FontFamily::Monospace))
+                .color(TEXT_SECONDARY),
+        )
+        .wrap(),
+    );
+}
+
+fn draw_upgrade_result_banner(ui: &mut Ui, state: &mut GuiState) {
     if let Some(err) = state.upgrade_error.clone() {
-        theme::banner_frame(Tone::Error).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        theme::console_pane_alert(ui, "UPGRADE ERROR", None, Tone::Error, |ui| {
             ui.horizontal(|ui| {
-                theme::pill_badge(ui, "UPGRADE ERROR", Tone::Error);
-                ui.label(RichText::new(err).size(12.0).color(Tone::Error.fg()));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(Tone::Error.fg()),
+                    )
+                    .wrap(),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::micro_button(ui, "Dismiss", false, true).clicked() {
+                    if theme::micro_button(ui, "DISMISS", false, true).clicked() {
                         state.upgrade_error = None;
                     }
                 });
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         return;
     }
 
@@ -275,195 +754,82 @@ fn draw_upgrade_result_panel(ui: &mut Ui, state: &mut GuiState) {
     } else {
         Tone::Ok
     };
+    let title = if report.dry_run {
+        "UPGRADE DRY-RUN"
+    } else {
+        "MANAGED APP UPGRADES"
+    };
+    let (trust_lbl, _) = format_catalog_trust(&report.catalog_trust);
+    let right_tag = format!("{} INSPECTED | {trust_lbl}", report.items.len());
 
-    theme::banner_frame(tone).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    theme::console_pane_alert(ui, title, Some(&right_tag), tone, |ui| {
         ui.horizontal(|ui| {
-            theme::pill_badge(
-                ui,
-                if report.dry_run {
-                    "UPGRADE DRY-RUN"
-                } else {
-                    "MANAGED APP UPGRADES"
-                },
-                tone,
-            );
-            let (trust_label, trust_tone) = format_catalog_trust(&report.catalog_trust);
-            theme::pill_badge(ui, &trust_label, trust_tone);
-            ui.label(
-                RichText::new(format!("{} app(s) inspected", report.items.len()))
-                    .monospace()
-                    .size(10.8)
-                    .color(TEXT_SECONDARY),
-            );
+            if report.items.is_empty() {
+                ui.label(
+                    RichText::new("No WinDust-managed applications found to upgrade.")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_SECONDARY),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{} managed app(s) evaluated:", report.items.len()))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_PRIMARY),
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::micro_button(ui, "Dismiss", false, true).clicked() {
+                if theme::micro_button(ui, "DISMISS", false, true).clicked() {
                     state.last_upgrade = None;
                 }
             });
         });
 
         for warning in &report.warnings {
-            ui.add_space(3.0);
             ui.label(
-                RichText::new(format!("Warning: {warning}"))
-                    .size(11.2)
+                RichText::new(format!("WARN: {warning}"))
+                    .font(FontId::new(10.0, FontFamily::Monospace))
                     .color(Tone::Warn.fg()),
             );
         }
 
-        if report.items.is_empty() {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("No WinDust-managed applications found to upgrade.")
-                    .size(11.5)
-                    .color(TEXT_SECONDARY),
-            );
-        } else {
-            ui.add_space(6.0);
-            for item in &report.items {
-                let (status_label, status_tone) = format_upgrade_status(&item.status);
-                theme::row_frame(false).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        theme::pill_badge(ui, status_label, status_tone);
-                        ui.label(
-                            RichText::new(&item.app_name)
-                                .size(12.2)
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                        );
-                        theme::pill_badge(ui, &item.provider, Tone::Neutral);
-                        if let (Some(curr), Some(target)) =
-                            (&item.current_version, &item.target_version)
-                        {
-                            ui.label(
-                                RichText::new(format!("{curr} -> {target}"))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                    });
-                    if let UpgradeStatus::Failed(reason) = &item.status {
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(reason).size(11.2).color(Tone::Error.fg()));
-                    }
-                });
-                ui.add_space(3.0);
-            }
-        }
-    });
-    ui.add_space(10.0);
-}
-
-fn category_chip(ui: &mut Ui, label: &str, active: bool, mut on_click: impl FnMut()) {
-    let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
-    let border = if active {
-        theme::BORDER_HIGH
-    } else {
-        BORDER_SUBTLE
-    };
-    let text = if active {
-        theme::INVERT_FG
-    } else {
-        TEXT_SECONDARY
-    };
-    if ui
-        .add(
-            Button::new(RichText::new(label).size(11.0).color(text).strong())
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::ZERO),
-        )
-        .clicked()
-    {
-        on_click();
-    }
-}
-
-/// Renders an executive ranked replacement app card. Returns `true` if toggled.
-fn draw_app_card(ui: &mut Ui, state: &mut GuiState, app: &AppEntry) -> bool {
-    let mut selected = state.is_app_selected(&app.id);
-    let mut toggled = false;
-    let (rank_label, rank_tone) = format_rank_badge(app.rank);
-    let (tier_label, tier_tone) = format_tier(app.tier);
-    let (probe_label, probe_tone) = format_probe(state.app_probes.get(&app.id));
-    let is_highlighted = state.highlighted_app_id.as_deref() == Some(app.id.as_str());
-
-    let card_resp = theme::highlighted_selectable_card_frame(selected, is_highlighted)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            // Row 1: Rank badge + App Name + Author on left; Probe dot + Toggle switch on right.
-            ui.horizontal(|ui| {
-                theme::pill_badge(ui, &rank_label, rank_tone);
+        for item in report.items.iter().take(6) {
+            let (status_lbl, status_tone) = format_upgrade_status(&item.status);
+            ui.horizontal_wrapped(|ui| {
+                theme::console_tag(ui, status_lbl, status_tone, false);
                 ui.label(
-                    RichText::new(&app.name)
-                        .size(13.5)
+                    RichText::new(&item.app_name)
+                        .font(FontId::new(10.5, FontFamily::Monospace))
                         .color(TEXT_PRIMARY)
                         .strong(),
                 );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::toggle_switch(ui, &mut selected, !state.is_busy()).changed() {
-                        state.set_app_selected(&app.id, selected);
-                        toggled = true;
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(probe_label).size(10.8).color(probe_tone.fg()));
-                    theme::status_dot(ui, probe_tone.fg());
-                });
-            });
-
-            // Author line
-            if !app.author.is_empty() {
                 ui.label(
-                    RichText::new(format!("by {}", app.author))
-                        .size(11.0)
+                    RichText::new(format!("[{}]", item.provider))
+                        .font(FontId::new(9.5, FontFamily::Monospace))
                         .color(TEXT_MUTED),
                 );
-            }
-
-            ui.add_space(4.0);
-
-            // Row 2: GitHub Stars (5-point vector star) | Stack pill | Tier pill | Source pill.
-            ui.horizontal_wrapped(|ui| {
-                if let Some(stars) = app.github_stars {
-                    theme::draw_star_icon(ui, GOLD);
+                if let (Some(curr), Some(target)) = (&item.current_version, &item.target_version) {
                     ui.label(
-                        RichText::new(format_stars(stars))
-                            .monospace()
-                            .size(11.0)
-                            .color(GOLD),
+                        RichText::new(format!("{curr} -> {target}"))
+                            .font(FontId::new(9.5, FontFamily::Monospace))
+                            .color(TEXT_SECONDARY),
                     );
-                } else {
-                    theme::pill_badge(ui, "Classic Win32", Tone::Neutral);
                 }
-
-                if !app.stack.is_empty() {
-                    theme::pill_badge(ui, &app.stack, Tone::Neutral);
+                if let UpgradeStatus::Failed(reason) = &item.status {
+                    ui.label(
+                        RichText::new(format!("-- {reason}"))
+                            .font(FontId::new(9.8, FontFamily::Monospace))
+                            .color(Tone::Error.fg()),
+                    );
                 }
-                theme::pill_badge(ui, tier_label, tier_tone);
-                theme::pill_badge(ui, format_app_sources(app), Tone::Neutral);
             });
-
-            ui.add_space(5.0);
-
-            // Row 3: Concise impact note explaining why it outperforms the Windows default.
-            let note = if app.impact_note.is_empty() {
-                app.description.as_str()
-            } else {
-                app.impact_note.as_str()
-            };
-            ui.label(RichText::new(note).size(11.8).color(TEXT_SECONDARY));
-        })
-        .response;
-
-    if state.scroll_to_app_id.as_deref() == Some(app.id.as_str()) {
-        card_resp.scroll_to_me(Some(Align::Center));
-        state.scroll_to_app_id = None;
-    }
-
-    toggled
+        }
+        if report.items.len() > 6 {
+            ui.label(
+                RichText::new(format!("... +{} more app(s)", report.items.len() - 6))
+                    .font(FontId::new(9.5, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            );
+        }
+    });
+    ui.add_space(6.0);
 }

@@ -214,9 +214,34 @@ pub fn run_windows_update_cache_reset_with(
 }
 
 /// Decodes a single streamed output chunk/line from Windows console tools (`DISM`, `SFC`, `netsh`, `winget`),
-/// handling UTF-16 LE NUL bytes emitted by `sfc.exe /scannow` cleanly.
+/// properly decoding UTF-16 LE lines (including non-ASCII accented characters and stray leading NUL bytes
+/// after `\r\0\n\0` splits) emitted by `sfc.exe /scannow`.
 #[must_use]
 pub fn clean_streamed_console_line(raw: &[u8]) -> String {
+    if raw.contains(&0) {
+        // When a byte-oriented splitter splits `\r\0\n\0` on `\r` and `\n`, the next chunk often
+        // begins with the trailing `0x00` high byte from `\n\0`. Strip one leading NUL if needed.
+        let mut slice = raw;
+        if slice.len() >= 3 && slice[0] == 0 && slice[1] != 0 {
+            slice = &slice[1..];
+        }
+        let mut owned: Option<Vec<u8>> = None;
+        if slice.len() % 2 == 1 {
+            let mut padded = slice.to_vec();
+            padded.push(0);
+            owned = Some(padded);
+        }
+        let aligned = owned.as_deref().unwrap_or(slice);
+        let units: Vec<u16> = aligned
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        if let Ok(decoded) = String::from_utf16(&units) {
+            return decoded
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned();
+        }
+    }
     let stripped: Vec<u8> = raw.iter().copied().filter(|&b| b != 0).collect();
     String::from_utf8_lossy(&stripped).trim().to_owned()
 }
@@ -661,5 +686,21 @@ mod tests {
     fn clean_streamed_console_line_handles_utf16_nul_bytes() {
         let utf16_like = b"B\0e\0g\0i\0n\0n\0i\0n\0g\0 \0s\0c\0a\0n\0";
         assert_eq!(clean_streamed_console_line(utf16_like), "Beginning scan");
+
+        // UTF-16 LE with a stray leading 0x00 from previous `\n\0` split and Spanish accented `á`/`ú`.
+        let mut spanish_utf16 = vec![0u8];
+        for unit in "Este proceso tardará algún tiempo.".encode_utf16() {
+            spanish_utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            clean_streamed_console_line(&spanish_utf16),
+            "Este proceso tardará algún tiempo."
+        );
+
+        // Plain UTF-8 line passes through cleanly.
+        assert_eq!(
+            clean_streamed_console_line("Operación completada.\n".as_bytes()),
+            "Operación completada."
+        );
     }
 }

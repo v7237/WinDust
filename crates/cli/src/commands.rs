@@ -143,7 +143,11 @@ impl From<WinOpsError> for CliError {
 impl From<CoreError> for CliError {
     fn from(err: CoreError) -> Self {
         match &err {
-            CoreError::Catalog(_) | CoreError::InvalidPlan(_) | CoreError::InvalidSessionId(_) => {
+            CoreError::Catalog(_) => Self::new(ExitCode::ValidationOrPlanError, err.to_string())
+                .with_hint(
+                    "Verify the profile ID (`safe-debloat`, `stable`, `performance`, `rust-edge`) or your catalog/profile TOML syntax.",
+                ),
+            CoreError::InvalidPlan(_) | CoreError::InvalidSessionId(_) => {
                 Self::new(ExitCode::ValidationOrPlanError, err.to_string())
             }
             CoreError::Tier1NotAllowed(_) => Self::new(
@@ -194,6 +198,22 @@ impl From<CoreError> for CliError {
                 {
                     hints.push(
                         "WUfB Security-Only, Windows Sandbox, and Hyper-V require Windows 11 Pro/Enterprise/Education (WSL2 remains supported on Windows 11 Home).",
+                    );
+                }
+                if report
+                    .blocking_checks()
+                    .iter()
+                    .any(|c| c.id == "disk_space")
+                {
+                    hints.push("Free up disk space on the target drive and retry.");
+                }
+                if report
+                    .blocking_checks()
+                    .iter()
+                    .any(|c| c.id == "winget_availability")
+                {
+                    hints.push(
+                        "Install or repair Microsoft App Installer (WinGet), or remove WinGet-only apps from your profile.",
                     );
                 }
                 let mut cli_err = Self::new(ExitCode::PreflightOrUacBlocked, err.to_string());
@@ -259,7 +279,12 @@ impl From<CoreError> for CliError {
                 ),
             )
             .with_hint("Ensure you are running elevated if reverting HKLM/SCM/IFEO entries."),
-            CoreError::NoActiveSessions | CoreError::SessionNotFound(_) => {
+            CoreError::NoActiveSessions => {
+                Self::new(ExitCode::ValidationOrPlanError, err.to_string()).with_hint(
+                    "Apply a profile first (e.g. `windust apply --profile stable`) or run `windust status` to inspect history.",
+                )
+            }
+            CoreError::SessionNotFound(_) => {
                 Self::new(ExitCode::ValidationOrPlanError, err.to_string())
             }
             CoreError::WinOps(winops_err) => cli_error_from_winops(winops_err),
@@ -406,7 +431,7 @@ pub fn execute_command_with_lang(
         Commands::Rollback(args) => run_rollback(args, lang, backend, paths, out, input),
         Commands::Status(args) => run_status(args, lang, backend, paths, out),
         Commands::Doctor(args) => run_doctor(args, lang, backend, paths, out),
-        Commands::Export(args) => run_export(args, backend, paths, out),
+        Commands::Export(args) => run_export(args, lang, backend, paths, out),
         Commands::Catalog(args) => run_catalog(args, lang, paths, out),
         Commands::Upgrade(args) => run_upgrade(args, lang, backend, paths, out),
         Commands::DriftGuard(args) => run_drift_guard(args, lang, backend, paths, out),
@@ -510,12 +535,19 @@ pub fn run_apply(
         if preview_preflight.has_blocking() {
             return Err(CoreError::PreflightBlocked(Box::new(preview_preflight)).into());
         }
-        let prompt = format!(
-            "Proceed to apply profile '{}' ({} steps)? [y/N]: ",
-            plan.profile_name,
-            plan.steps.len()
-        );
-        if !prompt_yes_no(&prompt, out, input)? {
+        let prompt = match lang {
+            Lang::En => format!(
+                "Proceed to apply profile '{}' ({} steps)? [y/N]: ",
+                plan.profile_name,
+                plan.steps.len()
+            ),
+            Lang::Es => format!(
+                "Continuar aplicando el perfil '{}' ({} pasos)? [s/N]: ",
+                plan.profile_name,
+                plan.steps.len()
+            ),
+        };
+        if !prompt_yes_no_with_lang(&prompt, lang, out, input)? {
             write_line(out, s.cli_apply_cancelled)?;
             return Ok(());
         }
@@ -534,18 +566,35 @@ pub fn run_apply(
     // Post-apply interactive prompt for default apps:
     // NEVER auto-open, NEVER prompt in --dry-run or --non-interactive.
     if !args.non_interactive && !args.dry_run && report.suggests_default_apps {
-        let confirmed = prompt_yes_no(
-            "One or more apps can replace Windows defaults. Open Windows Default Apps settings (ms-settings:defaultapps)? [y/N]: ",
-            out,
-            input,
-        )?;
+        let default_apps_prompt = match lang {
+            Lang::En => {
+                "One or more apps can replace Windows defaults. Open Windows Default Apps settings (ms-settings:defaultapps)? [y/N]: "
+            }
+            Lang::Es => {
+                "Una o mas apps pueden reemplazar las predeterminadas de Windows. Abrir Aplicaciones predeterminadas (ms-settings:defaultapps)? [s/N]: "
+            }
+        };
+        let confirmed = prompt_yes_no_with_lang(default_apps_prompt, lang, out, input)?;
         if confirmed {
             match backend.inspector().open_default_apps_settings() {
-                Ok(()) => write_line(out, "Opened Windows Default Apps settings.")?,
+                Ok(()) => write_line(
+                    out,
+                    match lang {
+                        Lang::En => "Opened Windows Default Apps settings.",
+                        Lang::Es => "Configuracion de Aplicaciones predeterminadas abierta.",
+                    },
+                )?,
                 Err(err) => {
                     write_line(
                         out,
-                        &format!("Warning: could not open Default Apps settings: {err}"),
+                        &match lang {
+                            Lang::En => {
+                                format!("Warning: could not open Default Apps settings: {err}")
+                            }
+                            Lang::Es => format!(
+                                "Advertencia: no se pudo abrir Aplicaciones predeterminadas: {err}"
+                            ),
+                        },
                     )?;
                 }
             }
@@ -571,12 +620,33 @@ pub fn run_rollback(
     if !args.dry_run && !args.yes {
         let preview = engine.rollback(target.clone(), true)?;
         render_rollback_report(&preview, lang, out)?;
-        let prompt = format!(
-            "Proceed to roll back {} session(s) ({} action(s))? [y/N]: ",
-            preview.reverted_sessions.len(),
-            preview.actions.len()
-        );
-        if !prompt_yes_no(&prompt, out, input)? {
+        let requires_admin = preview.reverted_sessions.iter().any(|sid| {
+            engine
+                .journal()
+                .load_session(sid)
+                .is_ok_and(|sess| sess.rollback_requires_admin())
+        });
+        if requires_admin && !backend.inspector().is_elevated().unwrap_or(false) {
+            return Err(
+                CoreError::PreflightBlocked(Box::new(windust_core::uac_blocking_report(
+                    "rollback",
+                )))
+                .into(),
+            );
+        }
+        let prompt = match lang {
+            Lang::En => format!(
+                "Proceed to roll back {} session(s) ({} action(s))? [y/N]: ",
+                preview.reverted_sessions.len(),
+                preview.actions.len()
+            ),
+            Lang::Es => format!(
+                "Continuar revirtiendo {} sesion(es) ({} accion(es))? [s/N]: ",
+                preview.reverted_sessions.len(),
+                preview.actions.len()
+            ),
+        };
+        if !prompt_yes_no_with_lang(&prompt, lang, out, input)? {
             write_line(out, s.cli_rollback_cancelled)?;
             return Ok(());
         }
@@ -658,6 +728,7 @@ pub fn run_doctor(
 
 pub fn run_export(
     args: &ExportArgs,
+    lang: Lang,
     backend: &dyn SystemBackend,
     paths: WinDustPaths,
     out: &mut dyn Write,
@@ -681,9 +752,8 @@ pub fn run_export(
                 write!(out, "{rendered}").map_err(io_err)?;
             } else {
                 save_user_profile(&args.output, &user_profile, &loaded.catalog)?;
-                write_line(
-                    out,
-                    &format!(
+                let msg = match lang {
+                    Lang::En => format!(
                         "Exported profile '{}' ({} apps, {} optimizations, {} tweaks) to {}",
                         user_profile.name,
                         user_profile.apps.len(),
@@ -691,7 +761,16 @@ pub fn run_export(
                         user_profile.tweaks.len(),
                         args.output.display()
                     ),
-                )?;
+                    Lang::Es => format!(
+                        "Perfil '{}' exportado ({} apps, {} optimizaciones, {} ajustes) en {}",
+                        user_profile.name,
+                        user_profile.apps.len(),
+                        user_profile.optimizations.len(),
+                        user_profile.tweaks.len(),
+                        args.output.display()
+                    ),
+                };
+                write_line(out, &msg)?;
             }
         }
         ExportFormat::PowerShell => {
@@ -736,16 +815,23 @@ pub fn run_export(
                     fs::create_dir_all(parent).map_err(io_err)?;
                 }
                 fs::write(&args.output, script.as_bytes()).map_err(io_err)?;
-                write_line(
-                    out,
-                    &format!(
+                let msg = match lang {
+                    Lang::En => format!(
                         "Exported plain auditable PowerShell script for profile '{}' ({} steps, requires_admin={}) to {}",
                         plan.profile_name,
                         plan.steps.len(),
                         plan.requires_admin,
                         args.output.display()
                     ),
-                )?;
+                    Lang::Es => format!(
+                        "Script PowerShell plano y auditable exportado para el perfil '{}' ({} pasos, requiere_admin={}) en {}",
+                        plan.profile_name,
+                        plan.steps.len(),
+                        if plan.requires_admin { "si" } else { "no" },
+                        args.output.display()
+                    ),
+                };
+                write_line(out, &msg)?;
             }
         }
     }
@@ -830,25 +916,53 @@ pub fn run_catalog_sync(
 
     write_line(out, s.header_catalog_sync)?;
     write_line(out, "==================================================")?;
-    write_line(
-        out,
-        &format!("Trust:     {}", format_trust_state(&output.trust)),
-    )?;
-    write_line(
-        out,
-        &format!("Catalog:   {}", output.cached_catalog_path.display()),
-    )?;
-    write_line(
-        out,
-        &format!("Signature: {}", output.cached_signature_path.display()),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Loaded:    {} apps, {} built-in profiles",
-            output.app_count, output.profile_count
-        ),
-    )?;
+    match lang {
+        Lang::En => {
+            write_line(
+                out,
+                &format!("Trust:     {}", format_trust_state(&output.trust)),
+            )?;
+            write_line(
+                out,
+                &format!("Catalog:   {}", output.cached_catalog_path.display()),
+            )?;
+            write_line(
+                out,
+                &format!("Signature: {}", output.cached_signature_path.display()),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Loaded:    {} apps, {} built-in profiles",
+                    output.app_count, output.profile_count
+                ),
+            )?;
+        }
+        Lang::Es => {
+            write_line(
+                out,
+                &format!(
+                    "Confianza: {}",
+                    format_trust_state_lang(&output.trust, lang)
+                ),
+            )?;
+            write_line(
+                out,
+                &format!("Catalogo:  {}", output.cached_catalog_path.display()),
+            )?;
+            write_line(
+                out,
+                &format!("Firma:     {}", output.cached_signature_path.display()),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Cargado:   {} apps, {} perfiles integrados",
+                    output.app_count, output.profile_count
+                ),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -920,7 +1034,7 @@ fn run_drift_guard_install(
 
     write_line(out, s.cli_drift_guard_installed)?;
     write_line(out, "==================================================")?;
-    render_drift_guard_status_fields(&status, Some(config.trigger.as_str()), out)?;
+    render_drift_guard_status_fields(&status, Some(config.trigger.as_str()), lang, out)?;
     Ok(())
 }
 
@@ -943,7 +1057,7 @@ fn run_drift_guard_remove(
 
     write_line(out, s.cli_drift_guard_removed)?;
     write_line(out, "==================================================")?;
-    render_drift_guard_status_fields(&status, None, out)?;
+    render_drift_guard_status_fields(&status, None, lang, out)?;
     Ok(())
 }
 
@@ -966,7 +1080,7 @@ fn run_drift_guard_status(
 
     write_line(out, s.cli_drift_guard_status)?;
     write_line(out, "==================================================")?;
-    render_drift_guard_status_fields(&status, None, out)?;
+    render_drift_guard_status_fields(&status, None, lang, out)?;
     Ok(())
 }
 
@@ -1031,21 +1145,26 @@ pub fn run_maintain(
         let _ = out.flush();
     })?;
     write_line(out, "--------------------------------------------------")?;
-    write_line(
-        out,
-        &format!(
-            "Result: {} (exit_code: {}, reboot_recommended: {})",
-            result.summary,
-            result
-                .exit_code
-                .map_or_else(|| "<none>".to_owned(), |c| c.to_string()),
-            if result.reboot_recommended {
-                s.cli_yes
-            } else {
-                s.cli_no
-            }
+    let exit_str = result
+        .exit_code
+        .map_or_else(|| "<none>".to_owned(), |c| c.to_string());
+    let reboot_str = if result.reboot_recommended {
+        s.cli_yes
+    } else {
+        s.cli_no
+    };
+    let status_tag = if result.succeeded { "[OK]" } else { "[FAILED]" };
+    let result_line = match lang {
+        Lang::En => format!(
+            "Result: {status_tag} {} (exit_code: {exit_str}, reboot_recommended: {reboot_str})",
+            result.summary
         ),
-    )?;
+        Lang::Es => format!(
+            "Resultado: {status_tag} {} (codigo_salida: {exit_str}, reinicio_recomendado: {reboot_str})",
+            result.summary
+        ),
+    };
+    write_line(out, &result_line)?;
     Ok(())
 }
 
@@ -1153,8 +1272,9 @@ pub fn run_unattend_generate(
     Ok(())
 }
 
-fn prompt_yes_no(
+fn prompt_yes_no_with_lang(
     prompt: &str,
+    lang: Lang,
     out: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<bool, CliError> {
@@ -1165,8 +1285,11 @@ fn prompt_yes_no(
     if bytes == 0 {
         return Ok(false);
     }
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(matches!(answer.as_str(), "y" | "yes"))
+    let answer = line.trim().to_lowercase();
+    Ok(match lang {
+        Lang::En => matches!(answer.as_str(), "y" | "yes"),
+        Lang::Es => matches!(answer.as_str(), "y" | "yes" | "s" | "si" | "sí"),
+    })
 }
 
 fn write_json<T: Serialize>(out: &mut dyn Write, value: &T) -> Result<(), CliError> {
@@ -1196,9 +1319,8 @@ fn render_plan_text(
         &format!("{} — {}", s.cli_plan_header, plan.profile_name),
     )?;
     write_line(out, "==================================================")?;
-    write_line(
-        out,
-        &format!(
+    let summary_line = match lang {
+        Lang::En => format!(
             "Apps: {} | {}: {} | Steps: {} | Requires Admin: {} | Tier 1: {} | Suggests Default Apps: {}",
             plan.apps.len(),
             s.header_optimizations,
@@ -1220,7 +1342,30 @@ fn render_plan_text(
                 s.cli_no
             },
         ),
-    )?;
+        Lang::Es => format!(
+            "Apps: {} | {}: {} | Pasos: {} | Requiere Admin: {} | Tier 1: {} | Sugiere Apps Predet.: {}",
+            plan.apps.len(),
+            s.header_optimizations,
+            plan.optimizations.len(),
+            plan.steps.len(),
+            if plan.requires_admin {
+                s.cli_yes
+            } else {
+                s.cli_no
+            },
+            if plan.has_tier1_steps {
+                s.cli_yes
+            } else {
+                s.cli_no
+            },
+            if plan.suggests_default_apps {
+                s.cli_yes
+            } else {
+                s.cli_no
+            },
+        ),
+    };
+    write_line(out, &summary_line)?;
 
     if !plan.warnings.is_empty() {
         write_line(out, &format!("\n{}", s.cli_warnings))?;
@@ -1285,53 +1430,100 @@ fn render_apply_report(
 ) -> Result<(), CliError> {
     let s = i18n::strings(lang);
     if report.dry_run {
-        write_line(
-            out,
-            &format!(
+        let preview_line = match lang {
+            Lang::En => format!(
                 "{} Preview for profile '{}' (0 OS mutations, 0 journal files written)",
                 s.cli_dry_run_tag, report.plan.profile_name
             ),
-        )?;
+            Lang::Es => format!(
+                "{} Vista previa para el perfil '{}' (0 cambios en el SO, 0 archivos de journal escritos)",
+                s.cli_dry_run_tag, report.plan.profile_name
+            ),
+        };
+        write_line(out, &preview_line)?;
         render_plan_text(&report.plan, &report.preflight, lang, out)?;
         return Ok(());
     }
 
-    write_line(
-        out,
-        &format!(
-            "Applied profile '{}' successfully (status: {})",
-            report.plan.profile_name,
-            format_session_status(report.status)
-        ),
-    )?;
-    if let Some(session_id) = &report.session_id {
-        write_line(out, &format!("  Session ID:        {session_id}"))?;
-    }
-    write_line(
-        out,
-        &format!("  Steps executed:    {}", report.steps_executed),
-    )?;
-    write_line(
-        out,
-        &format!("  Journal entries:   {}", report.entries_recorded),
-    )?;
-    if !report.prefetched_apps.is_empty() {
-        write_line(
-            out,
-            &format!(
-                "  Prefetched (SHA-256 verified): {}",
-                report.prefetched_apps.join(", ")
-            ),
-        )?;
-    }
-    if !report.reused_cached_apps.is_empty() {
-        write_line(
-            out,
-            &format!(
-                "  Reused from cache: {}",
-                report.reused_cached_apps.join(", ")
-            ),
-        )?;
+    match lang {
+        Lang::En => {
+            write_line(
+                out,
+                &format!(
+                    "Applied profile '{}' successfully (status: {})",
+                    report.plan.profile_name,
+                    format_session_status(report.status)
+                ),
+            )?;
+            if let Some(session_id) = &report.session_id {
+                write_line(out, &format!("  Session ID:        {session_id}"))?;
+            }
+            write_line(
+                out,
+                &format!("  Steps executed:    {}", report.steps_executed),
+            )?;
+            write_line(
+                out,
+                &format!("  Journal entries:   {}", report.entries_recorded),
+            )?;
+            if !report.prefetched_apps.is_empty() {
+                write_line(
+                    out,
+                    &format!(
+                        "  Prefetched (SHA-256 verified): {}",
+                        report.prefetched_apps.join(", ")
+                    ),
+                )?;
+            }
+            if !report.reused_cached_apps.is_empty() {
+                write_line(
+                    out,
+                    &format!(
+                        "  Reused from cache: {}",
+                        report.reused_cached_apps.join(", ")
+                    ),
+                )?;
+            }
+        }
+        Lang::Es => {
+            write_line(
+                out,
+                &format!(
+                    "Perfil '{}' aplicado correctamente (estado: {})",
+                    report.plan.profile_name,
+                    format_session_status(report.status)
+                ),
+            )?;
+            if let Some(session_id) = &report.session_id {
+                write_line(out, &format!("  ID de sesion:      {session_id}"))?;
+            }
+            write_line(
+                out,
+                &format!("  Pasos ejecutados:  {}", report.steps_executed),
+            )?;
+            write_line(
+                out,
+                &format!("  Entradas journal:  {}", report.entries_recorded),
+            )?;
+            if !report.prefetched_apps.is_empty() {
+                write_line(
+                    out,
+                    &format!(
+                        "  Descargadas (SHA-256 verificado): {}",
+                        report.prefetched_apps.join(", ")
+                    ),
+                )?;
+            }
+            if !report.reused_cached_apps.is_empty() {
+                write_line(
+                    out,
+                    &format!(
+                        "  Reutilizadas de cache: {}",
+                        report.reused_cached_apps.join(", ")
+                    ),
+                )?;
+            }
+        }
     }
     if !report.warnings.is_empty() {
         write_line(out, &format!("  {}", s.cli_warnings))?;
@@ -1353,17 +1545,27 @@ fn render_rollback_report(
     } else {
         String::new()
     };
-    write_line(
-        out,
-        &format!(
+    let summary_line = match lang {
+        Lang::En => format!(
             "{prefix}{} — {} session(s), {} action(s)",
             s.cli_rollback_summary,
             report.reverted_sessions.len(),
             report.actions.len()
         ),
-    )?;
+        Lang::Es => format!(
+            "{prefix}{} — {} sesion(es), {} accion(es)",
+            s.cli_rollback_summary,
+            report.reverted_sessions.len(),
+            report.actions.len()
+        ),
+    };
+    write_line(out, &summary_line)?;
+    let session_label = match lang {
+        Lang::En => "Session",
+        Lang::Es => "Sesion",
+    };
     for sid in &report.reverted_sessions {
-        write_line(out, &format!("  Session: {sid}"))?;
+        write_line(out, &format!("  {session_label}: {sid}"))?;
     }
     for action in &report.actions {
         let skipped = if action.skipped { " [SKIPPED]" } else { "" };
@@ -1373,13 +1575,17 @@ fn render_rollback_report(
         )?;
     }
     if !report.skipped_preexisting.is_empty() {
-        write_line(
-            out,
-            &format!(
+        let preserved_line = match lang {
+            Lang::En => format!(
                 "  Preserved preexisting apps (not uninstalled): {}",
                 report.skipped_preexisting.join(", ")
             ),
-        )?;
+            Lang::Es => format!(
+                "  Apps preexistentes preservadas (no desinstaladas): {}",
+                report.skipped_preexisting.join(", ")
+            ),
+        };
+        write_line(out, &preserved_line)?;
     }
     for w in &report.warnings {
         write_line(out, &format!("  [WARN] {w}"))?;
@@ -1399,30 +1605,68 @@ fn render_status_report(
     let s = i18n::strings(lang);
     write_line(out, s.header_status)?;
     write_line(out, "==================================================")?;
-    write_line(out, &format!("Home:    {}", report.paths.home.display()))?;
-    write_line(out, &format!("Apps:    {}", report.paths.apps.display()))?;
-    write_line(out, &format!("Cache:   {}", report.paths.cache.display()))?;
-    write_line(out, &format!("Journal: {}", report.paths.journal.display()))?;
-    write_line(
-        out,
-        &format!("Catalog: {}", format_trust_state(catalog_trust)),
-    )?;
-    if let Some(reason) = catalog_fallback_reason {
-        write_line(out, &format!("  Note:  {reason}"))?;
+    match lang {
+        Lang::En => {
+            write_line(out, &format!("Home:    {}", report.paths.home.display()))?;
+            write_line(out, &format!("Apps:    {}", report.paths.apps.display()))?;
+            write_line(out, &format!("Cache:   {}", report.paths.cache.display()))?;
+            write_line(out, &format!("Journal: {}", report.paths.journal.display()))?;
+            write_line(
+                out,
+                &format!("Catalog: {}", format_trust_state(catalog_trust)),
+            )?;
+            if let Some(reason) = catalog_fallback_reason {
+                write_line(out, &format!("  Note:  {reason}"))?;
+            }
+            let dg_summary = if !drift_guard.enabled {
+                "Disabled".to_owned()
+            } else if drift_guard.auto_fix {
+                format!("Enabled (Auto-Fix opt-in, task: {})", drift_guard.task_path)
+            } else {
+                format!("Enabled (Notify-Only, task: {})", drift_guard.task_path)
+            };
+            write_line(out, &format!("Guard:   {dg_summary}"))?;
+        }
+        Lang::Es => {
+            write_line(out, &format!("Inicio:   {}", report.paths.home.display()))?;
+            write_line(out, &format!("Apps:     {}", report.paths.apps.display()))?;
+            write_line(out, &format!("Cache:    {}", report.paths.cache.display()))?;
+            write_line(
+                out,
+                &format!("Journal:  {}", report.paths.journal.display()),
+            )?;
+            write_line(
+                out,
+                &format!("Catalogo: {}", format_trust_state_lang(catalog_trust, lang)),
+            )?;
+            if let Some(reason) = catalog_fallback_reason {
+                write_line(out, &format!("  Nota:   {reason}"))?;
+            }
+            let dg_summary = if !drift_guard.enabled {
+                "Desactivado".to_owned()
+            } else if drift_guard.auto_fix {
+                format!(
+                    "Activado (Auto-Reparacion opcional, tarea: {})",
+                    drift_guard.task_path
+                )
+            } else {
+                format!(
+                    "Activado (Solo notificacion, tarea: {})",
+                    drift_guard.task_path
+                )
+            };
+            write_line(out, &format!("Guardia:  {dg_summary}"))?;
+        }
     }
-    let dg_summary = if !drift_guard.enabled {
-        "Disabled".to_owned()
-    } else if drift_guard.auto_fix {
-        format!("Enabled (Auto-Fix opt-in, task: {})", drift_guard.task_path)
-    } else {
-        format!("Enabled (Notify-Only, task: {})", drift_guard.task_path)
-    };
-    write_line(out, &format!("Guard:   {dg_summary}"))?;
 
+    let opt_word = match lang {
+        Lang::En => "optimizations",
+        Lang::Es => "optimizaciones",
+    };
     write_line(
         out,
         &format!(
-            "\n{} ({} optimizations): {}={} | {}={} | {}={} | {}={}",
+            "\n{} ({} {opt_word}): {}={} | {}={} | {}={} | {}={}",
             s.cli_live_state,
             live_state.total,
             s.live_default,
@@ -1449,16 +1693,24 @@ fn render_status_report(
     if report.active_sessions.is_empty() {
         write_line(out, &format!("  {}", s.cli_none))?;
     } else {
+        let entries_word = match lang {
+            Lang::En => "entries",
+            Lang::Es => "entradas",
+        };
+        let parent_word = match lang {
+            Lang::En => "parent",
+            Lang::Es => "padre",
+        };
         for sess in &report.active_sessions {
             let parent = sess
                 .parent_apply_session_id
                 .as_deref()
-                .map(|p| format!(" (parent: {p})"))
+                .map(|p| format!(" ({parent_word}: {p})"))
                 .unwrap_or_default();
             write_line(
                 out,
                 &format!(
-                    "  - [{}] {} | {} | {} | {} entries{}",
+                    "  - [{}] {} | {} | {} | {} {entries_word}{}",
                     format_session_kind(sess.session_kind),
                     sess.id,
                     sess.profile_name,
@@ -1477,12 +1729,12 @@ fn render_status_report(
     if report.managed_apps.is_empty() {
         write_line(out, &format!("  {}", s.cli_none))?;
     } else {
+        let pre_tag = match lang {
+            Lang::En => " [preexisting]",
+            Lang::Es => " [preexistente]",
+        };
         for app in &report.managed_apps {
-            let pre = if app.preexisting {
-                " [preexisting]"
-            } else {
-                ""
-            };
+            let pre = if app.preexisting { pre_tag } else { "" };
             write_line(
                 out,
                 &format!(
@@ -1504,18 +1756,22 @@ fn render_status_report(
             report.history.len()
         ),
     )?;
-    for sess in report.history.iter().rev().take(10) {
-        write_line(
-            out,
-            &format!(
-                "  - [{}] {} | {} | {} | {}",
-                format_session_kind(sess.session_kind),
-                sess.created_at.format("%Y-%m-%d %H:%M UTC"),
-                sess.profile_name,
-                format_session_status(sess.status),
-                sess.id
-            ),
-        )?;
+    if report.history.is_empty() {
+        write_line(out, &format!("  {}", s.cli_none))?;
+    } else {
+        for sess in report.history.iter().rev().take(10) {
+            write_line(
+                out,
+                &format!(
+                    "  - [{}] {} | {} | {} | {}",
+                    format_session_kind(sess.session_kind),
+                    sess.created_at.format("%Y-%m-%d %H:%M UTC"),
+                    sess.profile_name,
+                    format_session_status(sess.status),
+                    sess.id
+                ),
+            )?;
+        }
     }
     Ok(())
 }
@@ -1528,63 +1784,130 @@ fn render_catalog_status(
     let s = i18n::strings(lang);
     write_line(out, s.header_catalog_status)?;
     write_line(out, "==================================================")?;
-    write_line(
-        out,
-        &format!("Trust:     {}", format_trust_state(&status.trust)),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Source:    {}",
-            status
-                .source_path
-                .as_ref()
-                .map_or_else(|| "embedded".to_owned(), |p| p.display().to_string())
-        ),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Cache:     {} ({})",
-            status.cache_catalog_path.display(),
-            if status.cache_catalog_exists {
-                "present"
-            } else {
-                "not cached"
+    match lang {
+        Lang::En => {
+            write_line(
+                out,
+                &format!("Trust:     {}", format_trust_state(&status.trust)),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Source:    {}",
+                    status
+                        .source_path
+                        .as_ref()
+                        .map_or_else(|| "embedded".to_owned(), |p| p.display().to_string())
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Cache:     {} ({})",
+                    status.cache_catalog_path.display(),
+                    if status.cache_catalog_exists {
+                        "present"
+                    } else {
+                        "not cached"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Signature: {} ({})",
+                    status.cache_signature_path.display(),
+                    if status.cache_signature_exists {
+                        "present"
+                    } else {
+                        "not cached"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Contents:  {} apps, {} built-in profiles",
+                    status.app_count, status.profile_count
+                ),
+            )?;
+            if let Some(reason) = &status.fallback_reason {
+                write_line(out, &format!("Fallback:  {reason}"))?;
             }
-        ),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Signature: {} ({})",
-            status.cache_signature_path.display(),
-            if status.cache_signature_exists {
-                "present"
-            } else {
-                "not cached"
+        }
+        Lang::Es => {
+            write_line(
+                out,
+                &format!(
+                    "Confianza: {}",
+                    format_trust_state_lang(&status.trust, lang)
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Origen:    {}",
+                    status
+                        .source_path
+                        .as_ref()
+                        .map_or_else(|| "integrado".to_owned(), |p| p.display().to_string())
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Cache:     {} ({})",
+                    status.cache_catalog_path.display(),
+                    if status.cache_catalog_exists {
+                        "presente"
+                    } else {
+                        "sin cache"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Firma:     {} ({})",
+                    status.cache_signature_path.display(),
+                    if status.cache_signature_exists {
+                        "presente"
+                    } else {
+                        "sin cache"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Contenido: {} apps, {} perfiles integrados",
+                    status.app_count, status.profile_count
+                ),
+            )?;
+            if let Some(reason) = &status.fallback_reason {
+                write_line(out, &format!("Respaldo:  {reason}"))?;
             }
-        ),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Contents:  {} apps, {} built-in profiles",
-            status.app_count, status.profile_count
-        ),
-    )?;
-    if let Some(reason) = &status.fallback_reason {
-        write_line(out, &format!("Fallback:  {reason}"))?;
+        }
     }
     Ok(())
 }
 
 #[must_use]
 pub fn format_trust_state(trust: &CatalogTrustState) -> String {
-    match trust {
-        CatalogTrustState::Embedded => "Embedded (compiled-in)".to_owned(),
-        CatalogTrustState::SignedCache { synced_at, key_id } => format!(
+    format_trust_state_lang(trust, Lang::En)
+}
+
+#[must_use]
+pub fn format_trust_state_lang(trust: &CatalogTrustState, lang: Lang) -> String {
+    match (trust, lang) {
+        (CatalogTrustState::Embedded, Lang::En) => "Embedded (compiled-in)".to_owned(),
+        (CatalogTrustState::Embedded, Lang::Es) => "Integrado (compilado)".to_owned(),
+        (CatalogTrustState::SignedCache { synced_at, key_id }, Lang::En) => format!(
             "SignedCache (key_id: {key_id}, synced_at: {})",
+            synced_at.format("%Y-%m-%d %H:%M UTC")
+        ),
+        (CatalogTrustState::SignedCache { synced_at, key_id }, Lang::Es) => format!(
+            "CacheFirmada (key_id: {key_id}, sincronizado: {})",
             synced_at.format("%Y-%m-%d %H:%M UTC")
         ),
     }
@@ -1596,21 +1919,24 @@ fn render_doctor_report(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let s = i18n::strings(lang);
-    write_line(
-        out,
-        &format!(
+    let header_line = match lang {
+        Lang::En => format!(
             "WinDust {} — checked {} active session(s)",
             s.nav_doctor, report.checked_sessions
         ),
-    )?;
+        Lang::Es => format!(
+            "WinDust {} — {} sesion(es) activa(s) verificada(s)",
+            s.nav_doctor, report.checked_sessions
+        ),
+    };
+    write_line(out, &header_line)?;
     write_line(out, "==================================================")?;
     if report.is_clean() {
         write_line(out, s.cli_doctor_clean)?;
         return Ok(());
     }
-    write_line(
-        out,
-        &format!(
+    let drift_line = match lang {
+        Lang::En => format!(
             "{} ({} item(s), requires Admin to fix: {})",
             s.cli_doctor_drift,
             report.drift_count(),
@@ -1620,7 +1946,18 @@ fn render_doctor_report(
                 s.cli_no
             }
         ),
-    )?;
+        Lang::Es => format!(
+            "{} ({} elemento(s), requiere Admin para reparar: {})",
+            s.cli_doctor_drift,
+            report.drift_count(),
+            if report.requires_admin_to_fix {
+                s.cli_yes
+            } else {
+                s.cli_no
+            }
+        ),
+    };
+    write_line(out, &drift_line)?;
     for item in &report.items {
         write_line(out, &format!("  - {}", describe_drift_item(item)))?;
     }
@@ -1635,13 +1972,17 @@ fn render_doctor_fix_report(
 ) -> Result<(), CliError> {
     let s = i18n::strings(lang);
     if fix.dry_run {
-        write_line(
-            out,
-            &format!(
+        let preview = match lang {
+            Lang::En => format!(
                 "{} Doctor repair preview (0 OS mutations):",
                 s.cli_dry_run_tag
             ),
-        )?;
+            Lang::Es => format!(
+                "{} Vista previa de reparacion de Doctor (0 cambios en el SO):",
+                s.cli_dry_run_tag
+            ),
+        };
+        write_line(out, &preview)?;
         render_doctor_report(&fix.report, lang, out)?;
         return Ok(());
     }
@@ -1649,16 +1990,25 @@ fn render_doctor_fix_report(
         write_line(out, s.cli_doctor_already_clean)?;
         return Ok(());
     }
-    write_line(
-        out,
-        &format!(
+    let repaired_line = match lang {
+        Lang::En => format!(
             "Doctor repaired {} drift item(s) in Repair session {}",
             fix.repaired_count,
             fix.session_id.as_deref().unwrap_or("<none>")
         ),
-    )?;
+        Lang::Es => format!(
+            "Doctor reparo {} elemento(s) con deriva en la sesion de reparacion {}",
+            fix.repaired_count,
+            fix.session_id.as_deref().unwrap_or("<ninguna>")
+        ),
+    };
+    write_line(out, &repaired_line)?;
     if let Some(parent) = &fix.parent_apply_session_id {
-        write_line(out, &format!("  Linked to parent Apply session: {parent}"))?;
+        let parent_line = match lang {
+            Lang::En => format!("  Linked to parent Apply session: {parent}"),
+            Lang::Es => format!("  Vinculada a la sesion Apply padre: {parent}"),
+        };
+        write_line(out, &parent_line)?;
     }
     for w in &fix.warnings {
         write_line(out, &format!("  [WARN] {w}"))?;
@@ -1679,12 +2029,22 @@ fn render_upgrade_report(
     };
     write_line(out, &format!("{prefix}{}", s.header_upgrade))?;
     write_line(out, "==================================================")?;
-    write_line(
-        out,
-        &format!("Catalog: {}", format_trust_state(&report.catalog_trust)),
-    )?;
+    let cat_line = match lang {
+        Lang::En => format!("Catalog: {}", format_trust_state(&report.catalog_trust)),
+        Lang::Es => format!(
+            "Catalogo: {}",
+            format_trust_state_lang(&report.catalog_trust, lang)
+        ),
+    };
+    write_line(out, &cat_line)?;
     if report.items.is_empty() {
-        write_line(out, "  (no WinDust-managed applications found)")?;
+        write_line(
+            out,
+            match lang {
+                Lang::En => "  (no WinDust-managed applications found)",
+                Lang::Es => "  (no se encontraron aplicaciones gestionadas por WinDust)",
+            },
+        )?;
     } else {
         for item in &report.items {
             let (badge, detail) = match &item.status {
@@ -1708,7 +2068,11 @@ fn render_upgrade_report(
                 ),
             )?;
             if let Some(msg) = detail {
-                write_line(out, &format!("    Reason: {msg}"))?;
+                let reason_label = match lang {
+                    Lang::En => "Reason",
+                    Lang::Es => "Motivo",
+                };
+                write_line(out, &format!("    {reason_label}: {msg}"))?;
             }
         }
     }
@@ -1721,40 +2085,79 @@ fn render_upgrade_report(
 fn render_drift_guard_status_fields(
     status: &DriftGuardStatus,
     trigger: Option<&str>,
+    lang: Lang,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
-    write_line(
-        out,
-        &format!(
-            "State:       {}",
-            if status.enabled {
-                "Enabled"
-            } else {
-                "Disabled"
+    match lang {
+        Lang::En => {
+            write_line(
+                out,
+                &format!(
+                    "State:       {}",
+                    if status.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Mode:        {}",
+                    if !status.enabled {
+                        "Inactive"
+                    } else if status.auto_fix {
+                        "Auto-Fix (opt-in; runs `windust doctor --fix --json`)"
+                    } else {
+                        "Notify-Only (diagnostic default; runs `windust doctor --json` with zero OS mutations)"
+                    }
+                ),
+            )?;
+            if let Some(trig) = trigger {
+                write_line(out, &format!("Trigger:     {trig}"))?;
             }
-        ),
-    )?;
-    write_line(
-        out,
-        &format!(
-            "Mode:        {}",
-            if !status.enabled {
-                "Inactive"
-            } else if status.auto_fix {
-                "Auto-Fix (opt-in; runs `windust doctor --fix --json`)"
-            } else {
-                "Notify-Only (diagnostic default; runs `windust doctor --json` with zero OS mutations)"
+            write_line(out, &format!("Task Path:   {}", status.task_path))?;
+            write_line(
+                out,
+                &format!("Report Path: {}", status.last_report_path.display()),
+            )?;
+        }
+        Lang::Es => {
+            write_line(
+                out,
+                &format!(
+                    "Estado:      {}",
+                    if status.enabled {
+                        "Activado"
+                    } else {
+                        "Desactivado"
+                    }
+                ),
+            )?;
+            write_line(
+                out,
+                &format!(
+                    "Modo:        {}",
+                    if !status.enabled {
+                        "Inactivo"
+                    } else if status.auto_fix {
+                        "Auto-Reparacion (opcional; ejecuta `windust doctor --fix --json`)"
+                    } else {
+                        "Solo notificacion (predeterminado; ejecuta `windust doctor --json` sin cambios en el SO)"
+                    }
+                ),
+            )?;
+            if let Some(trig) = trigger {
+                write_line(out, &format!("Disparador:  {trig}"))?;
             }
-        ),
-    )?;
-    if let Some(trig) = trigger {
-        write_line(out, &format!("Trigger:     {trig}"))?;
+            write_line(out, &format!("Tarea:       {}", status.task_path))?;
+            write_line(
+                out,
+                &format!("Reporte:     {}", status.last_report_path.display()),
+            )?;
+        }
     }
-    write_line(out, &format!("Task Path:   {}", status.task_path))?;
-    write_line(
-        out,
-        &format!("Report Path: {}", status.last_report_path.display()),
-    )?;
     Ok(())
 }
 
@@ -2027,7 +2430,8 @@ pub fn describe_drift_item(item: &DriftItem) -> String {
     }
 }
 
-fn format_opt_reg(val: Option<&RegValue>) -> String {
+#[must_use]
+pub fn format_opt_reg(val: Option<&RegValue>) -> String {
     match val {
         None => "<missing>".to_owned(),
         Some(RegValue::Dword(v)) => format!("DWORD({v})"),
@@ -3768,5 +4172,254 @@ mod tests {
         assert!(ps1.contains("powercfg /setactive"));
         assert!(ps1.contains("netsh interface ipv4"));
         assert!(ps1.contains("mpv"));
+    }
+
+    #[test]
+    fn spanish_prompts_accept_si_and_es_output_is_consistently_localized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        let catalog = Catalog::load_embedded().unwrap();
+
+        // 1. Export in Spanish
+        let exported = tmp.path().join("es-profile.toml");
+        let mut export_out = Vec::new();
+        let mut empty_in = Cursor::new(Vec::new());
+        execute_command_with_lang(
+            &Commands::Export(ExportArgs {
+                output: exported.clone(),
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                format: ExportFormat::Toml,
+                catalog: None,
+                allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut export_out,
+            &mut empty_in,
+        )
+        .expect("export es");
+        let export_text = String::from_utf8(export_out).unwrap();
+        assert!(export_text.contains("exportado"));
+
+        // 2. Interactive apply in Spanish accepting "si\n"
+        let profile_path = tmp.path().join("single-opt.toml");
+        save_user_profile(
+            &profile_path,
+            &UserProfileFile {
+                schema_version: windust_catalog::SCHEMA_VERSION,
+                name: "single-opt".to_owned(),
+                base_profile: None,
+                apps: vec![],
+                tweaks: vec![],
+                optimizations: vec!["shell_show_file_extensions".to_owned()],
+                ifeo_taskmgr_app: None,
+            },
+            &catalog,
+        )
+        .unwrap();
+
+        let mut apply_out = Vec::new();
+        let mut si_in = Cursor::new(b"si\n".to_vec());
+        execute_command_with_lang(
+            &Commands::Apply(ApplyArgs {
+                profile: None,
+                profile_file: Some(profile_path),
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
+                non_interactive: false,
+                yes: false,
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut apply_out,
+            &mut si_in,
+        )
+        .expect("spanish interactive apply with 'si' should succeed");
+        let apply_text = String::from_utf8(apply_out).unwrap();
+        assert!(apply_text.contains("[s/N]"));
+        assert!(apply_text.contains("aplicado correctamente"));
+
+        // 3. Interactive rollback in Spanish accepting "s\n"
+        let mut rb_out = Vec::new();
+        let mut s_in = Cursor::new(b"s\n".to_vec());
+        execute_command_with_lang(
+            &Commands::Rollback(RollbackArgs {
+                last: true,
+                session: None,
+                all: false,
+                dry_run: false,
+                yes: false,
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut rb_out,
+            &mut s_in,
+        )
+        .expect("spanish interactive rollback with 's' should succeed");
+        let rb_text = String::from_utf8(rb_out).unwrap();
+        assert!(rb_text.contains("Continuar revirtiendo"));
+        assert!(rb_text.contains("Resumen de reversion"));
+
+        // 4. Status / catalog status / drift-guard / upgrade in Spanish
+        let mut status_out = Vec::new();
+        execute_command_with_lang(
+            &Commands::Status(StatusArgs { json: false }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut status_out,
+            &mut empty_in,
+        )
+        .expect("status es");
+        let status_text = String::from_utf8(status_out).unwrap();
+        assert!(status_text.contains("optimizaciones"));
+        assert!(status_text.contains("Guardia:"));
+        assert!(!status_text.contains("optimizations"));
+
+        let mut cat_out = Vec::new();
+        execute_command_with_lang(
+            &Commands::Catalog(CatalogArgs {
+                command: CatalogCommands::Status(CatalogStatusArgs { json: false }),
+            }),
+            Lang::Es,
+            &backend,
+            paths.clone(),
+            &mut cat_out,
+            &mut empty_in,
+        )
+        .expect("catalog status es");
+        let cat_text = String::from_utf8(cat_out).unwrap();
+        assert!(cat_text.contains("Confianza:"));
+        assert!(cat_text.contains("Contenido:"));
+
+        let mut dg_out = Vec::new();
+        execute_command_with_lang(
+            &Commands::DriftGuard(DriftGuardArgs {
+                command: DriftGuardCommands::Status(DriftGuardStatusArgs { json: false }),
+            }),
+            Lang::Es,
+            &backend,
+            paths,
+            &mut dg_out,
+            &mut empty_in,
+        )
+        .expect("drift-guard status es");
+        let dg_text = String::from_utf8(dg_out).unwrap();
+        assert!(dg_text.contains("Desactivado"));
+    }
+
+    #[test]
+    fn non_admin_interactive_rollback_fails_fast_before_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        let mut out = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+
+        // Apply HKLM profile while elevated
+        execute_command(
+            &Commands::Apply(ApplyArgs {
+                profile: Some("safe-debloat".to_owned()),
+                profile_file: None,
+                catalog: None,
+                dry_run: false,
+                keep_partial: false,
+                skip_restore_point: true,
+                force_pending_reboot: false,
+                allow_tier1: false,
+                power_scheme: None,
+                dns: None,
+                presets: vec![],
+                non_interactive: true,
+                yes: true,
+            }),
+            &backend,
+            paths.clone(),
+            &mut out,
+            &mut input,
+        )
+        .expect("elevated apply should succeed");
+
+        // Drop elevation and run interactive rollback without `--yes`:
+        // MUST fail fast with PreflightOrUacBlocked before prompting `[y/N]`.
+        backend.set_elevated(false);
+        let mut rb_out = Vec::new();
+        let err = execute_command(
+            &Commands::Rollback(RollbackArgs {
+                last: true,
+                session: None,
+                all: false,
+                dry_run: false,
+                yes: false,
+            }),
+            &backend,
+            paths,
+            &mut rb_out,
+            &mut input,
+        )
+        .expect_err("non-admin rollback touching HKLM must fail fast");
+
+        assert_eq!(err.code, ExitCode::PreflightOrUacBlocked);
+        assert!(err.hint.as_deref().unwrap_or("").contains("Administrator"));
+        let rb_text = String::from_utf8(rb_out).unwrap();
+        assert!(!rb_text.contains("[y/N]"));
+    }
+
+    #[test]
+    fn status_empty_history_renders_none_and_cli_sources_contain_zero_emojis() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(&tmp);
+        let backend = MockSystemBackend::new();
+        backend.set_elevated(false);
+        let mut out = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+
+        execute_command(
+            &Commands::Status(StatusArgs { json: false }),
+            &backend,
+            paths,
+            &mut out,
+            &mut input,
+        )
+        .expect("status should succeed");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Journal History (0 total):\n  (none)"));
+
+        // Verify zero emojis in all CLI/TUI source files
+        for rel in [
+            "src/main.rs",
+            "src/cli.rs",
+            "src/commands.rs",
+            "src/tui/mod.rs",
+            "src/tui/app.rs",
+            "src/tui/ui.rs",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let src = fs::read_to_string(&path).expect("read cli source file");
+            assert!(
+                !src.chars().any(|ch| {
+                    let cp = ch as u32;
+                    (0x1F300..=0x1FAFF).contains(&cp)
+                        || (0x2600..=0x27BF).contains(&cp)
+                        || (0xFE00..=0xFE0F).contains(&cp)
+                }),
+                "emoji found in {rel}"
+            );
+        }
     }
 }

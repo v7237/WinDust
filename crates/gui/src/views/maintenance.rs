@@ -1,144 +1,91 @@
 use egui::{
     Align, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
-    Ui,
+    Ui, Vec2,
 };
-use windust_core::{Engine, MaintenanceTaskInfo, i18n};
+use windust_core::{Engine, i18n};
+use windust_winops::MaintenanceTaskId;
 
 use crate::present::tr;
 use crate::state::GuiState;
 use crate::theme::{
-    self, BG_BASE, BORDER_SUBTLE, STATUS_ERR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, BG_BASE, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, TEXT_BRIGHT, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 
-/// Header actions for the 6th view (`Maintenance`).
-///
-/// Strict 0% idle CPU invariant: zero `request_repaint`, zero `Spinner`, zero polling timers.
-pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, _queue: &mut Vec<QueuedCmd>) {
-    let s = i18n::strings(state.lang);
-    if state.maintenance_running.is_some()
-        && theme::danger_button(ui, s.action_cancel, true).clicked()
-    {
-        state.cancel_maintenance();
-    }
-
-    if theme::secondary_button(
-        ui,
-        tr(state.lang, "Clear Log", "Limpiar Log"),
-        !state.maintenance_logs.is_empty(),
-    )
-    .clicked()
-    {
-        state.clear_maintenance_logs();
+/// Exact Windows command preview shown in the Maintenance Console Runner inspector.
+fn command_preview_for(task: MaintenanceTaskId) -> &'static str {
+    match task {
+        MaintenanceTaskId::DismRestoreHealth => "dism.exe /Online /Cleanup-Image /RestoreHealth",
+        MaintenanceTaskId::SfcScanNow => "sfc.exe /scannow",
+        MaintenanceTaskId::NetworkReset => {
+            "ipconfig /flushdns; netsh winsock reset; netsh int ip reset"
+        }
+        MaintenanceTaskId::WindowsUpdateCacheReset => {
+            "stop wuauserv,bits -> rename SoftwareDistribution,catroot2 to .bak.<ts> -> restart"
+        }
+        MaintenanceTaskId::StoreAndWingetRepair => "winget source reset --force; wsreset.exe",
     }
 }
 
-/// Main body for the `Maintenance` view: 5 one-click task cards + monospace dark Live Log Console.
+/// Main body for `[F6] MAINT`: Split-Pane Console Runner.
+/// Left = 5 non-destructive maintenance tools selectable list with exact command preview &
+/// `[DRY-RUN]` `[RUN]` `[CANCEL]`; Right = monochrome terminal output buffer (`$ ...` streaming,
+/// strict 0% idle CPU).
 pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
-    let wide = ui.available_width() >= 760.0;
     let tasks = Engine::maintenance_tasks();
+    let lang = state.lang;
+    let s = i18n::strings(lang);
+    let focused_id = state.focused_maintenance_task;
+    let is_any_running = state.maintenance_running.is_some();
+    let can_start = !state.is_busy() && !is_any_running;
 
-    // Latest result or error banner.
-    if let Some(err) = &state.maintenance_error {
-        theme::banner_frame(Tone::Warn).show(ui, |ui| {
+    // 1. Top Compact Action & Status Bar
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                theme::pill_badge(ui, "MAINTENANCE NOTICE", Tone::Warn);
-                ui.label(RichText::new(err).size(12.0).color(Tone::Warn.fg()));
-            });
-        });
-        ui.add_space(8.0);
-    } else if let Some(res) = &state.last_maintenance_result {
-        let tone = if !res.succeeded {
-            Tone::Error
-        } else if res.reboot_recommended {
-            Tone::Warn
-        } else {
-            Tone::Ok
-        };
-        theme::banner_frame(tone).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                theme::pill_badge(ui, if res.succeeded { "COMPLETED" } else { "FAILED" }, tone);
-                ui.label(
-                    RichText::new(res.task.title())
-                        .size(12.5)
-                        .color(TEXT_PRIMARY)
-                        .strong(),
-                );
-                if let Some(code) = res.exit_code {
-                    theme::pill_badge(ui, &format!("EXIT {code}"), Tone::Neutral);
-                }
-                if res.reboot_recommended {
-                    theme::pill_badge(ui, "REBOOT RECOMMENDED", Tone::Warn);
-                }
-            });
-            ui.add_space(3.0);
-            ui.label(RichText::new(&res.summary).size(11.5).color(TEXT_SECONDARY));
-        });
-        ui.add_space(8.0);
-    }
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-    // Top section: 1-click task cards.
-    theme::section_header(
-        ui,
-        "1-CLICK MAINTENANCE TASKS",
-        Some("All commands run with CREATE_NO_WINDOW and live pipe streaming"),
-    );
-    ui.add_space(6.0);
-
-    if wide {
-        for pair in tasks.chunks(2) {
-            ui.columns(2, |cols| {
-                if let Some(left) = pair.first() {
-                    draw_task_card(&mut cols[0], state, left, queue);
-                }
-                if let Some(right) = pair.get(1) {
-                    draw_task_card(&mut cols[1], state, right, queue);
-                }
-            });
-            ui.add_space(6.0);
-        }
-    } else {
-        for task in &tasks {
-            draw_task_card(ui, state, task, queue);
-            ui.add_space(6.0);
-        }
-    }
-
-    ui.add_space(8.0);
-
-    // Bottom section: Dark monospace Live Log Console (Consolas).
-    theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(i18n::strings(state.lang).header_live_log)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY)
-                    .strong(),
-            );
-            theme::pill_badge(
-                ui,
-                &format!("{} LINE(S)", state.maintenance_logs.len()),
-                if state.maintenance_running.is_some() {
-                    Tone::Accent
+                if let Some(running) = state.maintenance_running {
+                    if theme::console_danger_button(ui, s.action_cancel, true).clicked() {
+                        state.cancel_maintenance();
+                    }
+                    theme::console_tag(
+                        ui,
+                        &format!("RUNNING: {}", running.as_str().to_ascii_uppercase()),
+                        Tone::Accent,
+                        false,
+                    );
                 } else {
-                    Tone::Neutral
-                },
-            );
-            if let Some(running) = state.maintenance_running {
-                theme::pill_badge(ui, &format!("STREAMING: {}", running.as_str()), Tone::Warn);
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::micro_button(ui, "Clear Log", false, !state.maintenance_logs.is_empty())
-                    .clicked()
-                {
-                    state.clear_maintenance_logs();
+                    if theme::console_button(ui, s.action_dry_run, false, can_start).clicked() {
+                        let cmd = state.start_maintenance_cmd(focused_id, true);
+                        queue.push(QueuedCmd::new(
+                            format!("Previewing {}...", focused_id.title()),
+                            cmd,
+                        ));
+                    }
+                    if theme::console_button(ui, s.action_run, true, can_start).clicked() {
+                        let cmd = state.start_maintenance_cmd(focused_id, false);
+                        queue.push(QueuedCmd::new(
+                            format!("Running {}...", focused_id.title()),
+                            cmd,
+                        ));
+                    }
                 }
-                if theme::micro_button(ui, "Copy Log", false, !state.maintenance_logs.is_empty())
+
+                ui.label(
+                    RichText::new("|")
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                );
+
+                let has_logs = !state.maintenance_logs.is_empty();
+                if theme::console_button(ui, tr(lang, "COPY LOG", "COPIAR"), false, has_logs)
                     .clicked()
                 {
                     let combined = state
@@ -152,138 +99,293 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         .join("\n");
                     ui.ctx().copy_text(combined);
                 }
-            });
-        });
-
-        ui.add_space(6.0);
-
-        let console_height = ui.available_height().max(180.0);
-        Frame::new()
-            .fill(BG_BASE)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(console_height);
-                ScrollArea::vertical()
-                    .id_salt("maintenance_live_log_scroll")
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .max_height(console_height)
-                    .show(ui, |ui| {
-                        if state.maintenance_logs.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "Console idle. Run any maintenance task above to stream live stdout/stderr here.",
-                                )
-                                .font(FontId::new(11.2, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                            );
-                        } else {
-                            for entry in &state.maintenance_logs {
-                                let line_color = if entry.is_stderr {
-                                    STATUS_ERR
-                                } else {
-                                    TEXT_PRIMARY
-                                };
-                                let prefix = if entry.is_stderr {
-                                    format!("[{} stderr] ", entry.task.as_str())
-                                } else {
-                                    format!("[{}] ", entry.task.as_str())
-                                };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(
-                                        RichText::new(prefix)
-                                            .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(&entry.line)
-                                            .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .color(line_color),
-                                    );
-                                });
-                            }
-                        }
-                    });
-            });
-    });
-}
-
-fn draw_task_card(
-    ui: &mut Ui,
-    state: &mut GuiState,
-    task: &MaintenanceTaskInfo,
-    queue: &mut Vec<QueuedCmd>,
-) {
-    let is_running = state.maintenance_running == Some(task.id);
-    let is_highlighted = state.highlighted_maintenance_task == Some(task.id);
-    let can_start = !state.is_busy() && state.maintenance_running.is_none();
-
-    let resp = theme::highlighted_selectable_card_frame(is_running, is_highlighted)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&task.title)
-                        .size(13.0)
-                        .color(TEXT_PRIMARY)
-                        .strong(),
-                );
-                if task.requires_admin {
-                    theme::pill_badge(ui, "ADMIN", Tone::Warn);
-                } else {
-                    theme::pill_badge(ui, "STANDARD", Tone::Ok);
-                }
-                if task.reboot_recommended {
-                    theme::pill_badge(ui, "REBOOT", Tone::Warn);
-                }
-                if is_running {
-                    theme::pill_badge(ui, "RUNNING", Tone::Accent);
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(&task.description)
-                    .size(11.5)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(7.0);
-
-            ui.horizontal(|ui| {
-                let s = i18n::strings(state.lang);
-                if is_running {
-                    if theme::danger_button(ui, s.action_cancel, true).clicked() {
-                        state.cancel_maintenance();
-                    }
-                } else {
-                    if theme::primary_button(ui, s.action_run, can_start).clicked() {
-                        let cmd = state.start_maintenance_cmd(task.id, false);
-                        queue.push(QueuedCmd::new(format!("Running {}...", task.title), cmd));
-                    }
-                    if theme::secondary_button(ui, s.action_dry_run, can_start).clicked() {
-                        let cmd = state.start_maintenance_cmd(task.id, true);
-                        queue.push(QueuedCmd::new(format!("Previewing {}...", task.title), cmd));
-                    }
+                if theme::console_button(ui, tr(lang, "CLEAR LOG", "LIMPIAR"), false, has_logs)
+                    .clicked()
+                {
+                    state.clear_maintenance_logs();
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(&task.slug)
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
+                    if let Some(res) = &state.last_maintenance_result {
+                        let tone = if !res.succeeded {
+                            Tone::Error
+                        } else if res.reboot_recommended {
+                            Tone::Warn
+                        } else {
+                            Tone::Ok
+                        };
+                        let code_str = res
+                            .exit_code
+                            .map(|c| format!(" EXIT:{c}"))
+                            .unwrap_or_default();
+                        theme::console_tag(
+                            ui,
+                            &format!("{}{code_str}", if res.succeeded { "OK" } else { "FAILED" }),
+                            tone,
+                            false,
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("CREATE_NO_WINDOW | NON-DESTRUCTIVE")
+                                .font(FontId::new(9.8, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                    }
                 });
             });
-        })
-        .response;
+        });
 
-    if state.scroll_to_maintenance_task == Some(task.id) {
-        resp.scroll_to_me(Some(Align::Center));
-        state.scroll_to_maintenance_task = None;
+    ui.add_space(6.0);
+
+    // Optional error / completion notice banner
+    if let Some(err) = &state.maintenance_error {
+        theme::console_banner(ui, Tone::Warn, "MAINT NOTICE", err);
+        ui.add_space(4.0);
+    } else if let Some(res) = &state.last_maintenance_result {
+        let tone = if !res.succeeded {
+            Tone::Error
+        } else if res.reboot_recommended {
+            Tone::Warn
+        } else {
+            Tone::Ok
+        };
+        let tag = if res.succeeded {
+            if res.reboot_recommended {
+                "DONE (REBOOT REC)"
+            } else {
+                "COMPLETED"
+            }
+        } else {
+            "FAILED"
+        };
+        theme::console_banner(
+            ui,
+            tone,
+            tag,
+            &format!("{}: {}", res.task.title(), res.summary),
+        );
+        ui.add_space(4.0);
     }
+
+    // 2. Split-Pane Console Runner: Left = Tool List + Command Inspector, Right = Monochrome Terminal Output
+    let avail = ui.available_size();
+    let gap = 6.0_f32;
+    let pane_h = avail.y.max(170.0);
+    let left_w = ((avail.x - gap) * 0.43).clamp(275.0, 420.0);
+    let right_w = (avail.x - gap - left_w).max(260.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // LEFT PANE: 5 Tools List + Focused Command Preview
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                theme::console_pane(ui, "MAINTENANCE TOOLS", Some("5 TOOLS"), |ui| {
+                    theme::console_table_header(
+                        ui,
+                        &[("TOOL", 0.0), ("PRIV", 56.0)],
+                    );
+
+                    for task in &tasks {
+                        let focused = state.focused_maintenance_task == task.id;
+                        let is_running = state.maintenance_running == Some(task.id);
+                        let highlighted = state.highlighted_maintenance_task == Some(task.id);
+
+                        let row_resp = theme::console_row_frame(
+                            ui,
+                            focused,
+                            highlighted,
+                            |ui, primary_fg, _dim_fg| {
+                                let name_w = (ui.available_width() - 62.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(name_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(name_w);
+                                        ui.set_max_width(name_w);
+                                        let prefix = if is_running { ">> " } else { "" };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{prefix}{}", task.title))
+                                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                                    .color(primary_fg)
+                                                    .strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(56.0, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(56.0);
+                                        ui.set_max_width(56.0);
+                                        if is_running {
+                                            theme::console_tag(ui, "RUN", Tone::Accent, focused);
+                                        } else if task.requires_admin {
+                                            theme::console_tag(ui, "ADMIN", Tone::Warn, focused);
+                                        } else {
+                                            theme::console_tag(ui, "USER", Tone::Ok, focused);
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        if row_resp.clicked() {
+                            state.focused_maintenance_task = task.id;
+                        }
+                        if state.scroll_to_maintenance_task == Some(task.id) {
+                            state.focused_maintenance_task = task.id;
+                            row_resp.scroll_to_me(Some(Align::Center));
+                            state.scroll_to_maintenance_task = None;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    theme::console_section_rule(ui, "COMMAND PREVIEW", Some(focused_id.as_str()));
+                    ui.add_space(4.0);
+
+                    let scroll_h = (ui.available_height() - 2.0).max(60.0);
+                    ScrollArea::vertical()
+                        .id_salt("maint_cmd_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .show(ui, |ui| {
+                            theme::nfo_kv_line(ui, "TASK", focused_id.title(), 10, true);
+                            theme::nfo_kv_line(
+                                ui,
+                                "PRIVILEGE",
+                                if focused_id.requires_admin() {
+                                    "ADMINISTRATOR"
+                                } else {
+                                    "STANDARD USER"
+                                },
+                                10,
+                                focused_id.requires_admin(),
+                            );
+                            theme::nfo_kv_line(
+                                ui,
+                                "REBOOT",
+                                if focused_id.reboot_recommended() {
+                                    "RECOMMENDED"
+                                } else {
+                                    "NOT REQUIRED"
+                                },
+                                10,
+                                focused_id.reboot_recommended(),
+                            );
+
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(BG_BASE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "$ {}",
+                                                command_preview_for(focused_id)
+                                            ))
+                                            .font(FontId::new(10.0, FontFamily::Monospace))
+                                            .color(TEXT_BRIGHT),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(focused_id.description())
+                                        .font(FontId::new(10.0, FontFamily::Monospace))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            },
+        );
+
+        // RIGHT PANE: Authentic Monochrome Terminal Output Buffer (0% idle CPU)
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, pane_h),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                let tag = if let Some(running) = state.maintenance_running {
+                    format!("STREAMING: {} | {} LINES", running.as_str(), state.maintenance_logs.len())
+                } else {
+                    format!("{} LINE(S) | IDLE", state.maintenance_logs.len())
+                };
+                theme::console_pane(ui, "TERMINAL OUTPUT", Some(&tag), |ui| {
+                    let console_h = (ui.available_height() - 2.0).max(110.0);
+                    Frame::new()
+                        .fill(BG_BASE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(console_h);
+                            ScrollArea::vertical()
+                                .id_salt("maintenance_live_log_scroll")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .max_height(console_h)
+                                .show(ui, |ui| {
+                                    if state.maintenance_logs.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "$ {}  (idle -- select tool and press [DRY-RUN] or [RUN])",
+                                                command_preview_for(focused_id)
+                                            ))
+                                            .font(FontId::new(10.5, FontFamily::Monospace))
+                                            .color(TEXT_MUTED),
+                                        );
+                                    } else {
+                                        for entry in &state.maintenance_logs {
+                                            let line_color = if entry.is_stderr {
+                                                STATUS_ERR
+                                            } else {
+                                                TEXT_PRIMARY
+                                            };
+                                            let prefix = if entry.is_stderr {
+                                                format!("$ [{} ERR] ", entry.task.as_str())
+                                            } else {
+                                                format!("$ [{}] ", entry.task.as_str())
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.label(
+                                                    RichText::new(prefix)
+                                                        .font(FontId::new(
+                                                            10.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&entry.line)
+                                                        .font(FontId::new(
+                                                            10.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(line_color),
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+                });
+            },
+        );
+    });
 }

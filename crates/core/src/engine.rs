@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use windust_catalog::{AppCategory, AppEntry, Catalog, CatalogTrustState, Tier, WinGetSource};
 use windust_winops::{
     InstallProbe, InstalledArtifact, MaintenanceLogEvent, MaintenanceResult, MaintenanceTaskId,
-    OptionalFeatureState, RegValue, RestorePointOutcome, SystemBackend, format_command_line,
+    OptionalFeatureState, RegValue, RestorePointOutcome, SystemBackend, WinOpsError,
+    format_command_line,
     ifeo::{format_ifeo_debugger_value, ifeo_debugger_key},
 };
 
@@ -463,7 +464,8 @@ impl<'a> Engine<'a> {
         let active_sessions: Vec<SessionSummary> =
             active.iter().copied().map(SessionSummary::from).collect();
 
-        // Collect the latest active PackageInstall entry per app ID.
+        // Collect active PackageInstall records per app ID, preserving WinDust-managed ownership
+        // when a later session skips re-installing an app that an earlier active session installed.
         let mut latest_app_record: BTreeMap<String, (String, bool, String)> = BTreeMap::new();
         for session in &active {
             for entry in &session.entries {
@@ -478,10 +480,19 @@ impl<'a> Engine<'a> {
                         || installed_artifact
                             .as_ref()
                             .is_some_and(|a| a.already_present_at_install_time);
-                    latest_app_record.insert(
-                        app_id.clone(),
-                        (provider.clone(), effective_preexisting, session.id.clone()),
-                    );
+                    match latest_app_record.get(app_id) {
+                        Some((_, false, _))
+                            if effective_preexisting && installed_artifact.is_none() =>
+                        {
+                            // Keep the earlier active session's WinDust-managed ownership intact.
+                        }
+                        _ => {
+                            latest_app_record.insert(
+                                app_id.clone(),
+                                (provider.clone(), effective_preexisting, session.id.clone()),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -658,7 +669,11 @@ impl<'a> Engine<'a> {
                     ))
                 })?;
 
-                match prov.probe(app, &self.paths.apps)? {
+                let probe = match prov.probe(app, &self.paths.apps)? {
+                    InstallProbe::NotInstalled => self.probe_app(app),
+                    other => other,
+                };
+                match probe {
                     InstallProbe::Preexisting { executable_path } => {
                         if let Some(dir) = executable_path.as_deref().and_then(|p| p.parent()) {
                             resolved_app_dirs.insert(app.id.clone(), dir.to_path_buf());
@@ -779,7 +794,17 @@ impl<'a> Engine<'a> {
                 desired_running,
                 ..
             } => {
-                let prior = self.backend.services().query_service(service_name)?;
+                let prior = match self.backend.services().query_service(service_name) {
+                    Ok(state) => state,
+                    Err(WinOpsError::ServiceNotFound(_)) => {
+                        session.warnings.push(format!(
+                            "Service '{service_name}' not present on this Windows build; skipped"
+                        ));
+                        self.journal.save_atomic(session)?;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 session.entries.push(JournalEntry::ServiceChange {
                     service: service_name.clone(),
                     prior_start_type: prior.start_type,
@@ -956,15 +981,26 @@ impl<'a> Engine<'a> {
 
             PlanStep::SetPowerScheme { preset } => {
                 let prior_guid = self.backend.power().active_power_scheme()?;
-                let applied_guid = preset.guid().to_owned();
+                let requested_guid = preset.guid().to_owned();
                 session.entries.push(JournalEntry::PowerSchemeChange {
                     prior_guid,
-                    applied_guid: applied_guid.clone(),
+                    applied_guid: requested_guid.clone(),
                     optimization_id: format!("power-{}", preset.as_str()),
                 });
                 self.journal.save_atomic(session)?;
 
-                self.backend.power().set_power_scheme(&applied_guid)?;
+                self.backend.power().set_power_scheme(&requested_guid)?;
+                // `powercfg /duplicatescheme` (used when Ultimate Performance is hidden) activates
+                // a newly generated GUID. Sync the journal's `applied_guid` with the actual active
+                // GUID so `doctor` does not falsely detect drift and duplicate schemes repeatedly.
+                if let Ok(actual_guid) = self.backend.power().active_power_scheme()
+                    && !actual_guid.eq_ignore_ascii_case(&requested_guid)
+                    && let Some(JournalEntry::PowerSchemeChange { applied_guid, .. }) =
+                        session.entries.last_mut()
+                {
+                    *applied_guid = actual_guid;
+                    self.journal.save_atomic(session)?;
+                }
                 Ok(())
             }
 
@@ -1695,5 +1731,223 @@ fn synthetic_app_entry_for_rollback(app_id: &str, artifact: &InstalledArtifact) 
         suggests_default_apps: false,
         autostart: None,
         ifeo: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windust_catalog::{GitHubReleaseSource, InstallKind, SCHEMA_VERSION};
+    use windust_winops::{
+        MockSystemBackend, POWER_SCHEME_BALANCED_GUID, PowerSchemePreset, RegHive, RegistryKeySpec,
+    };
+
+    #[test]
+    fn missing_optional_service_like_fax_skips_with_warning_without_auto_rollback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = WinDustPaths::from_home(tmp.path().join("WinDust"));
+        let catalog = Catalog::load_embedded().expect("embedded catalog");
+        let backend = MockSystemBackend::new();
+        backend.remove_service("Fax");
+
+        let engine = Engine::new(&backend, &catalog, paths);
+        let plan = engine
+            .plan(
+                &PlanSource::Custom {
+                    name: "missing-fax".to_owned(),
+                    apps: Vec::new(),
+                    tweaks: Vec::new(),
+                    optimizations: vec![
+                        "svc_fax_disable".to_owned(),
+                        "privacy_telemetry_basic".to_owned(),
+                    ],
+                    ifeo_taskmgr_app: None,
+                },
+                &PlanOptions {
+                    skip_restore_point: true,
+                    ..PlanOptions::default()
+                },
+            )
+            .expect("build plan");
+
+        let report = engine
+            .apply(&plan, &ApplyOptions::default())
+            .expect("apply must succeed when optional service Fax is absent");
+        assert_eq!(report.status, SessionStatus::Applied);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Fax") && w.contains("not present")),
+            "expected missing service warning, got: {:?}",
+            report.warnings
+        );
+
+        // Subsequent optimization still applied cleanly.
+        let telemetry = backend
+            .registry()
+            .read_value(&RegistryKeySpec {
+                hive: RegHive::Hklm,
+                path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection".to_owned(),
+                name: "AllowTelemetry".to_owned(),
+            })
+            .expect("read AllowTelemetry");
+        assert_eq!(telemetry, Some(RegValue::Dword(1)));
+
+        // Doctor reports clean (0 drift).
+        assert!(engine.doctor().expect("doctor").is_clean());
+    }
+
+    #[test]
+    fn ultimate_performance_duplicated_guid_syncs_journal_and_avoids_false_drift() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = WinDustPaths::from_home(tmp.path().join("WinDust"));
+        let catalog = Catalog::load_embedded().expect("embedded catalog");
+        let backend = MockSystemBackend::new();
+        let duplicated_guid = "11111111-2222-3333-4444-555555555555";
+        backend.set_active_power_scheme(POWER_SCHEME_BALANCED_GUID);
+        backend.set_power_scheme_duplicate_guid(Some(duplicated_guid.to_owned()));
+
+        let engine = Engine::new(&backend, &catalog, paths);
+        let plan = engine
+            .plan(
+                &PlanSource::Custom {
+                    name: "ultimate-dup".to_owned(),
+                    apps: Vec::new(),
+                    tweaks: Vec::new(),
+                    optimizations: Vec::new(),
+                    ifeo_taskmgr_app: None,
+                },
+                &PlanOptions {
+                    skip_restore_point: true,
+                    power_scheme: Some(PowerSchemePreset::UltimatePerformance),
+                    ..PlanOptions::default()
+                },
+            )
+            .expect("plan ultimate power");
+
+        let report = engine
+            .apply(&plan, &ApplyOptions::default())
+            .expect("apply ultimate power");
+        assert_eq!(report.status, SessionStatus::Applied);
+        assert_eq!(
+            backend.power().active_power_scheme().expect("active"),
+            duplicated_guid
+        );
+
+        // Doctor must recognize the duplicated GUID recorded in WAL with zero false drift.
+        assert!(engine.doctor().expect("doctor after apply").is_clean());
+
+        // Rollback restores original Balanced GUID cleanly.
+        engine
+            .rollback(RollbackTarget::Last, false)
+            .expect("rollback power");
+        assert_eq!(
+            backend.power().active_power_scheme().expect("restored"),
+            POWER_SCHEME_BALANCED_GUID
+        );
+    }
+
+    #[test]
+    fn multi_session_reapply_preserves_windust_managed_ownership_for_status_and_upgrade() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = WinDustPaths::from_home(tmp.path().join("WinDust"));
+        let backend = MockSystemBackend::new();
+        let url_v1 = "https://github.com/example/tool/releases/download/v1.0.0/tool.exe".to_owned();
+        let sha_v1 = backend.register_download_bytes(&url_v1, b"tool-v1-bytes".to_vec());
+
+        let mut catalog = Catalog {
+            schema_version: SCHEMA_VERSION,
+            apps: vec![AppEntry {
+                id: "demo-tool".to_owned(),
+                name: "Demo Tool".to_owned(),
+                description: "Portable tool".to_owned(),
+                tier: Tier::Stable,
+                category: AppCategory::HardwareUtility,
+                homepage: "https://github.com/example/tool".to_owned(),
+                license: "MIT".to_owned(),
+                author: "Example".to_owned(),
+                github_repo: Some("example/tool".to_owned()),
+                github_stars: None,
+                stack: "Rust".to_owned(),
+                rank: 1,
+                impact_note: "Fast".to_owned(),
+                replaces: None,
+                winget: None,
+                github_release: Some(GitHubReleaseSource {
+                    repo: "example/tool".to_owned(),
+                    tag: "v1.0.0".to_owned(),
+                    url: url_v1,
+                    sha256: sha_v1,
+                    install_kind: InstallKind::PortableExe,
+                    executable: "tool.exe".to_owned(),
+                }),
+                suggests_default_apps: false,
+                autostart: None,
+                ifeo: None,
+            }],
+            profiles: Vec::new(),
+        };
+
+        let source = PlanSource::Custom {
+            name: "session-test".to_owned(),
+            apps: vec!["demo-tool".to_owned()],
+            tweaks: Vec::new(),
+            optimizations: Vec::new(),
+            ifeo_taskmgr_app: None,
+        };
+        let opts = PlanOptions {
+            skip_restore_point: true,
+            ..PlanOptions::default()
+        };
+
+        // Session 1 installs demo-tool as WinDust-managed (preexisting = false).
+        let engine_v1 = Engine::new(&backend, &catalog, paths.clone());
+        let plan1 = engine_v1.plan(&source, &opts).expect("plan1");
+        engine_v1
+            .apply(&plan1, &ApplyOptions::default())
+            .expect("apply1");
+
+        // Session 2 re-applies a plan containing demo-tool (probes ManagedByWinDust).
+        let plan2 = engine_v1.plan(&source, &opts).expect("plan2");
+        engine_v1
+            .apply(&plan2, &ApplyOptions::default())
+            .expect("apply2");
+
+        // Engine::status must still recognize demo-tool as WinDust-managed (preexisting == false).
+        let status = engine_v1.status().expect("status");
+        let app_status = status
+            .managed_apps
+            .iter()
+            .find(|a| a.app_id == "demo-tool")
+            .expect("demo-tool in managed_apps");
+        assert!(
+            !app_status.preexisting,
+            "re-applying a session must not downgrade a WinDust-installed app to preexisting"
+        );
+
+        // Catalog updates to v2.0.0 -> upgrade dry-run must report WouldUpgrade, NOT SkippedPreexisting!
+        let url_v2 = "https://github.com/example/tool/releases/download/v2.0.0/tool.exe".to_owned();
+        let sha_v2 = backend.register_download_bytes(&url_v2, b"tool-v2-bytes".to_vec());
+        let gh = catalog.apps[0].github_release.as_mut().unwrap();
+        gh.tag = "v2.0.0".to_owned();
+        gh.url = url_v2;
+        gh.sha256 = sha_v2;
+
+        let engine_v2 = Engine::new(&backend, &catalog, paths);
+        let dry_upgrade = engine_v2
+            .upgrade_managed_apps(
+                CatalogTrustState::Embedded,
+                &UpgradeOptions {
+                    dry_run: true,
+                    filter_app_id: None,
+                },
+            )
+            .expect("upgrade dry-run");
+        assert_eq!(dry_upgrade.items.len(), 1);
+        assert_eq!(
+            dry_upgrade.items[0].status,
+            crate::v03_contracts::UpgradeStatus::WouldUpgrade
+        );
     }
 }

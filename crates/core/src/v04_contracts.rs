@@ -66,7 +66,7 @@ impl FromStr for Lang {
         let primary = normalized.split(['-', '_', '.']).next().unwrap_or_default();
         match primary {
             "en" | "english" => Ok(Self::En),
-            "es" | "spanish" | "espanol" => Ok(Self::Es),
+            "es" | "spanish" | "espanol" | "español" => Ok(Self::Es),
             _ => Err(format!(
                 "unsupported language '{s}' (expected 'en' or 'es')"
             )),
@@ -421,6 +421,7 @@ mod tests {
         assert_eq!("es".parse::<Lang>().unwrap(), Lang::Es);
         assert_eq!("es-419".parse::<Lang>().unwrap(), Lang::Es);
         assert_eq!("es_ES.UTF-8".parse::<Lang>().unwrap(), Lang::Es);
+        assert_eq!("español".parse::<Lang>().unwrap(), Lang::Es);
         assert!("fr".parse::<Lang>().is_err());
         assert_eq!(Lang::En.toggle(), Lang::Es);
         assert_eq!(Lang::Es.toggle(), Lang::En);

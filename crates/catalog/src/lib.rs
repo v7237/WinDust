@@ -35,7 +35,8 @@ impl Catalog {
 
     /// Parses and strictly validates a catalog from a TOML string.
     pub fn load_from_str(contents: &str) -> Result<Self, CatalogError> {
-        let catalog: Self = toml::from_str(contents)?;
+        let mut catalog: Self = toml::from_str(contents)?;
+        normalize_catalog_display_strings(&mut catalog);
         validate_catalog(&catalog)?;
         Ok(catalog)
     }
@@ -84,6 +85,16 @@ impl Catalog {
             .copied()
             .filter(|cat| self.apps.iter().any(|app| app.category == *cat))
             .collect()
+    }
+}
+
+/// Normalizes legacy mixed-language display labels in memory without altering signed raw
+/// `catalog.toml` bytes (preserving Ed25519 signature verification against `catalog.toml.sig`).
+fn normalize_catalog_display_strings(catalog: &mut Catalog) {
+    for app in &mut catalog.apps {
+        if app.id == "everything" && app.name == "Everything (1.4 estable)" {
+            app.name = "Everything (1.4 Stable)".to_owned();
+        }
     }
 }
 
@@ -180,7 +191,9 @@ tweaks = []
         let everything = catalog
             .find_app("everything")
             .expect("everything app missing");
-        assert_eq!(everything.name, "Everything (1.4 estable)");
+        // Raw embedded catalog.toml bytes remain untouched to preserve the offline-signed
+        // production Ed25519 signature; load_from_str normalizes the legacy mixed-language label.
+        assert_eq!(everything.name, "Everything (1.4 Stable)");
         assert_eq!(
             everything.winget.as_ref().map(|w| w.id.as_str()),
             Some("voidtools.Everything")

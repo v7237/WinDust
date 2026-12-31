@@ -519,6 +519,7 @@ pub const fn dns_preset_label(preset: DnsPreset, lang: Lang) -> &'static str {
         (DnsPreset::Dhcp, Lang::Es) => STRINGS_ES.dns_dhcp,
         (DnsPreset::CloudflareSecurity, Lang::Es) => "Cloudflare Bloqueo Malware (1.1.1.2)",
         (DnsPreset::Quad9, Lang::Es) => "Quad9 Seguridad (9.9.9.9)",
+        (DnsPreset::Google, Lang::Es) => "Google DNS Publico (8.8.8.8)",
         _ => preset.title(),
     }
 }

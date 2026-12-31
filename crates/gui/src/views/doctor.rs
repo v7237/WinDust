@@ -7,8 +7,7 @@ use crate::present::{
 };
 use crate::state::{GuiState, PendingConfirm};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
@@ -128,7 +127,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                 } else {
                     Tone::Warn
                 };
-                theme::banner_frame(hero_tone).show(ui, |ui| {
+                let hero_resp = theme::banner_frame(hero_tone).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         if report.is_clean() {
@@ -179,8 +178,13 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         }
                     });
                 });
+                theme::paint_double_border_if_alert(ui, hero_resp.response.rect, hero_tone);
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+
+                // Static ARPANET 1977 live audit topology schematic (0% idle CPU).
+                crate::views::schematic::draw_doctor_topology_schematic(ui, state);
+                ui.add_space(10.0);
 
                 // Optional Drift Guard scheduled task card (\WinDust\DriftGuard, notify-only by default).
                 draw_drift_guard_card(ui, state, queue);
@@ -303,20 +307,21 @@ fn draw_drift_guard_card(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Queu
                 DriftGuardTrigger::Both,
             ] {
                 let active = state.drift_guard_trigger == trigger;
-                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
+                let border = if active { theme::BORDER_HIGH } else { BORDER_SUBTLE };
+                let text = if active { theme::INVERT_FG } else { TEXT_SECONDARY };
                 if ui
                     .add_enabled(
                         !busy,
                         Button::new(
                             RichText::new(format_drift_guard_trigger(trigger))
-                                .size(11.2)
-                                .color(text),
+                                .size(11.0)
+                                .color(text)
+                                .strong(),
                         )
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::same(5)),
+                        .corner_radius(CornerRadius::ZERO),
                     )
                     .clicked()
                 {
@@ -381,7 +386,7 @@ fn diff_value_box(ui: &mut Ui, label: &str, value: &str, tone: Tone) {
     Frame::new()
         .fill(BG_BASE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

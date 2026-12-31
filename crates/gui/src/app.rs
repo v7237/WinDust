@@ -12,9 +12,8 @@ use windust_winops::SystemBackend;
 use crate::present::{format_catalog_trust, tr};
 use crate::state::{GuiState, NavTab, PendingConfirm, ProfileIoMode};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SURFACE,
-    BORDER_SUBTLE, HEADER_HEIGHT, RAIL_WIDTH, STATUS_STRIP_HEIGHT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, Tone,
+    self, BG_BASE, BG_HOVER, BG_SURFACE, BORDER_SUBTLE, HEADER_HEIGHT, RAIL_WIDTH,
+    STATUS_STRIP_HEIGHT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::{self, QueuedCmd};
 use crate::worker::{RepaintNotifier, WorkerCmd, WorkerHandle};
@@ -88,30 +87,41 @@ impl WinDustGuiApp {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
-                // Wordmark & version tag + discrete EN | ES language switcher
+                // Wordmark with official WD vector logo (#C6F456 accent) + [EN][ES] switcher
                 let lang = self.state.lang;
                 let s = i18n::strings(lang);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("WinDust")
-                            .size(16.5)
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    theme::pill_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), Tone::Neutral);
-                });
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr(lang, "Windows 11 Optimizer", "Optimizador Windows 11"))
-                            .size(10.8)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(pick_es) = theme::segmented_lang_selector(ui, lang == Lang::Es)
-                        {
-                            self.state
-                                .set_lang(if pick_es { Lang::Es } else { Lang::En });
-                        }
+                    theme::draw_windust_logo(ui, 26.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("WINDUST")
+                                    .size(14.5)
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
+                            theme::pill_badge(
+                                ui,
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                Tone::Neutral,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tr(lang, "WIN11 // WAL", "WIN11 // WAL"))
+                                    .size(9.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(pick_es) =
+                                    theme::segmented_lang_selector(ui, lang == Lang::Es)
+                                {
+                                    self.state
+                                        .set_lang(if pick_es { Lang::Es } else { Lang::En });
+                                }
+                            });
+                        });
                     });
                 });
 
@@ -164,60 +174,17 @@ impl WinDustGuiApp {
                     unattend_invalid.then_some(("ERR".to_owned(), Tone::Error)),
                 );
 
-                // Bottom static telemetry snapshot
+                // Bottom static NFO system information block (0px wireframe)
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     Frame::new()
-                        .fill(BG_ELEVATED)
+                        .fill(BG_BASE)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 9))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::symmetric(9, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let build_text = match (
-                                self.state.system.windows_display_version.as_deref(),
-                                self.state.system.windows_build,
-                            ) {
-                                (Some(ver), Some(b)) if !ver.is_empty() => {
-                                    format!("Win11 {ver} ({b})")
-                                }
-                                (_, Some(b)) => format!("Win11 {b}"),
-                                _ => "Win11 --".to_owned(),
-                            };
-                            ui.label(
-                                RichText::new(build_text)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(TEXT_PRIMARY),
-                            );
-                            if let Some(edition) = &self.state.system.windows_edition {
-                                ui.label(
-                                    RichText::new(edition.display_label())
-                                        .size(10.5)
-                                        .color(TEXT_MUTED),
-                                );
-                            }
-                            ui.add_space(5.0);
-                            ui.horizontal_wrapped(|ui| {
-                                match self.state.system.elevated {
-                                    Some(true) => theme::pill_badge(ui, "ADMIN", Tone::Warn),
-                                    Some(false) => theme::pill_badge(ui, "STANDARD", Tone::Neutral),
-                                    None => theme::pill_badge(ui, "UAC --", Tone::Neutral),
-                                }
-                                if self.state.system.winget_available {
-                                    theme::pill_badge(ui, "WinGet OK", Tone::Ok);
-                                } else {
-                                    theme::pill_badge(ui, "WinGet OFF", Tone::Warn);
-                                }
-                            });
+                            ui.spacing_mut().item_spacing.y = 4.0;
 
-                            ui.add_space(7.0);
-                            theme::hairline_divider(ui);
-                            ui.add_space(7.0);
-
-                            let (trust_label, trust_tone) =
-                                format_catalog_trust(&self.state.catalog_trust);
-                            theme::pill_badge(ui, &trust_label, trust_tone);
-                            ui.add_space(5.0);
                             if theme::micro_button(
                                 ui,
                                 s.action_sync_catalog,
@@ -235,6 +202,59 @@ impl WinDustGuiApp {
                                     WorkerCmd::SyncCatalog,
                                 ));
                             }
+
+                            let (trust_label, _) = format_catalog_trust(&self.state.catalog_trust);
+                            let trust_short = trust_label
+                                .strip_prefix("Catalog: ")
+                                .unwrap_or(&trust_label);
+                            theme::nfo_kv_row(ui, "CAT", trust_short, false);
+
+                            theme::hairline_divider(ui);
+
+                            let winget_val = if self.state.system.winget_available {
+                                "OK"
+                            } else {
+                                "OFF"
+                            };
+                            theme::nfo_kv_row(ui, "WINGET", winget_val, false);
+
+                            let priv_val = match self.state.system.elevated {
+                                Some(true) => "ADMIN",
+                                Some(false) => "USER",
+                                None => "--",
+                            };
+                            theme::nfo_kv_row(
+                                ui,
+                                "PRIV",
+                                priv_val,
+                                self.state.system.elevated == Some(true),
+                            );
+
+                            let build_val = match (
+                                self.state.system.windows_display_version.as_deref(),
+                                self.state.system.windows_build,
+                            ) {
+                                (Some(ver), Some(b)) if !ver.is_empty() => format!("{ver}.{b}"),
+                                (_, Some(b)) => b.to_string(),
+                                _ => "--".to_owned(),
+                            };
+                            theme::nfo_kv_row(ui, "BUILD", &build_val, false);
+
+                            let edition_short = self
+                                .state
+                                .system
+                                .windows_edition
+                                .as_ref()
+                                .map(|e| e.display_label().replace("Windows 11 ", "W11 "))
+                                .unwrap_or_else(|| "W11".to_owned());
+                            theme::nfo_kv_row(ui, "OS", &edition_short, false);
+
+                            ui.label(
+                                RichText::new("-- SYSTEM INFO --")
+                                    .size(9.5)
+                                    .color(TEXT_MUTED)
+                                    .strong(),
+                            );
                         });
                 });
             });
@@ -242,35 +262,35 @@ impl WinDustGuiApp {
 
     fn nav_item(&mut self, ui: &mut Ui, tab: NavTab, badge: Option<(String, Tone)>) {
         let active = self.state.active_tab == tab;
-        let fill = if active { ACCENT_TINT } else { BG_SURFACE };
+        let fill = if active { BG_HOVER } else { BG_SURFACE };
         let stroke = if active {
-            Stroke::new(1.0_f32, ACCENT_BORDER)
+            Stroke::new(1.0_f32, theme::BORDER_HIGH)
         } else {
-            Stroke::NONE
+            Stroke::new(1.0_f32, BORDER_SUBTLE)
         };
         let text_color = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-        let icon_color = if active { ACCENT } else { TEXT_MUTED };
+        let icon_color = if active { TEXT_PRIMARY } else { TEXT_MUTED };
 
         let response = Frame::new()
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(9, 7))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    // 3px vertical accent indicator bar on the active navigation item.
                     let (bar_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(3.0, 15.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
                     if active {
                         ui.painter()
-                            .rect_filled(bar_rect, CornerRadius::same(2), ACCENT);
+                            .rect_filled(bar_rect, CornerRadius::ZERO, theme::INVERT_BG);
                     }
                     theme::draw_nav_icon(ui, tab.icon(), icon_color);
                     ui.label(
                         RichText::new(tab.title_for(self.state.lang))
-                            .size(12.8)
-                            .color(text_color),
+                            .size(11.8)
+                            .color(text_color)
+                            .strong(),
                     );
                     if let Some((count, tone)) = badge {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -285,8 +305,8 @@ impl WinDustGuiApp {
         if response.hovered() && !active {
             ui.painter().rect_stroke(
                 response.rect,
-                CornerRadius::same(6),
-                Stroke::new(1.0_f32, BG_HOVER),
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, theme::BORDER_STRONG),
                 StrokeKind::Inside,
             );
         }
@@ -313,10 +333,13 @@ impl WinDustGuiApp {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(self.state.active_tab.title_for(lang))
-                                .size(15.5)
-                                .color(TEXT_PRIMARY)
-                                .strong(),
+                            RichText::new(format!(
+                                "// {}",
+                                self.state.active_tab.title_for(lang).to_ascii_uppercase()
+                            ))
+                            .size(14.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -396,9 +419,13 @@ impl WinDustGuiApp {
                 ui.horizontal_centered(|ui| {
                     theme::status_dot(ui, self.state.notice.tone.fg());
                     ui.label(
-                        RichText::new(&self.state.notice.message)
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
+                        RichText::new(format!(
+                            "{} {}",
+                            self.state.notice.tone.prefix(),
+                            self.state.notice.message
+                        ))
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -455,7 +482,7 @@ impl WinDustGuiApp {
                         );
                         if *has_tier1_steps {
                             ui.add_space(8.0);
-                            theme::banner_frame(Tone::Warn).show(ui, |ui| {
+                            let t1_resp = theme::banner_frame(Tone::Warn).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     theme::pill_badge(ui, "TIER 1 OPT-IN", Tone::Warn);
@@ -483,6 +510,11 @@ impl WinDustGuiApp {
                                     );
                                 }
                             });
+                            theme::paint_double_border_if_alert(
+                                ui,
+                                t1_resp.response.rect,
+                                Tone::Warn,
+                            );
                         }
                         if !custom_overrides.is_empty() {
                             ui.add_space(8.0);

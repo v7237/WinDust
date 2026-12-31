@@ -28,6 +28,20 @@ pub const INITIAL_WINDOW_SIZE: [f32; 2] = [1080.0, 700.0];
 /// Minimum allowed window size (`760x500`) preventing cramped layouts.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 500.0];
 
+/// Embedded 64x64 RGBA window icon generated from `assets/windust-logo.svg`.
+pub const WINDOW_ICON_SIZE: u32 = 64;
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/windust-icon-64.rgba");
+
+/// Loads the embedded WinDust window icon for `eframe::NativeOptions` without runtime decoding.
+#[must_use]
+pub(crate) fn load_window_icon() -> Arc<egui::IconData> {
+    Arc::new(egui::IconData {
+        rgba: WINDOW_ICON_RGBA.to_vec(),
+        width: WINDOW_ICON_SIZE,
+        height: WINDOW_ICON_SIZE,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RendererChoice {
     #[cfg(feature = "glow")]
@@ -78,6 +92,7 @@ fn select_renderer_from_args() -> RendererChoice {
 fn build_native_options(choice: RendererChoice) -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
         .with_title("WinDust")
+        .with_icon(load_window_icon())
         .with_inner_size(INITIAL_WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE);
 

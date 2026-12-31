@@ -7,8 +7,7 @@ use windust_core::i18n;
 use crate::present::tr;
 use crate::state::{GuiState, UnattendWindustMode};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, BG_BASE, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 
@@ -230,16 +229,16 @@ fn draw_config_form(
                 (UnattendWindustMode::None, s.unattend_source_none),
             ] {
                 let active = state.unattend.windust_mode == mode;
-                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
+                let border = if active { theme::BORDER_HIGH } else { BORDER_SUBTLE };
+                let text = if active { theme::INVERT_FG } else { TEXT_SECONDARY };
                 if ui
                     .add_enabled(
                         enabled,
-                        Button::new(RichText::new(label).size(11.3).color(text))
+                        Button::new(RichText::new(label).size(11.0).color(text).strong())
                             .fill(fill)
                             .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(5)),
+                            .corner_radius(CornerRadius::ZERO),
                     )
                     .clicked()
                     && !active
@@ -379,7 +378,7 @@ fn draw_xml_preview(ui: &mut Ui, state: &GuiState) {
         Frame::new()
             .fill(BG_BASE)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());

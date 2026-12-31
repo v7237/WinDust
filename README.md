@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/windust-logo.svg" alt="WinDust logo" width="48" height="48" />
+</p>
+
 # WinDust
 
 Transactional Windows 11 optimizer, native application curator, and LIFO rollback engine written in Rust.
@@ -7,13 +11,17 @@ Transactional Windows 11 optimizer, native application curator, and LIFO rollbac
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb97a?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-8b949e?style=flat-square)](Cargo.toml)
 
-WinDust applies reversible Windows 11 policies, installs SHA-256-verified native Rust and C/C++ replacement applications, configures Power/DNS/app presets, and generates standalone `autounattend.xml` files. Every mutation runs behind an atomic write-ahead journal (`WAL`) with automatic LIFO rollback, read-only Live State inspection, zero silent startup network traffic, and instant `EN` / `ES` localization across CLI, 4-tab TUI, and 7-view native GUI (`0%` idle CPU).
+WinDust applies reversible Windows 11 policies, installs SHA-256-verified native Rust and C/C++ replacement applications, configures Power/DNS/app presets, and generates standalone `autounattend.xml` files. Every mutation runs behind an atomic write-ahead journal (`WAL`) with automatic LIFO rollback, read-only Live State inspection, zero silent startup network traffic, and instant `EN` / `ES` localization across CLI, 4-tab TUI, and a 7-view monochrome NFO/ARPANET native GUI (`0%` idle CPU).
 
 ![WinDust Optimizations, Live State, and Power/DNS/Cohesion Presets](docs/screenshots/gui-optimizations.png)
 
-| App Replacements & Managed Upgrades | Standalone `autounattend.xml` Builder |
+| Transaction Pipeline (`Plan & Apply`) | App Replacements & Managed Upgrades |
 | :---: | :---: |
-| ![WinDust App Replacements](docs/screenshots/gui-apps.png) | ![WinDust Unattend Builder](docs/screenshots/gui-unattend.png) |
+| ![WinDust Plan & Apply Pipeline](docs/screenshots/gui-plan.png) | ![WinDust App Replacements](docs/screenshots/gui-apps.png) |
+
+| Standalone `autounattend.xml` Builder |
+| :---: |
+| ![WinDust Unattend Builder](docs/screenshots/gui-unattend.png) |
 
 ## Quickstart
 
@@ -113,7 +121,7 @@ WinDust is a 5-crate Rust workspace separating planning and transaction state fr
 | [`crates/winops`](crates/winops) | `SystemBackend` traits and `RealSystemBackend` (Win32 Registry, SCM, IFEO, Task Scheduler, Appx, DISM, Maintenance, Power, DNS, FileBackup, WinGet, GitHub Releases) plus `MockSystemBackend`. |
 | [`crates/core`](crates/core) | Planner, pre-flight checks, prefetch + SHA-256 staging, atomic WAL journal (`tmp` + `sync_all` + `rename`), LIFO rollback engine, Live State, Doctor, Drift Guard, Upgrade, Presets, Unattend Builder, `.ps1` export, and EN/ES i18n. |
 | [`crates/cli`](crates/cli) | `windust.exe`: `clap` CLI (11 subcommands, `--json`, `--lang`) and 4-tab `ratatui` TUI. |
-| [`crates/gui`](crates/gui) | `windust-gui.exe`: `eframe`/`egui` 7-view native dark GUI (`Optimizations`, `App Replacements`, `Plan & Apply`, `Doctor`, `Rollback`, `Maintenance`, `Unattend Builder`), `Ctrl+K` palette, `0%` idle CPU, `glow` default + optional `wgpu`. |
+| [`crates/gui`](crates/gui) | `windust-gui.exe`: `eframe`/`egui` 7-view monochrome NFO/ARPANET GUI (`Optimizations`, `App Replacements`, `Plan & Apply`, `Doctor`, `Rollback`, `Maintenance`, `Unattend Builder`), static pipeline & drift schematics, `Ctrl+K` palette, `0%` idle CPU, `glow` default + optional `wgpu`. |
 
 Runtime state is stored under `%LOCALAPPDATA%\WinDust\` (`apps/`, `bin/`, `cache/`, `journal/`, `journal/backups/`), overridable via `WINDUST_HOME`.
 

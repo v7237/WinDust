@@ -16,8 +16,8 @@ use crate::present::{
 };
 use crate::state::{GuiState, OptLiveStateFilter, OptSafetyFilter, ProfileIoMode};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, ACCENT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
@@ -87,13 +87,17 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                 for (col, (id, label, opt_count, app_count)) in cols.iter_mut().zip(profiles) {
                     let active = state.active_preset_id.as_deref() == Some(id.as_str());
                     let fill = if active { BG_HOVER } else { BG_ELEVATED };
-                    let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
+                    let border = if active {
+                        theme::BORDER_HIGH
+                    } else {
+                        BORDER_SUBTLE
+                    };
 
                     let resp = Frame::new()
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(11, 9))
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(col, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -202,16 +206,28 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         OptSafetyFilter::OptIn,
                     ] {
                         let active = state.opt_safety_filter == filter;
-                        let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                        let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                        let text = if active { ACCENT } else { TEXT_SECONDARY };
+                        let fill = if active {
+                            theme::INVERT_BG
+                        } else {
+                            BG_SURFACE
+                        };
+                        let border = if active {
+                            theme::BORDER_HIGH
+                        } else {
+                            BORDER_SUBTLE
+                        };
+                        let text = if active {
+                            theme::INVERT_FG
+                        } else {
+                            TEXT_SECONDARY
+                        };
                         let label = filter.label_for(state.lang);
                         if ui
                             .add(
-                                Button::new(RichText::new(label).size(11.5).color(text))
+                                Button::new(RichText::new(label).size(11.0).color(text).strong())
                                     .fill(fill)
                                     .stroke(Stroke::new(1.0_f32, border))
-                                    .corner_radius(CornerRadius::same(5)),
+                                    .corner_radius(CornerRadius::ZERO),
                             )
                             .clicked()
                         {
@@ -228,22 +244,7 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                     for live_filter in OptLiveStateFilter::ALL {
                         let active = state.opt_live_state_filter == *live_filter;
                         let (fill, border, text) = if active {
-                            match live_filter {
-                                OptLiveStateFilter::Drifted => (
-                                    Tone::Error.bg(),
-                                    Tone::Error.border(),
-                                    Tone::Error.fg(),
-                                ),
-                                OptLiveStateFilter::Custom => (
-                                    Tone::Warn.bg(),
-                                    Tone::Warn.border(),
-                                    Tone::Warn.fg(),
-                                ),
-                                OptLiveStateFilter::WinDust => {
-                                    (Tone::Ok.bg(), Tone::Ok.border(), Tone::Ok.fg())
-                                }
-                                OptLiveStateFilter::All => (ACCENT_TINT, ACCENT_BORDER, ACCENT),
-                            }
+                            (theme::INVERT_BG, theme::BORDER_HIGH, theme::INVERT_FG)
                         } else {
                             (BG_SURFACE, BORDER_SUBTLE, TEXT_SECONDARY)
                         };
@@ -265,10 +266,12 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                         };
                         if ui
                             .add(
-                                Button::new(RichText::new(chip_label).size(11.5).color(text))
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0_f32, border))
-                                    .corner_radius(CornerRadius::same(5)),
+                                Button::new(
+                                    RichText::new(chip_label).size(11.0).color(text).strong(),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::ZERO),
                             )
                             .clicked()
                         {
@@ -279,11 +282,11 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(
                             TextEdit::singleline(&mut state.opt_search_query)
-                                .desired_width(220.0)
+                                .desired_width(185.0)
                                 .hint_text(tr(
                                     state.lang,
-                                    "Search optimizations, keys, services...",
-                                    "Buscar optimizaciones, claves, servicios...",
+                                    "Filter keys, services...",
+                                    "Filtrar claves, servicios...",
                                 )),
                         );
                     });
@@ -557,19 +560,32 @@ fn draw_ecosystem_controls(ui: &mut Ui, state: &mut GuiState, selection_changed:
                 Some(PowerSchemePreset::UltimatePerformance),
             ] {
                 let active = state.selected_power_scheme == option;
-                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let fill = if active {
+                    theme::INVERT_BG
+                } else {
+                    BG_SURFACE
+                };
+                let border = if active {
+                    theme::BORDER_HIGH
+                } else {
+                    BORDER_SUBTLE
+                };
+                let text = if active {
+                    theme::INVERT_FG
+                } else {
+                    TEXT_SECONDARY
+                };
                 let btn = ui.add_enabled(
                     enabled,
                     Button::new(
                         RichText::new(format_power_scheme(option, lang))
-                            .size(11.3)
-                            .color(text),
+                            .size(11.0)
+                            .color(text)
+                            .strong(),
                     )
                     .fill(fill)
                     .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(5)),
+                    .corner_radius(CornerRadius::ZERO),
                 );
                 if btn.clicked() && !active {
                     state.set_power_scheme(option);
@@ -621,19 +637,32 @@ fn draw_ecosystem_controls(ui: &mut Ui, state: &mut GuiState, selection_changed:
                 Some(DnsPreset::Dhcp),
             ] {
                 let active = state.selected_dns_preset == option;
-                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let fill = if active {
+                    theme::INVERT_BG
+                } else {
+                    BG_SURFACE
+                };
+                let border = if active {
+                    theme::BORDER_HIGH
+                } else {
+                    BORDER_SUBTLE
+                };
+                let text = if active {
+                    theme::INVERT_FG
+                } else {
+                    TEXT_SECONDARY
+                };
                 let btn = ui.add_enabled(
                     enabled,
                     Button::new(
                         RichText::new(format_dns_preset(option, lang))
-                            .size(11.3)
-                            .color(text),
+                            .size(11.0)
+                            .color(text)
+                            .strong(),
                     )
                     .fill(fill)
                     .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(5)),
+                    .corner_radius(CornerRadius::ZERO),
                 );
                 if btn.clicked() && !active {
                     state.set_dns_preset(option);
@@ -944,7 +973,7 @@ fn draw_category_accordion(
                                     Frame::new()
                                         .fill(theme::BG_BASE)
                                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::same(5))
+                                        .corner_radius(CornerRadius::ZERO)
                                         .inner_margin(Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());

@@ -50,6 +50,10 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let mut options_changed = false;
     let wide = ui.available_width() >= 720.0;
 
+    // Static ARPANET 1977 logical transaction pipeline schematic (0% idle CPU).
+    crate::views::schematic::draw_plan_pipeline_schematic(ui, state);
+    ui.add_space(10.0);
+
     // Post-apply result banner at the top when present.
     if let Some(report) = state.last_apply.clone() {
         let banner_tone = if !report.warnings.is_empty() {

@@ -9,44 +9,69 @@ use egui::{
 };
 use windust_winops::OptimizationCategory;
 
-// Deep layered Zed / Linear / Raycast dark palette.
-pub const BG_BASE: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-pub const BG_SURFACE: Color32 = Color32::from_rgb(0x11, 0x14, 0x1B);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x16, 0x1A, 0x23);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x1D, 0x22, 0x2E);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x2C, 0x3B);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x36, 0x40, 0x56);
+// ============================================================================
+// Pure Monochrome ACiD NFO / ARPANET 1977 Palette
+// ============================================================================
+// Strict visual contract:
+// - Zero chromatic hues across all UI surfaces, borders, text, icons, and diagrams.
+// - The ONLY chromatic pixel in the application is `LOGO_ACCENT_LIME` (#C6F456)
+//   inside the geometric WinDust `WD` logo painted by `draw_windust_logo`.
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xED, 0xF5);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x93, 0x9C, 0xAE);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x61, 0x6A, 0x7B);
+pub const BG_BASE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(0x09, 0x09, 0x09);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+pub const BG_HOVER: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1C);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x74, 0x74, 0x74);
+pub const BORDER_HIGH: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x5E, 0x81, 0xF4);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x74, 0x94, 0xFA);
-pub const ACCENT_FILL: Color32 = Color32::from_rgba_premultiplied(14, 19, 35, 255);
-// Premultiplied equivalent of rgba(94, 129, 244, 0.14) for active pills/selections.
-pub const ACCENT_TINT: Color32 = Color32::from_rgba_premultiplied(13, 18, 34, 36);
-pub const ACCENT_BORDER: Color32 = Color32::from_rgb(0x3B, 0x53, 0x9C);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA4, 0xA4, 0xA4);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x68, 0x68, 0x68);
 
-pub const GOLD: Color32 = Color32::from_rgb(0xE6, 0xB4, 0x4C);
+pub const INVERT_BG: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub const INVERT_FG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 
-pub const STATUS_OK: Color32 = Color32::from_rgb(0x3F, 0xB9, 0x7A);
-pub const STATUS_OK_BG: Color32 = Color32::from_rgb(0x11, 0x26, 0x1D);
-pub const STATUS_OK_BORDER: Color32 = Color32::from_rgb(0x21, 0x54, 0x3A);
+// Strictly monochrome semantic aliases kept for clean view imports.
+pub const ACCENT: Color32 = Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub const GOLD: Color32 = Color32::from_rgb(0xD4, 0xD4, 0xD4);
+pub const STATUS_OK_BORDER: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
+pub const STATUS_WARN_BORDER: Color32 = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+pub const STATUS_ERR: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
-pub const STATUS_WARN: Color32 = Color32::from_rgb(0xDF, 0xA0, 0x3A);
-pub const STATUS_WARN_BG: Color32 = Color32::from_rgb(0x29, 0x20, 0x12);
-pub const STATUS_WARN_BORDER: Color32 = Color32::from_rgb(0x61, 0x46, 0x1C);
+/// The ONLY permitted chromatic constant in `windust-gui`: strictly isolated to the
+/// `#C6F456` square inside the geometric `WD` logo painted by [`draw_windust_logo`].
+pub const LOGO_ACCENT_LIME: Color32 = Color32::from_rgb(0xC6, 0xF4, 0x56);
+pub const LOGO_BG_OBSIDIAN: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
+pub const LOGO_FG_WHITE: Color32 = Color32::from_rgb(0xF3, 0xF5, 0xF9);
 
-pub const STATUS_ERR: Color32 = Color32::from_rgb(0xE5, 0x60, 0x60);
-pub const STATUS_ERR_BG: Color32 = Color32::from_rgb(0x2C, 0x15, 0x18);
-pub const STATUS_ERR_BORDER: Color32 = Color32::from_rgb(0x69, 0x29, 0x2E);
-
-pub const RAIL_WIDTH: f32 = 224.0;
+pub const RAIL_WIDTH: f32 = 228.0;
 pub const HEADER_HEIGHT: f32 = 64.0;
-pub const STATUS_STRIP_HEIGHT: f32 = 30.0;
+pub const STATUS_STRIP_HEIGHT: f32 = 28.0;
 
-/// Semantic tone for badges, dots, metric tiles, and alert banners.
+/// All non-logo UI palette colors exported for mechanical monochrome invariance tests.
+#[cfg(test)]
+pub const ALL_UI_PALETTE_COLORS: &[Color32] = &[
+    BG_BASE,
+    BG_SURFACE,
+    BG_ELEVATED,
+    BG_HOVER,
+    BORDER_SUBTLE,
+    BORDER_STRONG,
+    BORDER_HIGH,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    TEXT_MUTED,
+    INVERT_BG,
+    INVERT_FG,
+    ACCENT,
+    GOLD,
+    STATUS_OK_BORDER,
+    STATUS_WARN_BORDER,
+    STATUS_ERR,
+];
+
+/// Semantic contrast tone rendered via pure monochrome inversion, borders, and ASCII prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Neutral,
@@ -57,37 +82,32 @@ pub enum Tone {
 }
 
 impl Tone {
+    /// High-contrast monochrome foreground safe on dark backgrounds (`BG_BASE` / `BG_ELEVATED`).
     #[must_use]
     pub const fn fg(self) -> Color32 {
         match self {
             Self::Neutral => TEXT_SECONDARY,
-            Self::Accent => ACCENT,
-            Self::Ok => STATUS_OK,
-            Self::Warn => STATUS_WARN,
-            Self::Error => STATUS_ERR,
+            Self::Accent | Self::Ok | Self::Warn => TEXT_PRIMARY,
+            Self::Error => Color32::WHITE,
         }
     }
 
+    /// ASCII bracket prefix conveying semantic state cleanly without color.
     #[must_use]
-    pub const fn bg(self) -> Color32 {
+    pub const fn prefix(self) -> &'static str {
         match self {
-            Self::Neutral => BG_ELEVATED,
-            Self::Accent => ACCENT_TINT,
-            Self::Ok => STATUS_OK_BG,
-            Self::Warn => STATUS_WARN_BG,
-            Self::Error => STATUS_ERR_BG,
+            Self::Neutral => "[--]",
+            Self::Accent => "[>>]",
+            Self::Ok => "[OK]",
+            Self::Warn => "[WARN]",
+            Self::Error => "[ERR]",
         }
     }
 
+    /// Returns `true` when banners of this tone should render an NFO double-line border.
     #[must_use]
-    pub const fn border(self) -> Color32 {
-        match self {
-            Self::Neutral => BORDER_SUBTLE,
-            Self::Accent => ACCENT_BORDER,
-            Self::Ok => STATUS_OK_BORDER,
-            Self::Warn => STATUS_WARN_BORDER,
-            Self::Error => STATUS_ERR_BORDER,
-        }
+    pub const fn uses_double_border(self) -> bool {
+        matches!(self, Self::Warn | Self::Error)
     }
 }
 
@@ -103,97 +123,93 @@ pub enum NavIcon {
     UnattendBuilder,
 }
 
-/// Loads native Windows Segoe UI and Consolas fonts when present, falling back to egui defaults.
+/// Loads native Windows monospace fonts (`CascadiaMono.ttf` preferred, `consola.ttf` fallback)
+/// for BOTH `FontFamily::Monospace` and `FontFamily::Proportional` (100% monospace NFO grid,
+/// zero extra binary weight).
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let mut changed = false;
+    let candidates = [
+        ("cascadia_mono", r"C:\Windows\Fonts\CascadiaMono.ttf"),
+        ("consolas", r"C:\Windows\Fonts\consola.ttf"),
+        ("lucida_console", r"C:\Windows\Fonts\lucon.ttf"),
+    ];
 
-    let segoe_path = Path::new(r"C:\Windows\Fonts\segoeui.ttf");
-    if let Ok(bytes) = fs::read(segoe_path) {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-            family.insert(0, "segoe_ui".to_owned());
+    let mut loaded_name: Option<String> = None;
+    for (name, path) in candidates {
+        if let Ok(bytes) = fs::read(Path::new(path)) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            loaded_name = Some(name.to_owned());
+            break;
         }
-        changed = true;
     }
 
-    let consola_path = Path::new(r"C:\Windows\Fonts\consola.ttf");
-    if let Ok(bytes) = fs::read(consola_path) {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-            family.insert(0, "consolas".to_owned());
+    if let Some(name) = loaded_name {
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.insert(0, name.clone());
         }
-        changed = true;
-    }
-
-    if changed {
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            prop.insert(0, name);
+        }
         ctx.set_fonts(fonts);
     }
 }
 
-/// Applies the native fonts and layered Zed/Linear dark visual theme once during startup.
+/// Applies the 100% monochrome ACiD NFO / ARPANET 1977 theme once during startup.
 pub fn apply_dark_theme(ctx: &egui::Context) {
     configure_fonts(ctx);
 
     let mut visuals = Visuals::dark();
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_BASE;
-    visuals.window_fill = BG_ELEVATED;
+    visuals.window_fill = BG_SURFACE;
     visuals.extreme_bg_color = BG_BASE;
     visuals.faint_bg_color = BG_SURFACE;
-    visuals.code_bg_color = BG_SURFACE;
-    visuals.hyperlink_color = ACCENT;
-    visuals.warn_fg_color = STATUS_WARN;
-    visuals.error_fg_color = STATUS_ERR;
+    visuals.code_bg_color = BG_BASE;
+    visuals.hyperlink_color = TEXT_PRIMARY;
+    visuals.warn_fg_color = TEXT_PRIMARY;
+    visuals.error_fg_color = Color32::WHITE;
 
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.menu_corner_radius = CornerRadius::same(6);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 10],
-        blur: 28,
-        spread: 0,
-        color: Color32::from_black_alpha(140),
-    };
+    visuals.window_corner_radius = CornerRadius::ZERO;
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_HIGH);
+    visuals.window_shadow = egui::epaint::Shadow::NONE;
+    visuals.popup_shadow = egui::epaint::Shadow::NONE;
 
-    visuals.selection.bg_fill = ACCENT_TINT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.selection.bg_fill = INVERT_BG;
+    visuals.selection.stroke = Stroke::new(1.0_f32, INVERT_FG);
 
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
 
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HIGH);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
     visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = ACCENT_FILL;
-    visuals.widgets.active.weak_bg_fill = ACCENT_FILL;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = INVERT_BG;
+    visuals.widgets.active.weak_bg_fill = INVERT_BG;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BORDER_HIGH);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INVERT_FG);
+    visuals.widgets.active.corner_radius = CornerRadius::ZERO;
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = BG_HOVER;
     visuals.widgets.open.weak_bg_fill = BG_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER_HIGH);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = CornerRadius::ZERO;
 
     let mut style = Style {
         visuals,
@@ -201,49 +217,159 @@ pub fn apply_dark_theme(ctx: &egui::Context) {
     };
 
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.interact_size.y = 24.0;
     style.spacing.indent = 16.0;
     style.spacing.scroll.bar_width = 6.0;
 
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(16.0, FontFamily::Proportional),
-    );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
-    style.text_styles.insert(
-        TextStyle::Button,
-        FontId::new(12.5, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Small,
-        FontId::new(11.0, FontFamily::Proportional),
-    );
+        .insert(TextStyle::Heading, FontId::new(14.5, FontFamily::Monospace));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(12.0, FontFamily::Monospace));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::new(11.5, FontFamily::Monospace));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::new(10.5, FontFamily::Monospace));
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(11.5, FontFamily::Monospace),
+        FontId::new(11.0, FontFamily::Monospace),
     );
 
     ctx.set_style(style);
 }
 
-/// Elevated dark card container with crisp `1px` border.
+/// Paints the official geometric WinDust `WD` logo (chamfered `#0A0C10` octagon, `0.22` white
+/// inner stroke, `#F3F5F9` `WD` monogram, and the single `#C6F456` square accent) via `egui::Painter`.
+pub fn draw_windust_logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let p = ui.painter();
+    let s = size / 512.0;
+    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * s, rect.top() + y * s);
+    let gpt = |x: f32, y: f32| pt(61.4 + x * 0.76, 61.4 + y * 0.76);
+
+    // 1. Chamfered octagon base (#0A0C10)
+    let outer = vec![
+        pt(88.0, 24.0),
+        pt(488.0, 24.0),
+        pt(488.0, 424.0),
+        pt(424.0, 488.0),
+        pt(24.0, 488.0),
+        pt(24.0, 88.0),
+    ];
+    p.add(Shape::convex_polygon(outer, LOGO_BG_OBSIDIAN, Stroke::NONE));
+
+    // 2. Inner hairline stroke (#FFFFFF @ 0.22 opacity)
+    let border_pts = [
+        pt(89.0, 26.0),
+        pt(486.0, 26.0),
+        pt(486.0, 423.0),
+        pt(423.0, 486.0),
+        pt(26.0, 486.0),
+        pt(26.0, 89.0),
+        pt(89.0, 26.0),
+    ];
+    let border_stroke = Stroke::new(
+        (4.0 * s).max(1.0),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 56),
+    );
+    for seg in border_pts.windows(2) {
+        p.line_segment([seg[0], seg[1]], border_stroke);
+    }
+
+    // 3. Geometric `WD` monogram decomposed into exact convex quads (#F3F5F9)
+    let wd_quads: [&[(f32, f32)]; 9] = [
+        // W left vertical bar
+        &[(56.0, 136.0), (100.0, 136.0), (100.0, 376.0), (56.0, 376.0)],
+        // W bottom bar
+        &[
+            (100.0, 332.0),
+            (212.0, 332.0),
+            (212.0, 376.0),
+            (100.0, 376.0),
+        ],
+        // W middle stem
+        &[
+            (134.0, 208.0),
+            (178.0, 208.0),
+            (178.0, 332.0),
+            (134.0, 332.0),
+        ],
+        // Shared W/D spine
+        &[
+            (212.0, 136.0),
+            (256.0, 136.0),
+            (256.0, 376.0),
+            (212.0, 376.0),
+        ],
+        // D top horizontal bar
+        &[
+            (256.0, 136.0),
+            (388.0, 136.0),
+            (370.0, 180.0),
+            (256.0, 180.0),
+        ],
+        // D top-right diagonal
+        &[
+            (388.0, 136.0),
+            (456.0, 204.0),
+            (412.0, 222.0),
+            (370.0, 180.0),
+        ],
+        // D right vertical
+        &[
+            (412.0, 222.0),
+            (456.0, 204.0),
+            (456.0, 308.0),
+            (412.0, 290.0),
+        ],
+        // D bottom-right diagonal
+        &[
+            (412.0, 290.0),
+            (456.0, 308.0),
+            (388.0, 376.0),
+            (370.0, 332.0),
+        ],
+        // D bottom horizontal bar
+        &[
+            (292.0, 332.0),
+            (370.0, 332.0),
+            (388.0, 376.0),
+            (292.0, 376.0),
+        ],
+    ];
+    for quad in wd_quads {
+        let pts = quad.iter().map(|&(x, y)| gpt(x, y)).collect();
+        p.add(Shape::convex_polygon(pts, LOGO_FG_WHITE, Stroke::NONE));
+    }
+
+    // 4. Single signature `#C6F456` square inside D
+    let lime_rect = Rect::from_min_max(gpt(308.0, 232.0), gpt(356.0, 280.0));
+    p.rect_filled(lime_rect, CornerRadius::ZERO, LOGO_ACCENT_LIME);
+}
+
+/// Sharp `0px` monochrome NFO wireframe card container.
 pub fn card_frame() -> Frame {
     Frame::new()
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(14, 11))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(12, 10))
 }
 
-/// Selectable card frame with subtle accent highlight when active or palette-targeted.
+/// Selectable `0px` wireframe card frame with crisp white border when active or palette-targeted.
 pub fn selectable_card_frame(selected: bool) -> Frame {
     highlighted_selectable_card_frame(selected, false)
 }
 
-/// Selectable card frame with a crisp accent border when targeted by `Ctrl+K` quick search.
+/// Selectable card frame with high-contrast white border when selected or targeted by `Ctrl+K`.
 pub fn highlighted_selectable_card_frame(selected: bool, highlighted: bool) -> Frame {
     let fill = if highlighted || selected {
         BG_HOVER
@@ -251,25 +377,25 @@ pub fn highlighted_selectable_card_frame(selected: bool, highlighted: bool) -> F
         BG_ELEVATED
     };
     let stroke = if highlighted {
-        Stroke::new(1.5_f32, ACCENT)
+        Stroke::new(1.5_f32, BORDER_HIGH)
     } else if selected {
-        Stroke::new(1.0_f32, ACCENT_BORDER)
+        Stroke::new(1.0_f32, BORDER_HIGH)
     } else {
         Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
     Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(11, 9))
 }
 
-/// Compact row container inside cards and accordions.
+/// Compact `0px` row container inside cards and accordions.
 pub fn row_frame(selected: bool) -> Frame {
     highlighted_row_frame(selected, false)
 }
 
-/// Compact row container with a crisp accent border when targeted by `Ctrl+K` quick search.
+/// Compact `0px` row container with crisp high-contrast border when selected or palette-targeted.
 pub fn highlighted_row_frame(selected: bool, highlighted: bool) -> Frame {
     let fill = if highlighted || selected {
         BG_HOVER
@@ -277,78 +403,173 @@ pub fn highlighted_row_frame(selected: bool, highlighted: bool) -> Frame {
         BG_SURFACE
     };
     let stroke = if highlighted {
-        Stroke::new(1.5_f32, ACCENT)
+        Stroke::new(1.5_f32, BORDER_HIGH)
     } else if selected {
-        Stroke::new(1.0_f32, ACCENT_BORDER)
+        Stroke::new(1.0_f32, BORDER_STRONG)
     } else {
         Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
     Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(11, 8))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(10, 7))
 }
 
-/// Alert / summary banner tinted by semantic tone.
+/// Monochrome NFO banner frame (`0px` radius). For high-severity banners (`Warn`/`Error`),
+/// renders a heavier high-contrast border; use [`double_banner`] when a double-line NFO frame
+/// with painted inner rule is desired.
 pub fn banner_frame(tone: Tone) -> Frame {
+    let (fill, width, border) = match tone {
+        Tone::Error => (BG_ELEVATED, 1.5_f32, BORDER_HIGH),
+        Tone::Warn => (BG_ELEVATED, 1.5_f32, STATUS_WARN_BORDER),
+        Tone::Accent => (BG_SURFACE, 1.0_f32, BORDER_HIGH),
+        Tone::Ok => (BG_SURFACE, 1.0_f32, STATUS_OK_BORDER),
+        Tone::Neutral => (BG_SURFACE, 1.0_f32, BORDER_SUBTLE),
+    };
     Frame::new()
-        .fill(tone.bg())
-        .stroke(Stroke::new(1.0_f32, tone.border()))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(14, 10))
+        .fill(fill)
+        .stroke(Stroke::new(width, border))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(12, 9))
 }
 
-/// Clean monospace pill badge (zero emojis, always single-line).
+/// Paints an authentic ACiD NFO double-line border (`1px` outer + `2px` gap + `1px` inner)
+/// around `rect` when `tone.uses_double_border()` is true.
+pub fn paint_double_border_if_alert(ui: &Ui, rect: Rect, tone: Tone) {
+    if !tone.uses_double_border() {
+        return;
+    }
+    let inner = rect.shrink(3.0);
+    if inner.width() > 8.0 && inner.height() > 8.0 {
+        ui.painter().rect_stroke(
+            inner,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, BORDER_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// Renders a sharp `0px` monochrome bracket tag `[LABEL]` (always single-line).
+/// `Tone::Accent` and `Tone::Error` use classic white-background / black-text terminal inversion.
 pub fn pill_badge(ui: &mut Ui, label: &str, tone: Tone) {
+    let (fill, border, fg) = match tone {
+        Tone::Accent | Tone::Error => (INVERT_BG, BORDER_HIGH, INVERT_FG),
+        Tone::Warn => (BG_ELEVATED, BORDER_HIGH, TEXT_PRIMARY),
+        Tone::Ok => (BG_SURFACE, STATUS_OK_BORDER, TEXT_PRIMARY),
+        Tone::Neutral => (BG_SURFACE, BORDER_SUBTLE, TEXT_SECONDARY),
+    };
+    let text = match tone {
+        Tone::Error => format!("[! {label}]"),
+        Tone::Warn => format!("[{label}]"),
+        _ => format!("[{label}]"),
+    };
     Frame::new()
-        .fill(tone.bg())
-        .stroke(Stroke::new(1.0_f32, tone.border()))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(5, 2))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(label)
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(tone.fg()),
+                    RichText::new(text)
+                        .font(FontId::new(10.0, FontFamily::Monospace))
+                        .color(fg)
+                        .strong(),
                 )
                 .extend(),
             );
         });
 }
 
-/// Compact metric tile used in top summary strips and preflight dashboards.
+/// Compact NFO key-value cell (`//LABEL_` + `[ value ]`) with `0px` radius and `1px` border.
 pub fn metric_tile(ui: &mut Ui, label: &str, value: &str, tone: Tone) {
+    let border = match tone {
+        Tone::Accent | Tone::Error | Tone::Warn => BORDER_STRONG,
+        Tone::Ok | Tone::Neutral => BORDER_SUBTLE,
+    };
     Frame::new()
         .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 7))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(9, 6))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(label)
-                        .font(FontId::new(10.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("//{label}_"))
+                            .font(FontId::new(9.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    )
+                    .extend(),
                 );
-                ui.label(
-                    RichText::new(value)
-                        .font(FontId::new(13.5, FontFamily::Proportional))
-                        .color(if tone == Tone::Neutral {
-                            TEXT_PRIMARY
-                        } else {
-                            tone.fg()
-                        })
-                        .strong(),
+                let val_text = if matches!(tone, Tone::Warn | Tone::Error) {
+                    format!("[! {value}]")
+                } else {
+                    format!("[ {value} ]")
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(val_text)
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    )
+                    .extend(),
                 );
             });
         });
 }
 
-/// Modern pill toggle switch (static instant transition — zero idle animation or repaint).
+/// Tabular NFO key-value row (`KEY ...... [ VALUE ]`) for sidebar telemetry and summary blocks.
+pub fn nfo_kv_row(ui: &mut Ui, key: &str, value: &str, inverted_value: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(key)
+                    .font(FontId::new(10.0, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
+            )
+            .extend(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if inverted_value {
+                Frame::new()
+                    .fill(INVERT_BG)
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::symmetric(4, 1))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(value)
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
+                                    .color(INVERT_FG)
+                                    .strong(),
+                            )
+                            .extend(),
+                        );
+                    });
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("[{value}]"))
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .extend(),
+                );
+            }
+        });
+    });
+}
+
+/// Classic ACiD NFO square bracket toggle `[■]` / `[ ]` painted crisply at `0px` radius
+/// (static instant transition — zero idle animation or repaint).
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
-    let desired_size = Vec2::new(34.0, 18.0);
+    let desired_size = Vec2::new(28.0, 16.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -362,127 +583,102 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
     }
 
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let radius = rect.height() * 0.5;
-        let corner = CornerRadius::same(radius.round() as u8);
-
-        let track_fill = if !enabled {
-            BG_SURFACE
-        } else if *on {
-            if response.hovered() {
-                ACCENT_HOVER
-            } else {
-                ACCENT
-            }
-        } else if response.hovered() {
-            BG_HOVER
-        } else {
-            BG_SURFACE
-        };
-
-        let track_border = if !enabled {
+        let p = ui.painter();
+        let bracket_color = if !enabled {
             BORDER_SUBTLE
-        } else if *on {
-            ACCENT_HOVER
-        } else if response.hovered() {
+        } else if *on || response.hovered() {
+            BORDER_HIGH
+        } else {
             BORDER_STRONG
-        } else {
-            BORDER_SUBTLE
         };
+        let s = Stroke::new(1.2_f32, bracket_color);
 
-        painter.rect_filled(rect, corner, track_fill);
-        painter.rect_stroke(
+        // Background interior
+        p.rect_filled(
             rect,
-            corner,
-            Stroke::new(1.0_f32, track_border),
-            StrokeKind::Inside,
+            CornerRadius::ZERO,
+            if response.hovered() && enabled {
+                BG_HOVER
+            } else {
+                BG_BASE
+            },
         );
 
-        let thumb_radius = (rect.height() * 0.5) - 3.0;
-        let thumb_x = if *on {
-            rect.right() - radius
-        } else {
-            rect.left() + radius
-        };
-        let thumb_center = Pos2::new(thumb_x, rect.center().y);
-        let thumb_color = if !enabled {
-            TEXT_MUTED
-        } else if *on {
-            Color32::WHITE
-        } else {
-            TEXT_SECONDARY
-        };
-        painter.circle_filled(thumb_center, thumb_radius, thumb_color);
+        // Left bracket `[`
+        let l = rect.left() + 1.0;
+        let t = rect.top() + 1.0;
+        let b = rect.bottom() - 1.0;
+        let r = rect.right() - 1.0;
+        let arm = 4.0;
+        p.line_segment([Pos2::new(l + arm, t), Pos2::new(l, t)], s);
+        p.line_segment([Pos2::new(l, t), Pos2::new(l, b)], s);
+        p.line_segment([Pos2::new(l, b), Pos2::new(l + arm, b)], s);
+
+        // Right bracket `]`
+        p.line_segment([Pos2::new(r - arm, t), Pos2::new(r, t)], s);
+        p.line_segment([Pos2::new(r, t), Pos2::new(r, b)], s);
+        p.line_segment([Pos2::new(r, b), Pos2::new(r - arm, b)], s);
+
+        // Inner square block when checked (`[■]`)
+        if *on {
+            let block = Rect::from_center_size(rect.center(), Vec2::splat(8.0));
+            let fill = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+            p.rect_filled(block, CornerRadius::ZERO, fill);
+        }
     }
 
     response
 }
 
-/// Crisp vector status dot.
+/// Crisp monochrome square status marker (`0px` radius).
 pub fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.5, color);
+    let sq = Rect::from_center_size(rect.center(), Vec2::splat(6.0));
+    ui.painter().rect_filled(sq, CornerRadius::ZERO, color);
 }
 
-/// Crisp vector disclosure chevron (`>` collapsed, `v` expanded).
+/// Monochrome NFO disclosure indicator (`[-]` expanded, `[+]` collapsed) painted cleanly.
 pub fn draw_chevron(ui: &mut Ui, expanded: bool, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-    let c = rect.center();
-    let stroke = Stroke::new(1.5_f32, color);
-    let painter = ui.painter();
-
-    if expanded {
-        let left = Pos2::new(c.x - 3.5, c.y - 1.5);
-        let mid = Pos2::new(c.x, c.y + 2.5);
-        let right = Pos2::new(c.x + 3.5, c.y - 1.5);
-        painter.line_segment([left, mid], stroke);
-        painter.line_segment([mid, right], stroke);
-    } else {
-        let top = Pos2::new(c.x - 1.5, c.y - 3.5);
-        let mid = Pos2::new(c.x + 2.5, c.y);
-        let bot = Pos2::new(c.x - 1.5, c.y + 3.5);
-        painter.line_segment([top, mid], stroke);
-        painter.line_segment([mid, bot], stroke);
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+    let p = ui.painter();
+    let s = Stroke::new(1.1_f32, color);
+    let box_r = rect.shrink(1.0);
+    p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
+    let c = box_r.center();
+    p.line_segment([Pos2::new(c.x - 3.0, c.y), Pos2::new(c.x + 3.0, c.y)], s);
+    if !expanded {
+        p.line_segment([Pos2::new(c.x, c.y - 3.0), Pos2::new(c.x, c.y + 3.0)], s);
     }
 }
 
-/// Crisp 5-point vector star rendered next to GitHub star counts.
+/// Crisp monochrome 4-point asterisk/star icon for GitHub star counts.
 pub fn draw_star_icon(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
     let c = rect.center();
-    let r_outer = 5.2_f32;
-    let r_inner = 2.2_f32;
-    let mut points = Vec::with_capacity(10);
-
-    for i in 0..10 {
-        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
-        let r = if i % 2 == 0 { r_outer } else { r_inner };
-        points.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
-    }
-
-    // Draw 5 crisp triangles from center so convex polygon tessellation stays exact.
-    let painter = ui.painter();
-    for i in 0..5 {
-        let outer = points[i * 2];
-        let inner_prev = points[(i * 2 + 9) % 10];
-        let inner_next = points[(i * 2 + 1) % 10];
-        painter.add(Shape::convex_polygon(
-            vec![c, inner_prev, outer, inner_next],
-            color,
-            Stroke::NONE,
-        ));
-    }
+    let p = ui.painter();
+    let s = Stroke::new(1.2_f32, color);
+    let r = 4.2_f32;
+    let d = 2.9_f32;
+    p.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], s);
+    p.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], s);
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        s,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
+        s,
+    );
 }
 
-/// Draws a crisp 14px monochrome geometric icon for each of the 6 sidebar tabs.
+/// Draws a crisp 14px rectilinear monochrome geometric icon for each of the 7 sidebar tabs.
 pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let p = ui.painter();
-    let s = Stroke::new(1.3_f32, color);
+    let s = Stroke::new(1.25_f32, color);
 
     match icon {
         NavIcon::Optimizations => {
-            // Three horizontal slider rails with offset circular thumbs.
             let ys = [rect.top() + 3.0, rect.center().y, rect.bottom() - 3.0];
             let xs = [rect.left() + 4.5, rect.right() - 4.5, rect.left() + 6.5];
             for (y, kx) in ys.into_iter().zip(xs) {
@@ -493,11 +689,11 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                     ],
                     s,
                 );
-                p.circle_filled(Pos2::new(kx, y), 1.8, color);
+                let knob = Rect::from_center_size(Pos2::new(kx, y), Vec2::splat(3.4));
+                p.rect_filled(knob, CornerRadius::ZERO, color);
             }
         }
         NavIcon::AppReplacements => {
-            // 2x2 rounded grid.
             let gap = 2.0;
             let cell = 4.5;
             let x0 = rect.left() + 1.5;
@@ -511,12 +707,11 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                         ),
                         Vec2::splat(cell),
                     );
-                    p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Inside);
+                    p.rect_stroke(r, CornerRadius::ZERO, s, StrokeKind::Inside);
                 }
             }
         }
         NavIcon::PlanApply => {
-            // Play arrow + two step lines.
             let tri = vec![
                 Pos2::new(rect.left() + 1.5, rect.top() + 2.5),
                 Pos2::new(rect.left() + 1.5, rect.bottom() - 2.5),
@@ -539,7 +734,6 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
             );
         }
         NavIcon::Doctor => {
-            // Crisp diagnostic pulse waveform.
             let mid = rect.center().y;
             let pts = [
                 Pos2::new(rect.left() + 1.0, mid),
@@ -554,7 +748,6 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
             }
         }
         NavIcon::Rollback => {
-            // Rewind arrow + history rail.
             let c = rect.center();
             p.line_segment(
                 [
@@ -577,7 +770,6 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                 ],
                 s,
             );
-            // Arrowhead pointing left at top-left.
             p.line_segment(
                 [
                     Pos2::new(rect.left() + 2.0, c.y - 2.0),
@@ -594,9 +786,8 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
             );
         }
         NavIcon::Maintenance => {
-            // Crisp geometric console frame with `>_` prompt (live maintenance log).
             let box_r = rect.shrink(1.5);
-            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
             let c = rect.center();
             p.line_segment(
                 [
@@ -621,11 +812,9 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
             );
         }
         NavIcon::UnattendBuilder => {
-            // Crisp geometric XML document frame with angle brackets `< >`.
             let box_r = rect.shrink(1.5);
-            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
             let c = rect.center();
-            // Left bracket `<`
             p.line_segment(
                 [Pos2::new(c.x - 1.2, c.y - 2.3), Pos2::new(c.x - 3.6, c.y)],
                 s,
@@ -634,7 +823,6 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
                 [Pos2::new(c.x - 3.6, c.y), Pos2::new(c.x - 1.2, c.y + 2.3)],
                 s,
             );
-            // Right bracket `>`
             p.line_segment(
                 [Pos2::new(c.x + 1.2, c.y - 2.3), Pos2::new(c.x + 3.6, c.y)],
                 s,
@@ -647,16 +835,15 @@ pub fn draw_nav_icon(ui: &mut Ui, icon: NavIcon, color: Color32) {
     }
 }
 
-/// Crisp 14px monochrome geometric icon for each optimization category accordion.
+/// Crisp 14px rectilinear monochrome geometric icon for each optimization category accordion.
 pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let p = ui.painter();
-    let s = Stroke::new(1.25_f32, color);
+    let s = Stroke::new(1.2_f32, color);
     let c = rect.center();
 
     match category {
         OptimizationCategory::PrivacyTelemetry => {
-            // Geometric shield outline.
             let pts = [
                 Pos2::new(c.x, rect.top() + 1.5),
                 Pos2::new(rect.right() - 2.0, rect.top() + 4.0),
@@ -671,7 +858,6 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             }
         }
         OptimizationCategory::AiCopilot => {
-            // 4-point diamond spark.
             let pts = [
                 Pos2::new(c.x, rect.top() + 1.5),
                 Pos2::new(c.x + 2.0, c.y - 2.0),
@@ -688,9 +874,8 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             }
         }
         OptimizationCategory::ShellExplorer => {
-            // Window frame with title bar line.
             let box_r = rect.shrink(1.5);
-            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
             p.line_segment(
                 [
                     Pos2::new(box_r.left(), box_r.top() + 3.5),
@@ -700,7 +885,6 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             );
         }
         OptimizationCategory::PerformanceGaming => {
-            // Geometric speed gauge / bolt.
             let pts = [
                 Pos2::new(c.x + 1.5, rect.top() + 1.5),
                 Pos2::new(rect.left() + 3.0, c.y + 0.5),
@@ -715,20 +899,17 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             }
         }
         OptimizationCategory::Services => {
-            // Stacked server layers.
             for dy in [-3.5_f32, 0.0, 3.5] {
                 let r = Rect::from_center_size(Pos2::new(c.x, c.y + dy), Vec2::new(10.5, 2.6));
-                p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Inside);
+                p.rect_stroke(r, CornerRadius::ZERO, s, StrokeKind::Inside);
             }
         }
         OptimizationCategory::BrowserHardening => {
-            // Circle globe + equator line.
             p.circle_stroke(c, 5.2, s);
             p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], s);
             p.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)], s);
         }
         OptimizationCategory::Network => {
-            // Three connected network nodes.
             let top = Pos2::new(c.x, rect.top() + 3.0);
             let bl = Pos2::new(rect.left() + 3.0, rect.bottom() - 3.0);
             let br = Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0);
@@ -736,19 +917,21 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             p.line_segment([top, br], s);
             p.line_segment([bl, br], s);
             for pt in [top, bl, br] {
-                p.circle_filled(pt, 1.8, color);
+                p.rect_filled(
+                    Rect::from_center_size(pt, Vec2::splat(3.4)),
+                    CornerRadius::ZERO,
+                    color,
+                );
             }
         }
         OptimizationCategory::ScheduledTasks => {
-            // Minimal geometric clock face with two hands.
-            p.circle_stroke(c, 5.2, s);
+            p.rect_stroke(rect.shrink(1.8), CornerRadius::ZERO, s, StrokeKind::Inside);
             p.line_segment([c, Pos2::new(c.x, c.y - 3.2)], s);
             p.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.2)], s);
         }
         OptimizationCategory::WindowsUpdatePolicy => {
-            // Geometric shield-frame with horizontal deferral bar.
             let box_r = rect.shrink(1.8);
-            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
             p.line_segment(
                 [
                     Pos2::new(c.x, box_r.top() + 2.0),
@@ -772,13 +955,11 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
             );
         }
         OptimizationCategory::Tier1AppxDebloat => {
-            // Geometric package outline with diagonal strike.
             let box_r = rect.shrink(2.0);
-            p.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.rect_stroke(box_r, CornerRadius::ZERO, s, StrokeKind::Inside);
             p.line_segment([box_r.left_top(), box_r.right_bottom()], s);
         }
         OptimizationCategory::Tier1OptionalFeatures => {
-            // Geometric modular blocks with plus indicator.
             let top_left = Rect::from_min_size(
                 Pos2::new(rect.left() + 1.5, rect.top() + 1.5),
                 Vec2::splat(5.0),
@@ -787,8 +968,8 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
                 Pos2::new(rect.right() - 6.5, rect.bottom() - 6.5),
                 Vec2::splat(5.0),
             );
-            p.rect_stroke(top_left, CornerRadius::same(1), s, StrokeKind::Inside);
-            p.rect_stroke(bot_right, CornerRadius::same(1), s, StrokeKind::Inside);
+            p.rect_stroke(top_left, CornerRadius::ZERO, s, StrokeKind::Inside);
+            p.rect_stroke(bot_right, CornerRadius::ZERO, s, StrokeKind::Inside);
             p.line_segment(
                 [
                     Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
@@ -807,57 +988,92 @@ pub fn draw_category_icon(ui: &mut Ui, category: OptimizationCategory, color: Co
     }
 }
 
-/// Compact section header with optional right-aligned metadata text.
+/// ACiD NFO horizontal ruled section header (`-- TITLE ------- [meta]`).
 pub fn section_header(ui: &mut Ui, title: &str, meta: Option<&str>) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .font(FontId::new(11.0, FontFamily::Monospace))
-                .color(TEXT_SECONDARY)
-                .strong(),
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("-- {} --", title.to_ascii_uppercase()))
+                    .font(FontId::new(10.5, FontFamily::Monospace))
+                    .color(TEXT_PRIMARY)
+                    .strong(),
+            )
+            .extend(),
         );
         if let Some(meta) = meta {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(meta).size(11.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("[ {meta} ]"))
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
             });
+        } else {
+            let avail = ui.available_width();
+            if avail > 8.0 {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, 10.0), Sense::hover());
+                let y = rect.center().y;
+                ui.painter().line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+            }
         }
     });
 }
 
-/// Primary accent button (`Apply Plan`, `Repair Drift`).
+/// Inverted monochrome primary action button (`#F3F3F3` fill, `#000000` bold text, `0px` radius).
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled { ACCENT } else { BG_HOVER };
-    let text = if enabled { Color32::WHITE } else { TEXT_MUTED };
-    let stroke_color = if enabled { ACCENT_HOVER } else { BORDER_SUBTLE };
+    let fill = if enabled { INVERT_BG } else { BG_ELEVATED };
+    let text = if enabled { INVERT_FG } else { TEXT_MUTED };
+    let stroke_color = if enabled { BORDER_HIGH } else { BORDER_SUBTLE };
     ui.add_enabled(
         enabled,
-        Button::new(RichText::new(label).size(12.5).color(text).strong())
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke_color))
-            .corner_radius(CornerRadius::same(6)),
+        Button::new(
+            RichText::new(format!("[ {label} ]"))
+                .font(FontId::new(11.5, FontFamily::Monospace))
+                .color(text)
+                .strong(),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke_color))
+        .corner_radius(CornerRadius::ZERO),
     )
 }
 
-/// Secondary subtle button (`Dry Run`, `Scan Drift`, `Re-probe`).
+/// Wireframe monochrome secondary action button (`0px` radius, `1px` border).
 pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let text = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let border = if enabled {
+        BORDER_STRONG
+    } else {
+        BORDER_SUBTLE
+    };
     ui.add_enabled(
         enabled,
-        Button::new(RichText::new(label).size(12.5).color(text))
-            .fill(BG_ELEVATED)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6)),
+        Button::new(
+            RichText::new(label)
+                .font(FontId::new(11.5, FontFamily::Monospace))
+                .color(text),
+        )
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::ZERO),
     )
 }
 
-/// Compact micro button for accordion `All` / `None` / `Details` controls.
+/// Compact `0px` micro button for accordion `All` / `None` / `Details` controls.
 pub fn micro_button(ui: &mut Ui, label: &str, active: bool, enabled: bool) -> Response {
-    let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-    let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
+    let fill = if active { INVERT_BG } else { BG_SURFACE };
+    let border = if active { BORDER_HIGH } else { BORDER_SUBTLE };
     let text = if !enabled {
         TEXT_MUTED
     } else if active {
-        ACCENT
+        INVERT_FG
     } else {
         TEXT_SECONDARY
     };
@@ -865,56 +1081,68 @@ pub fn micro_button(ui: &mut Ui, label: &str, active: bool, enabled: bool) -> Re
         enabled,
         Button::new(
             RichText::new(label)
-                .font(FontId::new(10.5, FontFamily::Monospace))
-                .color(text),
+                .font(FontId::new(10.0, FontFamily::Monospace))
+                .color(text)
+                .strong(),
         )
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(4))
-        .min_size(Vec2::new(0.0, 20.0)),
+        .corner_radius(CornerRadius::ZERO)
+        .min_size(Vec2::new(0.0, 19.0)),
     )
 }
 
-/// Danger button for rollback actions.
+/// High-contrast monochrome danger button (`[! LABEL ]` with `1.5px` white border, `0px` radius).
 pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = if enabled { STATUS_ERR_BG } else { BG_HOVER };
-    let text = if enabled { STATUS_ERR } else { TEXT_MUTED };
-    let border = if enabled {
-        STATUS_ERR_BORDER
-    } else {
-        BORDER_SUBTLE
-    };
+    let fill = if enabled { BG_ELEVATED } else { BG_SURFACE };
+    let text = if enabled { Color32::WHITE } else { TEXT_MUTED };
+    let border = if enabled { BORDER_HIGH } else { BORDER_SUBTLE };
     ui.add_enabled(
         enabled,
-        Button::new(RichText::new(label).size(12.5).color(text).strong())
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(6)),
+        Button::new(
+            RichText::new(format!("[! {label}]"))
+                .font(FontId::new(11.5, FontFamily::Monospace))
+                .color(text)
+                .strong(),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.5_f32, border))
+        .corner_radius(CornerRadius::ZERO),
     )
 }
 
-/// Subtle `Search (Ctrl+K)` pill trigger rendered in the top header.
+/// Sharp `0px` wireframe `Ctrl+K` quick-search trigger in the top header.
 pub fn search_pill_button(ui: &mut Ui, label: &str) -> Response {
     let resp = Frame::new()
-        .fill(BG_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 4))
+        .fill(BG_BASE)
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                draw_search_icon(ui, TEXT_MUTED);
-                ui.label(RichText::new(label).size(11.8).color(TEXT_SECONDARY));
+                draw_search_icon(ui, TEXT_SECONDARY);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .extend(),
+                );
                 ui.add_space(4.0);
                 Frame::new()
-                    .fill(BG_SURFACE)
+                    .fill(BG_ELEVATED)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(3))
+                    .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(4, 1))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Ctrl+K")
-                                .font(FontId::new(10.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("CTRL+K")
+                                    .font(FontId::new(9.5, FontFamily::Monospace))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .extend(),
                         );
                     });
             });
@@ -925,8 +1153,8 @@ pub fn search_pill_button(ui: &mut Ui, label: &str) -> Response {
     if resp.hovered() {
         ui.painter().rect_stroke(
             resp.rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0_f32, BORDER_STRONG),
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, BORDER_HIGH),
             StrokeKind::Inside,
         );
     }
@@ -937,7 +1165,7 @@ pub fn search_pill_button(ui: &mut Ui, label: &str) -> Response {
 pub fn draw_search_icon(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
     let p = ui.painter();
-    let s = Stroke::new(1.3_f32, color);
+    let s = Stroke::new(1.25_f32, color);
     let center = Pos2::new(rect.left() + 5.0, rect.top() + 5.0);
     p.circle_stroke(center, 3.6, s);
     p.line_segment(
@@ -949,7 +1177,7 @@ pub fn draw_search_icon(ui: &mut Ui, color: Color32) {
     );
 }
 
-/// Subtle `1px` horizontal hairline divider.
+/// Crisp `1px` horizontal monochrome hairline divider.
 pub fn hairline_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_stroke(
@@ -960,42 +1188,34 @@ pub fn hairline_divider(ui: &mut Ui) {
     );
 }
 
-/// Compact segmented `EN | ES` selector for the sidebar (instant switch, 0% idle CPU).
+/// Sharp `0px` segmented `[EN][ES]` switcher with white/black inversion on active language.
 pub fn segmented_lang_selector(ui: &mut Ui, current_is_es: bool) -> Option<bool> {
     let mut picked: Option<bool> = None;
     Frame::new()
         .fill(BG_BASE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(2))
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::same(1))
         .show(ui, |ui| {
+            ui.set_max_width(54.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 1.0;
                 for (label, is_es) in [("EN", false), ("ES", true)] {
                     let active = current_is_es == is_es;
-                    let fill = if active {
-                        ACCENT_TINT
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let border = if active {
-                        Stroke::new(1.0_f32, ACCENT_BORDER)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let text_color = if active { ACCENT } else { TEXT_MUTED };
+                    let fill = if active { INVERT_BG } else { BG_BASE };
+                    let text_color = if active { INVERT_FG } else { TEXT_MUTED };
                     if ui
                         .add(
                             Button::new(
                                 RichText::new(label)
-                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .font(FontId::new(10.0, FontFamily::Monospace))
                                     .color(text_color)
                                     .strong(),
                             )
                             .fill(fill)
-                            .stroke(border)
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(28.0, 18.0)),
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(Vec2::new(26.0, 17.0)),
                         )
                         .clicked()
                         && !active

@@ -8,8 +8,7 @@ use crate::present::{
 };
 use crate::state::{AppTierFilter, GuiState};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_SURFACE, BORDER_SUBTLE, GOLD, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, BG_SURFACE, BORDER_SUBTLE, GOLD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
 };
 use crate::views::QueuedCmd;
 use crate::worker::WorkerCmd;
@@ -18,7 +17,13 @@ use crate::worker::WorkerCmd;
 pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
     let enabled = !state.is_busy();
     let s = i18n::strings(state.lang);
-    if theme::secondary_button(ui, s.action_upgrade_apps, enabled).clicked() {
+    if theme::secondary_button(
+        ui,
+        tr(state.lang, "Upgrade Apps", "Actualizar Apps"),
+        enabled,
+    )
+    .clicked()
+    {
         queue.push(QueuedCmd::new(
             tr(
                 state.lang,
@@ -28,12 +33,7 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
             WorkerCmd::UpgradeApps { dry_run: false },
         ));
     }
-    if theme::secondary_button(
-        ui,
-        tr(state.lang, "Check Upgrades", "Comprobar mejoras"),
-        enabled,
-    )
-    .clicked()
+    if theme::secondary_button(ui, tr(state.lang, "Check Upgrades", "Comprobar"), enabled).clicked()
     {
         queue.push(QueuedCmd::new(
             tr(
@@ -50,7 +50,7 @@ pub fn draw_header_actions(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<Qu
     theme::pill_badge(
         ui,
         &format!(
-            "{} / {} SELECTED",
+            "{}/{} SEL",
             state.selected_apps.len(),
             state.catalog.apps.len()
         ),
@@ -104,19 +104,28 @@ pub fn draw(ui: &mut Ui, state: &mut GuiState, queue: &mut Vec<QueuedCmd>) {
                 AppTierFilter::RustEdge,
             ] {
                 let active = state.app_tier_filter == tier_filter;
-                let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-                let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-                let text = if active { ACCENT } else { TEXT_SECONDARY };
+                let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
+                let border = if active {
+                    theme::BORDER_HIGH
+                } else {
+                    BORDER_SUBTLE
+                };
+                let text = if active {
+                    theme::INVERT_FG
+                } else {
+                    TEXT_SECONDARY
+                };
                 if ui
                     .add(
                         Button::new(
                             RichText::new(tier_filter.label_for(state.lang))
-                                .size(11.5)
-                                .color(text),
+                                .size(11.0)
+                                .color(text)
+                                .strong(),
                         )
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::same(5)),
+                        .corner_radius(CornerRadius::ZERO),
                     )
                     .clicked()
                 {
@@ -349,15 +358,23 @@ fn draw_upgrade_result_panel(ui: &mut Ui, state: &mut GuiState) {
 }
 
 fn category_chip(ui: &mut Ui, label: &str, active: bool, mut on_click: impl FnMut()) {
-    let fill = if active { ACCENT_TINT } else { BG_SURFACE };
-    let border = if active { ACCENT_BORDER } else { BORDER_SUBTLE };
-    let text = if active { ACCENT } else { TEXT_SECONDARY };
+    let fill = if active { theme::INVERT_BG } else { BG_SURFACE };
+    let border = if active {
+        theme::BORDER_HIGH
+    } else {
+        BORDER_SUBTLE
+    };
+    let text = if active {
+        theme::INVERT_FG
+    } else {
+        TEXT_SECONDARY
+    };
     if ui
         .add(
-            Button::new(RichText::new(label).size(11.5).color(text))
+            Button::new(RichText::new(label).size(11.0).color(text).strong())
                 .fill(fill)
                 .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(5)),
+                .corner_radius(CornerRadius::ZERO),
         )
         .clicked()
     {

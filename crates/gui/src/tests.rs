@@ -2001,3 +2001,74 @@ fn unattend_builder_preview_validation_and_atomic_save_roundtrip() {
 
     h.worker.shutdown();
 }
+
+#[test]
+fn embedded_window_icon_has_expected_dimensions_and_palette() {
+    let icon = crate::load_window_icon();
+    assert_eq!(icon.width, 64);
+    assert_eq!(icon.height, 64);
+    assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+
+    // Top-left chamfered corner (0, 0) must be fully transparent.
+    assert_eq!(icon.rgba[3], 0);
+
+    // Center accent square must contain the signature #C6F456 lime pixel.
+    let has_lime_accent = icon
+        .rgba
+        .chunks_exact(4)
+        .any(|px| px[0] >= 185 && px[1] >= 230 && px[2] <= 105 && px[3] == 255);
+    assert!(
+        has_lime_accent,
+        "expected embedded window icon to contain #C6F456 accent pixels"
+    );
+}
+
+#[test]
+fn monochrome_palette_contains_zero_chromatic_ui_colors() {
+    for &c in crate::theme::ALL_UI_PALETTE_COLORS {
+        assert_eq!(
+            c.r(),
+            c.g(),
+            "non-monochrome UI color detected in theme palette: {c:?}"
+        );
+        assert_eq!(
+            c.g(),
+            c.b(),
+            "non-monochrome UI color detected in theme palette: {c:?}"
+        );
+    }
+
+    // Logo accent is strictly isolated to #C6F456.
+    assert_eq!(
+        crate::theme::LOGO_ACCENT_LIME,
+        egui::Color32::from_rgb(0xC6, 0xF4, 0x56)
+    );
+}
+
+#[test]
+fn arpanet_schematic_state_maps_plan_and_doctor_cleanly() {
+    let mut h = TestHarness::new();
+    h.state.selected_app_presets.push(AppPresetId::Mpv);
+    assert!(h.worker.send(h.state.refresh_plan_cmd()));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    let plan_nodes = crate::views::schematic::build_plan_pipeline_nodes(&h.state);
+    assert_eq!(plan_nodes.len(), 6);
+    assert_eq!(plan_nodes[0].id, "CATALOG");
+    assert_eq!(plan_nodes[3].id, "WAL");
+    assert_eq!(plan_nodes[3].detail, "ATOMIC+BAK");
+    assert_eq!(plan_nodes[5].id, "ROLLBACK");
+
+    assert!(h.worker.send(WorkerCmd::RefreshDoctor));
+    let ev = h.recv_event_and_repaint();
+    assert!(h.state.apply_event(ev).is_none());
+
+    let doctor_nodes = crate::views::schematic::build_doctor_topology_nodes(&h.state);
+    assert_eq!(doctor_nodes.len(), 6);
+    assert_eq!(doctor_nodes[0].id, "REGISTRY");
+    assert_eq!(doctor_nodes[3].id, "PWR/DNS");
+    assert_eq!(doctor_nodes[5].id, "TIER-1");
+
+    h.worker.shutdown();
+}

@@ -6,8 +6,8 @@ use egui::{
 use crate::present::format_live_state;
 use crate::state::{GuiState, PaletteTarget};
 use crate::theme::{
-    self, ACCENT, ACCENT_BORDER, ACCENT_TINT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_STRONG,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, Tone,
+    self, ACCENT, BG_ELEVATED, BG_HOVER, BG_SURFACE, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, Tone,
 };
 
 /// Draws the Linear/Zed-style `Ctrl+K` quick-search command palette overlay.
@@ -86,20 +86,15 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
         .frame(
             Frame::new()
                 .fill(BG_ELEVATED)
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.5_f32, theme::BORDER_HIGH))
+                .corner_radius(CornerRadius::ZERO)
                 .inner_margin(Margin::same(0)),
         )
         .show(ctx, |ui| {
             // Search input header
             Frame::new()
                 .fill(BG_SURFACE)
-                .corner_radius(CornerRadius {
-                    nw: 10,
-                    ne: 10,
-                    sw: 0,
-                    se: 0,
-                })
+                .corner_radius(CornerRadius::ZERO)
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -154,9 +149,9 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                             .show(ui, |ui| {
                                 for (idx, item) in results.iter().enumerate() {
                                     let is_selected = idx == state.palette.selected_index;
-                                    let fill = if is_selected { ACCENT_TINT } else { BG_ELEVATED };
+                                    let fill = if is_selected { BG_HOVER } else { BG_ELEVATED };
                                     let border = if is_selected {
-                                        Stroke::new(1.0_f32, ACCENT_BORDER)
+                                        Stroke::new(1.0_f32, theme::BORDER_HIGH)
                                     } else {
                                         Stroke::NONE
                                     };
@@ -164,7 +159,7 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                                     let resp = Frame::new()
                                         .fill(fill)
                                         .stroke(border)
-                                        .corner_radius(CornerRadius::same(6))
+                                        .corner_radius(CornerRadius::ZERO)
                                         .inner_margin(Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
@@ -254,8 +249,8 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
                                     if resp.hovered() && !is_selected {
                                         ui.painter().rect_stroke(
                                             resp.rect,
-                                            CornerRadius::same(6),
-                                            Stroke::new(1.0_f32, BG_HOVER),
+                                            CornerRadius::ZERO,
+                                            Stroke::new(1.0_f32, BORDER_STRONG),
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -278,12 +273,7 @@ pub fn draw(ctx: &Context, state: &mut GuiState) {
             // Footer legend
             Frame::new()
                 .fill(BG_SURFACE)
-                .corner_radius(CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: 10,
-                    se: 10,
-                })
+                .corner_radius(CornerRadius::ZERO)
                 .inner_margin(Margin::symmetric(14, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
